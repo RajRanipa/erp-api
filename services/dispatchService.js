@@ -3,6 +3,7 @@ import DispatchOrder, { DispatchSerialClaim } from '../models/DispatchOrder.js';
 import InventorySerial from '../models/InventorySerial.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Membership from '../models/Membership.js';
+import Role from '../models/Role.js';
 import Warehouse from '../models/Warehouse.js';
 import { AppError } from '../utils/errorHandler.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
@@ -42,13 +43,14 @@ export function serialFromScan(code) {
 }
 
 export async function dispatchAssignees(companyId) {
-  const rows = await Membership.find({ companyId, status: 'active' })
-    .populate('userId', 'fullName status isVerified').populate('roleId', 'permissions status isOwner')
-    .limit(200).lean();
-  return rows.filter(row => row.userId?.status === 'active' && row.userId.isVerified
-      && row.roleId?.status === 'active'
-      && (row.roleId.isOwner || permissionImplies(new Set(row.roleId.permissions), 'dispatch:execute')))
-    .map(row => ({ _id: row.userId._id, name: row.userId.fullName }));
+  const eligible = await Role.find({ companyId, status: 'active', $or: [
+    { isOwner: true }, { permissions: { $in: ['dispatch:execute', 'dispatch:full'] } },
+  ] }).distinct('_id');
+  const rows = await Membership.find({ companyId, status: 'active', roleId: { $in: eligible } })
+    .select('userId').populate({ path: 'userId', select: 'fullName', match: { status: 'active', isVerified: true } }).lean();
+  return rows.filter(row => row.userId)
+    .map(row => ({ _id: row.userId._id, name: row.userId.fullName }))
+    .sort((left, right) => (left.name || '').localeCompare(right.name || ''));
 }
 
 export async function createDispatch(actor, input) {

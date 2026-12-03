@@ -10,7 +10,7 @@ import Membership from '../models/Membership.js';
 import Role from '../models/Role.js';
 import User from '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
-import { captureScan, completeDispatch, createDispatch, getDispatch } from '../services/dispatchService.js';
+import { captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch } from '../services/dispatchService.js';
 import { postReceipt } from '../services/inventoryService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 
@@ -34,9 +34,27 @@ test('dispatch rolls back a rejected load and posts a complete load exactly once
     const roleId = id();
     const itemId = id();
     await Warehouse.create({ _id: warehouseId, companyId, name: 'Test', code: 'TEST' });
-    await Role.collection.insertOne({ _id: roleId, companyId, status: 'active', permissions: ['dispatch:execute'] });
-    await User.collection.insertOne({ _id: dispatcherId, fullName: 'Test Dispatcher', status: 'active', isVerified: true });
+    await Role.collection.insertOne({ _id: roleId, companyId, key: 'dispatcher', status: 'active', permissions: ['dispatch:execute'] });
+    await User.collection.insertOne({ _id: dispatcherId, email: 'dispatcher@example.test', fullName: 'Test Dispatcher', status: 'active', isVerified: true });
     await Membership.collection.insertOne({ companyId, userId: dispatcherId, roleId, status: 'active' });
+    for (const [index, [key, permissions, company, status, userStatus, isVerified, membershipStatus, isOwner]] of [
+      ['manager', ['dispatch:manage'], companyId, 'active', 'active', true, 'active', false],
+      ['unverified', ['dispatch:execute'], companyId, 'active', 'active', false, 'active', false],
+      ['inactive', ['dispatch:execute'], companyId, 'active', 'inactive', true, 'active', false],
+      ['archived-role', ['dispatch:execute'], companyId, 'archived', 'active', true, 'active', false],
+      ['disabled-membership', ['dispatch:execute'], companyId, 'active', 'active', true, 'disabled', false],
+      ['other-company', ['dispatch:execute'], id(), 'active', 'active', true, 'active', false],
+      ['full-access', ['dispatch:full'], companyId, 'active', 'active', true, 'active', false],
+      ['owner', [], companyId, 'active', 'active', true, 'active', true],
+    ].entries()) {
+      const candidate = id();
+      const candidateRole = id();
+      await Role.collection.insertOne({ _id: candidateRole, companyId: company, key, status, permissions, isOwner });
+      await User.collection.insertOne({ _id: candidate, fullName: key, email: `dispatcher${index}@example.test`, status: userStatus, isVerified });
+      await Membership.collection.insertOne({ companyId: company, userId: candidate, roleId: candidateRole, status: membershipStatus });
+    }
+    assert.deepEqual((await dispatchAssignees(String(companyId))).map(user => user.name),
+      ['full-access', 'owner', 'Test Dispatcher']);
     await ItemMaster.collection.insertOne({ _id: itemId, companyId, sku: 'TEST-ROLL', name: 'Test roll',
       status: 'active', baseUom: 'roll', trackingPolicy: { serialTracked: true }, capabilities: { inventory: true } });
     const actor = { companyId: String(companyId), userId: String(dispatcherId) };

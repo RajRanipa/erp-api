@@ -632,6 +632,12 @@ export async function deleteItemMaster(companyId, itemId, confirmation) {
   return assessment.item;
 }
 
+export function itemPickerSearchTokens(search) {
+  return [...new Set(normalizeTextValue(search).replace(/\b(\d+)\s*x\s*(\d+)\s*x\s*(\d+)\b/g, '$1 $2 $3')
+    .split(/[^a-z0-9°]+/)
+    .filter(Boolean).map(token => token.slice(0, 24)))].slice(0, 10);
+}
+
 export async function listItemMasters(companyId, query = {}) {
   const limit = Math.min(Math.max(Number(query.limit) || 25, 1), 100);
   const filter = { companyId };
@@ -660,15 +666,26 @@ export async function listItemMasters(companyId, query = {}) {
     filter.status = { $in: statuses };
   }
   if (query.search) {
-    const token = normalizeTextValue(query.search).split(/[^a-z0-9°]+/).filter(Boolean)[0];
-    if (token) filter.searchTokens = token.slice(0, 24);
+    if (query.searchMode === 'picker') {
+      const tokens = itemPickerSearchTokens(query.search);
+      if (tokens.length) filter.searchTokens = tokens.length === 1 ? tokens[0] : { $all: tokens };
+    } else {
+      const token = normalizeTextValue(query.search).split(/[^a-z0-9°]+/).filter(Boolean)[0];
+      if (token) filter.searchTokens = token.slice(0, 24);
+    }
   }
 
   const setupPromise = listItemSetup(companyId);
-  if (query.itemClassCode && !filter.itemClassId) {
-    const code = normalizeMasterCode(query.itemClassCode);
-    const { classes } = await setupPromise;
-    filter.itemClassId = { $in: classes.filter(row => row.code === code).map(row => row._id) };
+  if ((query.itemClassCode && !filter.itemClassId) || (query.familyCode && !filter.familyId)) {
+    const { classes, families } = await setupPromise;
+    if (query.itemClassCode && !filter.itemClassId) {
+      const code = normalizeMasterCode(query.itemClassCode);
+      filter.itemClassId = { $in: classes.filter(row => row.code === code).map(row => row._id) };
+    }
+    if (query.familyCode && !filter.familyId) {
+      const code = normalizeMasterCode(query.familyCode);
+      filter.familyId = { $in: families.filter(row => row.code === code && row.status === 'active').map(row => row._id) };
+    }
   }
   const [rows, setup] = await Promise.all([
     ItemMaster.find(filter).sort({ _id: -1 }).limit(limit + 1).lean(),

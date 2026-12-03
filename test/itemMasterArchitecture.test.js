@@ -11,9 +11,17 @@ import {
   normalizeItemAttributes,
   normalizeMasterCode,
   isPermanentlyDeletableItemStatus,
+  itemPickerSearchTokens,
 } from '../services/itemMasterService.js';
 
 const id = () => new mongoose.Types.ObjectId();
+
+test('item picker tokenizes SKUs and combines name, temperature and dimensions', () => {
+  assert.deepEqual(itemPickerSearchTokens('ORE-001 Blanket 1260 3650x610x50 1260'),
+    ['ore', '001', 'blanket', '1260', '3650', '610', '50']);
+  assert.deepEqual(itemPickerSearchTokens('PLAN-1X2'), ['plan', '1x2']);
+  assert.deepEqual(itemPickerSearchTokens(' × / '), []);
+});
 
 test('Item catalog references valid classes and attributes', () => {
   const classCodes = new Set(ITEM_CLASS_CATALOG.map(entry => entry.code));
