@@ -9,6 +9,7 @@ import SalesOrder from '../models/SalesOrder.js';
 import { AppError } from '../utils/errorHandler.js';
 import { createDispatch } from './dispatchService.js';
 import { groupStockPacking, stockItemFilters } from './inventoryService.js';
+import { queueMobileAlert } from './mobilePushService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_SALES_ORDER') => new AppError(message, { statusCode, code });
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -122,6 +123,7 @@ export async function createSalesOrder(actor, input) {
           return { ...line, name: item.name, sku: item.sku, baseUom: item.baseUom, attributes: item.attributes };
         }),
       }], { session });
+      await queueMobileAlert('sales', order, session);
       return order;
     });
   } catch (error) {

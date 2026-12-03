@@ -13,6 +13,7 @@ import { AppError } from '../utils/errorHandler.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
 import { permissionImplies, resolveAccessContext } from './accessControlService.js';
 import { postIssueInSession, runTransaction } from './inventoryService.js';
+import { mobilePushConfigured, queueMobileAlert } from './mobilePushService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_DISPATCH') =>
   new AppError(message, { statusCode, code });
@@ -58,6 +59,11 @@ export async function dispatchAssignees(companyId) {
 }
 
 export async function createDispatch(actor, input, { session = null, salesOrderId, salesOrderNumber, customerName } = {}) {
+  if (!session && mobilePushConfigured()) {
+    return runTransaction(tx => createDispatch(actor, input, {
+      session: tx, salesOrderId, salesOrderNumber, customerName,
+    }));
+  }
   const companyId = actor.companyId;
   const warehouseId = requireId(input.warehouseId, 'warehouse');
   const assignedTo = requireId(input.assignedTo, 'dispatcher');
@@ -103,6 +109,7 @@ export async function createDispatch(actor, input, { session = null, salesOrderI
       reference, vehicleNo, notes, salesOrderId, salesOrderNumber, customerName,
       lines: lines.map(row => ({ ...row, sku: itemById.get(row.itemId).sku, name: itemById.get(row.itemId).name })),
     }], { session });
+    await queueMobileAlert('dispatch', created, session);
     return created;
   } catch (error) {
     if (error?.code !== 11000 || session) throw error;

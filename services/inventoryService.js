@@ -1661,7 +1661,7 @@ export async function listBlanketStockByPacking(companyId, query = {}) {
 
 export async function stockFilterOptions(companyId) {
   const [{ classes, attributes }, warehouseCount] = await Promise.all([
-    listItemSetup(companyId), Warehouse.countDocuments({ companyId }),
+    listItemSetup(companyId), Warehouse.countDocuments({ companyId, status: 'active' }),
   ]);
   return {
     categories: classes.filter(row => row.capabilities?.inventory).map(({ _id, code, name }) => ({ _id, code, name })),

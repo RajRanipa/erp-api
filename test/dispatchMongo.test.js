@@ -15,12 +15,14 @@ import Party from '../models/Party.js';
 import SalesOrder from '../models/SalesOrder.js';
 import Membership from '../models/Membership.js';
 import Role from '../models/Role.js';
+import RefreshToken from '../models/RefreshToken.js';
 import User from '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
 import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch, removeDispatchScan } from '../services/dispatchService.js';
 import { listBlanketStockByPacking, listStock, postReceipt } from '../services/inventoryService.js';
 import { assignSalesDispatch, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
+import { mobilePushSettings } from '../services/mobilePushService.js';
 
 const id = () => new mongoose.Types.ObjectId();
 
@@ -47,8 +49,12 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
   await mongoose.connect(`mongodb://127.0.0.1:28149/${dbName}?replicaSet=orient_dispatch_test`, {
     serverSelectionTimeoutMS: 5000,
   });
+  const previousFcmProject = process.env.ERP_FCM_PROJECT_ID;
+  // Exercise enqueue and registration without starting the sender or contacting Firebase.
+  process.env.ERP_FCM_PROJECT_ID = 'erp-push-test';
   try {
-    await Promise.all([DispatchOrder.init(), DispatchSerialClaim.init(), InventoryTransaction.init(), SalesOrder.init(), Party.init()]);
+    const pushEvents = mongoose.model('MobilePushEvent');
+    await Promise.all([DispatchOrder.init(), DispatchSerialClaim.init(), InventoryTransaction.init(), SalesOrder.init(), Party.init(), pushEvents.init()]);
     const companyId = id();
     const warehouseId = id();
     const dispatcherId = id();
@@ -60,7 +66,23 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await Warehouse.create({ _id: warehouseId, companyId, name: 'Test', code: 'TEST' });
     await Role.collection.insertOne({ _id: roleId, companyId, key: 'dispatcher', status: 'active', permissions: ['dispatch:execute'] });
     await User.collection.insertOne({ _id: dispatcherId, email: 'dispatcher@example.test', fullName: 'Test Dispatcher', status: 'active', isVerified: true });
-    await Membership.collection.insertOne({ companyId, userId: dispatcherId, roleId, status: 'active' });
+    const member = await Membership.collection.insertOne({ companyId, userId: dispatcherId, roleId, status: 'active' });
+    const phoneOwner = { companyId, userId: dispatcherId, membershipId: member.insertedId, permissions: ['dispatch:execute'], tokenVersion: 0 };
+    const refresh = 'test-refresh-cookie';
+    const login = await RefreshToken.create({ companyId, userId: dispatcherId, membershipId: member.insertedId,
+      token: refresh, expiresAt: new Date(Date.now() + 60000) });
+    const token = 'local-test-push-installation-token';
+    await assert.rejects(mobilePushSettings(phoneOwner, refresh, { token, sales: true, dispatch: true }), { statusCode: 403 });
+    await assert.rejects(mobilePushSettings({ ...phoneOwner, companyId: id() }, refresh), { statusCode: 401 });
+    await mobilePushSettings(phoneOwner, refresh, { token, sales: false, dispatch: true });
+    const rotated = 'rotated-test-refresh-cookie';
+    login.token = rotated;
+    await login.save();
+    await assert.rejects(mobilePushSettings(phoneOwner, refresh), { statusCode: 401 });
+    assert.deepEqual(await mobilePushSettings(phoneOwner, rotated),
+      { configured: true, sales: false, dispatch: true });
+    await mobilePushSettings(phoneOwner, rotated, null);
+    assert.equal((await mobilePushSettings(phoneOwner, rotated)).dispatch, false);
     for (const [index, [key, permissions, company, status, userStatus, isVerified, membershipStatus, isOwner]] of [
       ['manager', ['dispatch:manage'], companyId, 'active', 'active', true, 'active', false],
       ['unverified', ['dispatch:execute'], companyId, 'active', 'active', false, 'active', false],
@@ -196,6 +218,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     const sale = await createSalesOrder(seller, saleInput);
     const saleId = String(sale._id);
     assert.equal(String((await createSalesOrder(seller, saleInput))._id), saleId);
+    assert.equal(await pushEvents.countDocuments({ kind: 'sales', companyId, orderId: saleId }), 1);
     assert.equal((await findSalesCustomers(seller, '[Customer]')).length, 1);
     assert.equal((await findSalesCustomers(seller, 'customer TEST')).length, 1);
     await Party.updateOne({ _id: sale.customerId }, { legalName: 'JNR Engineering Private Limited' });
@@ -229,6 +252,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     assert.equal((await getSalesOrder(seller, saleId, false)).status, 'CONFIRMED');
     await assert.rejects(assignSalesDispatch(office, saleId, { ...dispatchInput, clientId: String(salesLoad._id) }), { code: 'SALES_DISPATCH_CANCELLED' });
     const finalLoad = await assignSalesDispatch(office, saleId, { ...dispatchInput, clientId: String(id()) });
+    assert.equal(await pushEvents.countDocuments({ kind: 'dispatch', companyId, orderId: finalLoad._id, assignee: dispatcherId }), 1);
     assert.notEqual(String(finalLoad._id), String(salesLoad._id));
     const finalSerial = await InventorySerial.create({ companyId, itemId, lotId, warehouseId, serialNo: generateInventorySerial() });
     const raceOrders = [await assign('Concurrent one'), await assign('Concurrent two')];
@@ -257,6 +281,8 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     assert.equal(second.nextCursor, null);
     assert.equal(new Set([...first.orders, ...second.orders].map(row => String(row._id))).size, pad.length + 1);
   } finally {
+    if (previousFcmProject === undefined) delete process.env.ERP_FCM_PROJECT_ID;
+    else process.env.ERP_FCM_PROJECT_ID = previousFcmProject;
     await mongoose.disconnect();
   }
 });

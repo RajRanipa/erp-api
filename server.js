@@ -1,6 +1,8 @@
 import express from 'express';
 import dotenv from 'dotenv';
 import connectDB from './config/db.js';
+import mobilePushRoutes from './routes/mobilePushRoutes.js';
+import { startMobilePushWorker } from './services/mobilePushService.js';
 import cors from 'cors';
 import authRoutes from './routes/authRoutes.js';
 import chalk from 'chalk';
@@ -37,6 +39,7 @@ dotenv.config();
 
 // Fail startup before accepting traffic if the database is unavailable.
 await connectDB();
+startMobilePushWorker();
 
 // Initialize Express app
 const app = express();
@@ -92,6 +95,7 @@ app.use('/api/warehouses', warehouseRoutes);
 app.use('/api/item-master', itemMasterRoutes);
 app.use('/api/inventory', inventoryRoutes);
 app.use('/api/dispatch', dispatchRoutes);
+app.use('/api/mobile/push-device', mobilePushRoutes);
 app.use('/api/sales-orders', salesOrderRoutes);
 app.use('/api/manufacturing', manufacturingRoutes);
 app.use('/api/company', companyRoutes);
