@@ -677,7 +677,9 @@ export async function listProductionOrders(companyId, query = {}) {
 }
 
 export async function getProductionOrder(companyId, orderId) {
-  const order = await populatedOrder(ProductionOrder.findOne({ _id: orderId, companyId })).lean();
+  const order = await populatedOrder(ProductionOrder.findOne({ _id: orderId, companyId }))
+    .populate({ path: 'outputItemId', select: 'sku name baseUom familyId', populate: { path: 'familyId', select: 'code' } })
+    .lean();
   if (!order) throw fail('Production Order was not found', 404, 'PRODUCTION_ORDER_NOT_FOUND');
   return order;
 }

@@ -641,6 +641,7 @@ export async function listItemMasters(companyId, query = {}) {
   }
   if (query.familyId) filter.familyId = query.familyId;
   if (query.itemClassId) filter.itemClassId = query.itemClassId;
+  if (query.serialTracked === 'true') filter['trackingPolicy.serialTracked'] = true;
   for (const capability of [
     'inventory',
     'purchasable',
@@ -663,9 +664,15 @@ export async function listItemMasters(companyId, query = {}) {
     if (token) filter.searchTokens = token.slice(0, 24);
   }
 
+  const setupPromise = listItemSetup(companyId);
+  if (query.itemClassCode && !filter.itemClassId) {
+    const code = normalizeMasterCode(query.itemClassCode);
+    const { classes } = await setupPromise;
+    filter.itemClassId = { $in: classes.filter(row => row.code === code).map(row => row._id) };
+  }
   const [rows, setup] = await Promise.all([
     ItemMaster.find(filter).sort({ _id: -1 }).limit(limit + 1).lean(),
-    listItemSetup(companyId),
+    setupPromise,
   ]);
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;

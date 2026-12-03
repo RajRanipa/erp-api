@@ -1,0 +1,51 @@
+import mongoose from 'mongoose';
+
+const { Schema } = mongoose;
+const ref = model => ({ type: Schema.Types.ObjectId, ref: model, required: true });
+
+const line = new Schema({
+  itemId: ref('ItemMaster'),
+  sku: String,
+  name: String,
+  quantity: { type: Number, required: true, min: 1 },
+  lotNo: String,
+  packingKey: String,
+}, { _id: false });
+
+const scan = new Schema({
+  serialId: ref('InventorySerial'),
+  itemId: ref('ItemMaster'),
+  serialNo: { type: String, required: true },
+  scannedBy: ref('User'),
+  at: { type: Date, default: Date.now },
+}, { _id: false });
+
+const order = new Schema({
+  companyId: ref('Company'),
+  warehouseId: ref('Warehouse'),
+  assignedTo: ref('User'),
+  createdBy: ref('User'),
+  reference: { type: String, required: true },
+  vehicleNo: { type: String, required: true },
+  notes: { type: String, default: '' },
+  status: { type: String, enum: ['ASSIGNED', 'COMPLETED', 'CANCELLED'], default: 'ASSIGNED' },
+  lines: { type: [line], required: true },
+  scans: { type: [scan], default: [] },
+  transactionIds: [{ type: Schema.Types.ObjectId, ref: 'InventoryTransaction' }],
+  completedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+  completedAt: Date,
+}, { timestamps: true, optimisticConcurrency: true });
+
+order.index({ companyId: 1, assignedTo: 1, status: 1, createdAt: -1 });
+order.index({ companyId: 1, createdAt: -1 });
+
+// The built-in unique _id index protects cross-order dispatch even if optional
+// application indexes are unavailable. The key is the immutable serial record ID.
+const claim = new Schema({
+  _id: ref('InventorySerial'),
+  companyId: ref('Company'),
+  orderId: ref('DispatchOrder'),
+}, { timestamps: true, versionKey: false });
+
+export const DispatchSerialClaim = mongoose.model('DispatchSerialClaim', claim);
+export default mongoose.model('DispatchOrder', order);

@@ -133,7 +133,7 @@ async function findExisting(companyId, idempotencyKey, session = null) {
   return query.lean();
 }
 
-async function runTransaction(work) {
+export async function runTransaction(work) {
   const session = await mongoose.startSession();
   try {
     let output;
@@ -361,6 +361,7 @@ async function receiptLine(
   }
   const processStatus = normalizeCode(input.processStatus) || 'AVAILABLE';
   const sourceType = normalizeCode(input.sourceType);
+  const preservePacking = sourceType === 'TRANSFER' && input.preservePacking === true;
   if (![
     'AVAILABLE',
     'DRAWN',
@@ -484,6 +485,7 @@ async function receiptLine(
     || lot.processStatus !== processStatus
     || normalizeOptional(lot.bin) !== bin
     || Math.abs(lot.unitCost - unitCost) > 0.0001
+    || (preservePacking && normalizeOptional(lot.packingKey) !== normalizeOptional(input.packingKey))
     || (lot.campaignId && input.campaignId
       && String(lot.campaignId) !== String(input.campaignId))
   )) {
@@ -519,6 +521,11 @@ async function receiptLine(
       sourceType,
       sourceId: normalizeOptional(input.sourceId),
       parentLotIds: input.parentLotIds || [],
+      ...(preservePacking ? {
+        packingKey: input.packingKey || null,
+        packingLabel: input.packingLabel || null,
+        packagingComponents: input.packagingComponents || [],
+      } : {}),
     }], { session });
   } else {
     if (!lot.campaignId && input.campaignId) lot.campaignId = input.campaignId;
@@ -1187,6 +1194,7 @@ export async function postTransfer(companyId, actorId, input = {}) {
     }, session, { updateAccounting: false });
     const entries = [issue];
     for (const allocation of issue.allocations) {
+      const sourceLot = await InventoryLot.findById(allocation.lotId).session(session).lean();
       const receipt = await receiptLine(companyId, {
         ...input,
         warehouseId: input.toWarehouseId,
@@ -1197,6 +1205,17 @@ export async function postTransfer(companyId, actorId, input = {}) {
         unitCost: allocation.unitCost,
         sourceType: 'TRANSFER',
         parentLotIds: [allocation.lotId],
+        preservePacking: true,
+        packingKey: sourceLot.packingKey,
+        packingLabel: sourceLot.packingLabel,
+        packagingComponents: sourceLot.packagingComponents,
+        campaignId: sourceLot.campaignId,
+        manufacturedAt: sourceLot.manufacturedAt,
+        expiresAt: sourceLot.expiresAt,
+        supplierPartyId: sourceLot.supplierPartyId,
+        supplierLotNo: sourceLot.supplierLotNo,
+        qualityStatus: sourceLot.qualityStatus,
+        processStatus: sourceLot.processStatus,
       }, session, { updateAccounting: false, skipSerials: true });
       entries.push(receipt);
     }
@@ -1371,6 +1390,7 @@ export async function postBlanketPacking(companyId, actorId, input = {}) {
       qualityStatus: 'AVAILABLE',
       processStatus: fromPackingKey === 'UNPACKED' ? 'AVAILABLE' : 'PACKED',
       packingKey: fromPackingKey,
+      lotNo: input.fromLotNo,
     }, session, { updateAccounting: false });
     const entries = [blanketIssue];
     for (const component of normalizedComponents) {

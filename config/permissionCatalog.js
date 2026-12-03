@@ -47,6 +47,9 @@ export const PERMISSION_CATALOG = [
   define('inventory:transfer', 'Transfer inventory'),
   define('inventory:repack', 'Repack inventory'),
 
+  define('dispatch:manage', 'Create and view office dispatch orders'),
+  define('dispatch:execute', 'Load and complete assigned dispatch orders'),
+
   define('warehouses:read', 'View warehouses'),
   define('warehouses:create', 'Create warehouses'),
   define('warehouses:update', 'Update warehouses'),
