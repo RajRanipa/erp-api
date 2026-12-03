@@ -3,14 +3,12 @@ import mongoose from 'mongoose';
 import { DateTime } from 'luxon';
 import DispatchOrder from '../models/DispatchOrder.js';
 import DocumentSequence from '../models/DocumentSequence.js';
-import InventoryLot from '../models/InventoryLot.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Party from '../models/Party.js';
 import SalesOrder from '../models/SalesOrder.js';
-import Warehouse from '../models/Warehouse.js';
 import { AppError } from '../utils/errorHandler.js';
 import { createDispatch } from './dispatchService.js';
-import { itemPickerSearchTokens } from './itemMasterService.js';
+import { groupStockPacking, stockItemFilters } from './inventoryService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_SALES_ORDER') => new AppError(message, { statusCode, code });
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -53,37 +51,18 @@ export function findSalesCustomers(actor, search) {
 }
 
 export async function findSalesItems(actor, search) {
-  const q = text(search, 150, 'item search').replace(/(\d)\s*[°º]\s*c\b/gi, '$1');
-  const tokens = itemPickerSearchTokens(q);
-  const filter = { companyId: actor.companyId, ...eligibleItems };
-  const limit = 40;
-  const find = (query, count) => ItemMaster.find(query).select(itemDetails).sort({ name: 1, sku: 1, _id: 1 }).limit(count).lean();
-  const items = await find(tokens.length ? { ...filter, searchTokens: { $all: tokens } } : filter, limit);
-  if (tokens.length && items.length < limit) {
-    // Older items may be missing indexed prefixes. Match their actual names,
-    // SKUs and specifications without changing the sales eligibility rules.
-    const words = tokens.map(token => {
-      const literal = escapeRegex(token);
-      const partialName = new RegExp(literal, 'i');
-      const match = new RegExp(`(?:^|[^a-z0-9])${literal}`, 'i');
-      return { $or: [{ searchTokens: token }, { name: partialName }, { sku: partialName },
-        { 'attributes.displayValue': match }, { 'attributes.normalizedValue': match }, { 'attributes.unit': match }] };
-    });
-    items.push(...await find({ ...filter, _id: { $nin: items.map(item => item._id) }, $and: words }, limit - items.length));
-  }
-  if (!items.length) return [];
-
-  const companyId = new mongoose.Types.ObjectId(String(actor.companyId));
-  const warehouses = await Warehouse.distinct('_id', { companyId, status: 'active' });
-  const lots = await InventoryLot.aggregate([
-    { $match: { companyId, itemId: { $in: items.map(item => item._id) }, warehouseId: { $in: warehouses },
-      status: 'OPEN', qualityStatus: 'AVAILABLE', processStatus: { $in: ['AVAILABLE', 'PACKED'] },
-      onHandQuantity: { $gt: 0 }, $expr: { $gt: ['$onHandQuantity', { $ifNull: ['$reservedQuantity', 0] }] } } },
-    { $group: { _id: '$itemId', labels: { $addToSet: { $ifNull: ['$packingLabel', 'Unpacked'] } } } },
-  ]);
-  const packingByItem = new Map(lots.map(({ _id, labels }) => [String(_id),
-    [...new Set(labels.map(label => label?.trim() || 'Unpacked'))].sort()]));
-  return items.map(item => ({ ...item, packingLabels: packingByItem.get(String(item._id)) || [] }));
+  const { companyId } = actor;
+  const query = { companyId, ...eligibleItems };
+  const stockFilter = stockItemFilters({ search: text(search, 150, 'item search') });
+  const candidates = await ItemMaster.distinct('_id', { ...query, ...stockFilter });
+  const groups = await groupStockPacking(companyId, candidates, { limit: 40 });
+  if (!groups.length) return [];
+  const items = await ItemMaster.find({ ...query, _id: { $in: groups.map(row => row._id) } }).select(itemDetails).lean();
+  const byId = new Map(items.map(item => [String(item._id), item]));
+  return groups.flatMap(({ _id, available, packingStock }) => {
+    const item = byId.get(String(_id));
+    return item ? [{ ...item, available, packingStock, packingLabels: [...new Set(packingStock.map(row => row.packing))] }] : [];
+  });
 }
 
 export function normalizeSalesOrder(input) {
@@ -92,9 +71,8 @@ export function normalizeSalesOrder(input) {
     if (!Number.isSafeInteger(line?.quantity) || line.quantity < 1) throw fail('Enter a positive whole quantity for each item.');
     return { itemId: id(line.itemId, 'item'), quantity: line.quantity };
   });
-  if (new Set(lines.map(line => line.itemId)).size !== lines.length || lines.reduce((total, line) => total + line.quantity, 0) > 1000) {
-    throw fail('Use one line per item and at most 1,000 units per order.');
-  }
+  if (new Set(lines.map(line => line.itemId)).size !== lines.length) throw fail('This item is already on the order. Update the quantity on its existing line.', 400, 'DUPLICATE_SALES_ITEM');
+  if (lines.reduce((total, line) => total + line.quantity, 0) > 1000) throw fail('Use at most 1,000 units per order.');
   const customerId = input.customerId ? id(input.customerId, 'customer') : null;
   const newCustomerName = text(input.newCustomerName, 160, 'new customer name').normalize('NFC').replace(/\s+/g, ' ');
   if ((customerId && newCustomerName) || (!customerId && newCustomerName.length < 2)) throw fail('Choose an existing customer or enter a new customer name.');

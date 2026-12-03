@@ -638,6 +638,21 @@ export function itemPickerSearchTokens(search) {
     .filter(Boolean).map(token => token.slice(0, 24)))].slice(0, 10);
 }
 
+export function stockItemSearchFilter(search) {
+  const terms = itemPickerSearchTokens(String(search || '').slice(0, 150).replace(/(\d)\s*[°º]\s*c\b/gi, '$1'));
+  if (!terms.length) return {};
+  // Search indexed prefixes, including item families. Also match real fields
+  // so older items without prefixes and partial item names still work.
+  return { $and: terms.map(term => {
+    const literal = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const partial = new RegExp(literal, 'i');
+    const specification = new RegExp(`(?:^|[^a-z0-9])${literal}`, 'i');
+    return { $or: [{ searchTokens: term }, { name: partial }, { sku: partial },
+      { 'attributes.displayValue': specification }, { 'attributes.normalizedValue': specification },
+      { 'attributes.unit': specification }] };
+  }) };
+}
+
 export async function listItemMasters(companyId, query = {}) {
   const limit = Math.min(Math.max(Number(query.limit) || 25, 1), 100);
   const filter = { companyId };

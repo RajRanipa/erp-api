@@ -3,6 +3,7 @@ import {
   inventorySummary,
   inventoryReceiptContext,
   listStock,
+  listBlanketStockByPacking,
   stockFilterOptions,
   listTransactions,
   listSerials,
@@ -14,6 +15,7 @@ import {
   transitionLotProcess,
   postTransfer,
 } from '../services/inventoryService.js';
+import { findSalesItems } from '../services/salesOrderService.js';
 import { sendCreated, sendSuccess } from '../utils/apiResponse.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
 import {
@@ -44,9 +46,11 @@ const idempotencyInput = req => ({
 
 export async function getInventoryStock(req, res) {
   try {
-    return sendSuccess(res, {
-      data: await listStock(companyIdFromRequest(req), req.query),
-    });
+    const companyId = companyIdFromRequest(req);
+    const data = req.query.view === 'sales-picker' ? await findSalesItems({ companyId }, req.query.search)
+      : req.query.view === 'packing' ? await listBlanketStockByPacking(companyId, req.query)
+      : await listStock(companyId, req.query);
+    return sendSuccess(res, { data });
   } catch (error) {
     return handleError(res, error, req);
   }

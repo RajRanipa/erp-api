@@ -11,7 +11,7 @@ import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import Warehouse from '../models/Warehouse.js';
 import Campaign from '../models/Campaign.js';
 import Company from '../models/Company.js';
-import { itemPickerSearchTokens, listItemSetup } from './itemMasterService.js';
+import { listItemSetup, stockItemSearchFilter } from './itemMasterService.js';
 import { AppError } from '../utils/errorHandler.js';
 import {
   flushInventoryFailureAlerts,
@@ -1593,10 +1593,7 @@ export async function listStock(companyId, query = {}) {
 }
 
 export function stockItemFilters(query = {}) {
-  const filter = {};
-  const search = String(query.search || '').slice(0, 150);
-  const tokens = itemPickerSearchTokens(search);
-  if (tokens.length) filter.searchTokens = { $all: tokens };
+  const filter = stockItemSearchFilter(query.search);
   if (query.itemClassId) {
     objectId(query.itemClassId, 'itemClassId');
     filter.itemClassId = query.itemClassId;
@@ -1607,6 +1604,57 @@ export function stockItemFilters(query = {}) {
     filter.attributes = { $elemMatch: { code: 'classification_temperature', normalizedValue: String(Number(raw)) } };
   }
   return filter;
+}
+
+// InventoryBalance is the same source used by the by-lot inventory view.
+// Group before joining lot metadata, and don't page-limit individual lots:
+// a packing group can have on-hand stock even when its available count is 0.
+export async function groupStockPacking(company, itemIds, { byWarehouse = false, qualityStatus, limit } = {}) {
+  if (!itemIds.length) return [];
+  objectId(company, 'company');
+  const companyId = new mongoose.Types.ObjectId(String(company));
+  const group = { itemId: '$_id.itemId', packingKey: { $ifNull: ['$lot.packingKey', { $toUpper: { $ifNull: ['$lot.packingLabel', 'UNPACKED'] } }] } };
+  if (byWarehouse) group.warehouseId = '$_id.warehouseId';
+
+  return InventoryBalance.aggregate([
+    { $match: { companyId, itemId: { $in: itemIds }, onHand: { $gt: 0 },
+      ...(qualityStatus ? { qualityStatus: normalizeCode(qualityStatus) } : {}) } },
+    { $group: { _id: { lotId: '$lotId', itemId: '$itemId', warehouseId: '$warehouseId' },
+      onHand: { $sum: '$onHand' }, available: { $sum: '$available' }, uom: { $first: '$baseUom' } } },
+    { $lookup: { from: InventoryLot.collection.name,
+      localField: '_id.lotId', foreignField: '_id', as: 'lot',
+      pipeline: [{ $match: { companyId } }, { $project: { packingKey: 1, packingLabel: 1 } }] } },
+    { $set: { lot: { $first: '$lot' } } },
+    { $group: { _id: group, onHand: { $sum: '$onHand' }, available: { $sum: '$available' },
+      packing: { $first: { $ifNull: ['$lot.packingLabel', 'Unpacked'] } }, uom: { $first: '$uom' } } },
+    { $set: { onHand: { $round: ['$onHand', 6] }, available: { $round: ['$available', 6] } } },
+    ...(byWarehouse ? [] : [
+      { $sort: { '_id.packingKey': 1 } },
+      { $group: { _id: '$_id.itemId', available: { $sum: '$available' }, packingStock: { $push: {
+        key: '$_id.packingKey', packing: '$packing', onHand: '$onHand', available: '$available',
+      } } } },
+      { $set: { available: { $round: ['$available', 6] } } },
+      { $sort: { available: -1, _id: 1 } },
+      ...(limit ? [{ $limit: limit }] : []),
+    ]),
+  ]);
+}
+
+export async function listBlanketStockByPacking(companyId, query = {}) {
+  const family = await ItemFamily.exists({ companyId, code: 'BLANKET' });
+  if (!family) return [];
+  const items = await ItemMaster.find({ companyId, familyId: family._id, ...stockItemFilters(query) })
+    .select('name sku attributes baseUom').sort({ name: 1, sku: 1 }).lean();
+  const groups = await groupStockPacking(companyId, items.map(item => item._id), { byWarehouse: true, qualityStatus: query.qualityStatus });
+  if (!groups.length) return [];
+  const warehouses = await Warehouse.find({ companyId, _id: { $in: groups.map(row => row._id.warehouseId) } }).select('name code').lean();
+  const itemById = new Map(items.map(item => [String(item._id), item]));
+  const warehouseById = new Map(warehouses.map(warehouse => [String(warehouse._id), warehouse]));
+  return groups.map(({ _id, packing, onHand, available, uom }) => ({
+    _id: `${_id.itemId}:${_id.warehouseId}:${_id.packingKey}`, item: itemById.get(String(_id.itemId)),
+    warehouse: warehouseById.get(String(_id.warehouseId)), packing, onHand: roundQuantity(onHand),
+    available: roundQuantity(available), uom,
+  })).sort((a, b) => a.item.sku.localeCompare(b.item.sku) || a.packing.localeCompare(b.packing) || a._id.localeCompare(b._id));
 }
 
 export async function stockFilterOptions(companyId) {

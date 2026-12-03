@@ -3,11 +3,14 @@ import test from 'node:test';
 import mongoose from 'mongoose';
 import Campaign from '../models/Campaign.js';
 import { campaignHighlight } from '../controllers/campaignController.js';
+import inventoryRoutes from '../routes/inventoryRoutes.js';
 import DispatchOrder, { DispatchSerialClaim } from '../models/DispatchOrder.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemMaster from '../models/ItemMaster.js';
+import ItemFamily from '../models/ItemFamily.js';
+import InventoryBalance from '../models/InventoryBalance.js';
 import Party from '../models/Party.js';
 import SalesOrder from '../models/SalesOrder.js';
 import Membership from '../models/Membership.js';
@@ -15,11 +18,25 @@ import Role from '../models/Role.js';
 import User from '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
 import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch } from '../services/dispatchService.js';
-import { listStock, postReceipt } from '../services/inventoryService.js';
+import { listBlanketStockByPacking, listStock, postReceipt } from '../services/inventoryService.js';
 import { assignSalesDispatch, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 
 const id = () => new mongoose.Types.ObjectId();
+
+test('sales picker view grants sales staff counts without access to inventory lot details', () => {
+  const [guard] = inventoryRoutes.stack.find(layer => layer.route?.path === '/stock').route.stack;
+  const seen = (view, permissions) => {
+    let code = 200;
+    const res = { status(status) { code = status; return this; }, json() {} };
+    guard.handle({ user: { permissions }, query: { view } }, res, () => {});
+    return code;
+  };
+  assert.equal(seen('sales-picker', ['salesorders:submit']), 200);
+  assert.equal(seen('packing', ['salesorders:submit']), 403);
+  assert.equal(seen(undefined, ['salesorders:submit']), 403);
+  assert.equal(seen('packing', ['inventory:read']), 200);
+});
 
 test('sales confirmation and dispatch are tenant-scoped and issue stock only on completion', {
   skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1',
@@ -39,6 +56,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     const roleId = id();
     const itemId = id();
     const itemClassId = id();
+    const familyId = id();
     await Warehouse.create({ _id: warehouseId, companyId, name: 'Test', code: 'TEST' });
     await Role.collection.insertOne({ _id: roleId, companyId, key: 'dispatcher', status: 'active', permissions: ['dispatch:execute'] });
     await User.collection.insertOne({ _id: dispatcherId, email: 'dispatcher@example.test', fullName: 'Test Dispatcher', status: 'active', isVerified: true });
@@ -61,10 +79,11 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     }
     assert.deepEqual((await dispatchAssignees(String(companyId))).map(user => user.name),
       ['full-access', 'owner', 'Test Dispatcher']);
-    await ItemMaster.collection.insertOne({ _id: itemId, companyId, itemClassId, sku: 'TEST-ROLL', name: 'Test roll',
+    await ItemFamily.collection.insertOne({ _id: familyId, companyId, itemClassId, code: 'BLANKET', name: 'Blanket' });
+    await ItemMaster.collection.insertOne({ _id: itemId, companyId, itemClassId, familyId, sku: 'TEST-ROLL', name: 'Test roll',
       status: 'active', baseUom: 'roll', trackingPolicy: { serialTracked: true }, capabilities: { inventory: true, sellable: true },
-      attributes: [{ code: 'classification_temperature', normalizedValue: '1260' }],
-      searchTokens: ['test', 'roll', '1260', '3650', '610', '50'],
+      attributes: [{ code: 'classification_temperature', normalizedValue: '1260' }, { code: 'density', normalizedValue: '128' }],
+      searchTokens: ['test', 'roll', '1260', '128', '3650', '610', '50'],
     });
     const actor = { companyId: String(companyId), userId: String(dispatcherId) };
     const office = { ...actor, userId: String(officeId) };
@@ -132,18 +151,26 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     const seller = { companyId: String(companyId), userId: String(id()) };
     const saleInput = { clientId: String(id()), newCustomerName: 'Test [Customer]', requestedDispatchDate: '2026-12-05',
       transportName: 'Test transporter', vehicleNo: 'test-2', lines: [{ itemId: String(itemId), quantity: 1 }] };
-    await InventoryLot.create({ companyId, itemId, warehouseId, lotNo: 'HOLD-PACKING-TEST',
-      qualityStatus: 'HOLD', onHandQuantity: 1, originalQuantity: 1, baseUom: 'roll', packingLabel: 'Held Carton' });
-    await InventoryLot.create({ companyId, itemId, warehouseId, lotNo: 'RESERVED-PACKING-TEST',
-      onHandQuantity: 1, reservedQuantity: 1, originalQuantity: 1, baseUom: 'roll', packingLabel: 'Reserved Carton' });
-    assert.deepEqual((await findSalesItems(seller, 'roll 1260'))[0].packingLabels, ['Plastic Bag']);
+    const held = await InventoryLot.create({ companyId, itemId, warehouseId, lotNo: 'HOLD-PACKING-TEST',
+      qualityStatus: 'HOLD', onHandQuantity: 3, originalQuantity: 3, baseUom: 'roll' });
+    await InventoryBalance.create({ companyId, itemId, warehouseId, lotId: held._id,
+      qualityStatus: 'HOLD', onHand: 3, available: 0, baseUom: 'roll' });
+    const inventoryPacking = await listBlanketStockByPacking(actor.companyId, { search: '1260 128' });
+    assert.deepEqual(inventoryPacking.map(({ packing, onHand, available }) => ({ packing, onHand, available })), [
+      { packing: 'Plastic Bag', onHand: 1, available: 1 }, { packing: 'Unpacked', onHand: 3, available: 0 },
+    ]);
+    const [pickerRow] = await findSalesItems(seller, '1260 128');
+    assert.equal(pickerRow.available, 1);
+    assert.deepEqual(pickerRow.packingStock.map(({ packing, onHand, available }) => ({ packing, onHand, available })),
+      inventoryPacking.map(({ packing, onHand, available }) => ({ packing, onHand, available })));
     await ItemMaster.collection.updateOne({ _id: itemId }, { $unset: { searchTokens: '' } });
     const legacyProducts = await findSalesItems(seller, '1260°C roll');
     assert.equal(legacyProducts.length, 1);
-    assert.deepEqual(legacyProducts[0].packingLabels, ['Plastic Bag']);
+    assert.deepEqual(legacyProducts[0].packingLabels, ['Plastic Bag', 'Unpacked']);
     assert.equal((await findSalesItems(seller, 'TEST-RO')).length, 1);
     assert.equal((await findSalesItems(seller, 'oll')).length, 1);
     assert.equal((await findSalesItems({ ...seller, companyId: String(id()) }, 'TEST-RO')).length, 0);
+    await assert.rejects(createSalesOrder(seller, { ...saleInput, lines: [...saleInput.lines, ...saleInput.lines] }), { code: 'DUPLICATE_SALES_ITEM' });
     const sale = await createSalesOrder(seller, saleInput);
     const saleId = String(sale._id);
     assert.equal(String((await createSalesOrder(seller, saleInput))._id), saleId);
@@ -185,7 +212,9 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await completeDispatch(actor, String(finalLoad._id));
     assert.equal((await getSalesOrder(seller, saleId, false)).status, 'DISPATCHED');
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 0);
-    assert.deepEqual((await findSalesItems(seller, 'Test roll'))[0].packingLabels, []);
+    const [remaining] = await findSalesItems(seller, 'Test roll');
+    assert.equal(remaining.available, 0);
+    assert.deepEqual(remaining.packingLabels, ['Unpacked']);
 
     const pad = await SalesOrder.insertMany(Array.from({ length: 40 }, (_, index) => ({
       companyId, number: `PAGINATION-${index}`, customerId: sale.customerId,

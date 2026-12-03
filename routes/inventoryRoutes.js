@@ -29,7 +29,9 @@ router.post(
   roleAuth('inventory:receipt'),
   replayGatewayInventoryRecords,
 );
-router.get('/stock', roleAuth('inventory:read'), getInventoryStock);
+const readSalesPicker = roleAuth('salesorders:submit');
+const readInventory = roleAuth('inventory:read');
+router.get('/stock', (req, res, next) => (req.query.view === 'sales-picker' ? readSalesPicker : readInventory)(req, res, next), getInventoryStock);
 router.get('/stock/filters', roleAuth('inventory:read'), getStockFilters);
 router.get('/transactions', roleAuth('inventory:read'), getInventoryTransactions);
 router.get('/serials', roleAuth('inventory:read'), getInventorySerials);
