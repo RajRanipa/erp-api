@@ -14,6 +14,7 @@ const deviceSchema = new Schema({
   companyId: { type: objectId, required: true },
   sales: Boolean,
   dispatch: Boolean,
+  orderCard: Boolean,
 }, { timestamps: true });
 deviceSchema.index({ companyId: 1, sales: 1 });
 deviceSchema.index({ companyId: 1, userId: 1, dispatch: 1 });
@@ -60,19 +61,21 @@ export async function mobilePushSettings(actor, refresh, input) {
   if (!login) throw new AppError('Sign in again to manage this phone’s alerts.', { statusCode: 401 });
   const scope = { loginId: login._id, companyId, userId };
   if (input === undefined) {
-    const existing = await MobilePushDevice.findOne(scope).select('sales dispatch').lean();
+    const existing = await MobilePushDevice.findOne(scope).select('sales dispatch orderCard').lean();
     return { configured: mobilePushConfigured(),
       sales: allowed(actor, 'sales') && existing?.sales === true,
-      dispatch: allowed(actor, 'dispatch') && existing?.dispatch === true };
+      dispatch: allowed(actor, 'dispatch') && existing?.dispatch === true,
+      orderCard: existing?.orderCard === true };
   }
   if (input == null || (input.sales === false && input.dispatch === false)) {
     await MobilePushDevice.deleteOne(scope);
     return { sales: false, dispatch: false };
   }
   if (!mobilePushConfigured()) throw new AppError('Push delivery is not configured on the ERP server.', { statusCode: 503 });
-  const { token, sales, dispatch } = input;
+  const { token, sales, dispatch, orderCard = false } = input;
   if (typeof token !== 'string' || !/^[a-zA-Z0-9:_-]{20,4096}$/.test(token)
-      || typeof sales !== 'boolean' || typeof dispatch !== 'boolean') {
+      || typeof sales !== 'boolean' || typeof dispatch !== 'boolean'
+      || typeof orderCard !== 'boolean') {
     throw new AppError('Invalid notification settings.', { statusCode: 400 });
   }
   if ((sales && !allowed(actor, 'sales')) || (dispatch && !allowed(actor, 'dispatch'))) {
@@ -80,7 +83,7 @@ export async function mobilePushSettings(actor, refresh, input) {
   }
   // Rotation keeps the same refresh document ID; an installation can point at only one login.
   await MobilePushDevice.deleteMany({ ...scope, _id: { $ne: token } });
-  await MobilePushDevice.updateOne({ _id: token }, { $set: { ...scope, sales, dispatch } }, { upsert: true });
+  await MobilePushDevice.updateOne({ _id: token }, { $set: { ...scope, sales, dispatch, orderCard } }, { upsert: true });
   return { sales, dispatch };
 }
 
@@ -126,6 +129,9 @@ async function sendToDevices({ kind, companyId, userId, createdAt, tag, ttl, tes
   let retry = false;
   let sent = 0;
   const alert = alerts[kind];
+  const title = test ? alert.testTitle : alert.title;
+  const body = test ? 'Notification test only. No order was created.' : alert.body;
+  const android = { priority: 'HIGH', ttl: `${ttl}s` };
   for (const device of devices) {
     const login = active.get(String(device.loginId));
     if (!login || String(login.userId) !== String(device.userId)) {
@@ -136,14 +142,15 @@ async function sendToDevices({ kind, companyId, userId, createdAt, tag, ttl, tes
     if (!contexts.has(userId)) contexts.set(userId, await resolveAccessContext({ companyId, userId }));
     if (!canReceive(contexts.get(userId), login, kind)) continue;
     try {
-      await send({
-        token: device._id,
-        notification: {
-          title: test ? alert.testTitle : alert.title,
-          body: test ? 'Notification test only. No order was created.' : alert.body,
-        },
-        android: { priority: 'HIGH', ttl: `${ttl}s`,
-          notification: { channel_id: 'erp_order_alerts', tag, icon: alert.icon, visibility: 'PRIVATE' } },
+      // Data-only delivery lets the installed client draw the card in the background.
+      // Older builds still receive a standard Firebase notification.
+      await send(device.orderCard === true ? {
+        token: device._id, android, data: { format: 'erp-order-card-v1', kind, title, body, tag },
+      } : {
+        token: device._id, notification: { title, body },
+        android: { ...android, notification: {
+          channel_id: 'erp_order_alerts', tag, icon: alert.icon, visibility: 'PRIVATE',
+        } },
       });
       sent++;
     } catch (error) {

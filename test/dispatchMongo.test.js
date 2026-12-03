@@ -81,7 +81,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await login.save();
     await assert.rejects(mobilePushSettings(phoneOwner, refresh), { statusCode: 401 });
     assert.deepEqual(await mobilePushSettings(phoneOwner, rotated),
-      { configured: true, sales: false, dispatch: true });
+      { configured: true, sales: false, dispatch: true, orderCard: false });
     await mobilePushSettings(phoneOwner, rotated, null);
     assert.equal((await mobilePushSettings(phoneOwner, rotated)).dispatch, false);
     for (const [index, [key, permissions, company, status, userStatus, isVerified, membershipStatus, isOwner]] of [
@@ -121,6 +121,21 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     assert.deepEqual(fakeMessages.map(message => message.android.notification.icon),
       ['ic_erp_sales_notification', 'ic_erp_dispatch_notification']);
     assert.ok(fakeMessages.every(message => message.notification.title.startsWith('Test')));
+    await mobilePushSettings(owner, ownerRefresh, { token: ownerDevice, sales: true, dispatch: true, orderCard: true });
+    assert.equal((await mobilePushSettings(owner, ownerRefresh)).orderCard, true);
+    const nativeCards = [];
+    for (const kind of ['sales', 'dispatch']) {
+      await sendMobileTestAlert(owner, kind, async message => nativeCards.push(message));
+    }
+    assert.deepEqual(nativeCards.map(message => message.data.kind), ['sales', 'dispatch']);
+    for (const message of nativeCards) {
+      assert.equal(message.token, ownerDevice);
+      assert.equal(message.data.format, 'erp-order-card-v1');
+      assert.equal(message.android.priority, 'HIGH');
+      assert.equal(message.notification, undefined);
+      assert.equal(message.android.notification, undefined);
+      assert.match(message.data.title, /^Test/);
+    }
     assert.equal(await pushEvents.countDocuments({ companyId }), 0);
     assert.equal(await DispatchOrder.countDocuments({ companyId }), 0);
     assert.equal(await SalesOrder.countDocuments({ companyId }), 0);
