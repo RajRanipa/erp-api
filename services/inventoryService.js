@@ -11,6 +11,7 @@ import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import Warehouse from '../models/Warehouse.js';
 import Campaign from '../models/Campaign.js';
 import Company from '../models/Company.js';
+import { itemPickerSearchTokens, listItemSetup } from './itemMasterService.js';
 import { AppError } from '../utils/errorHandler.js';
 import {
   flushInventoryFailureAlerts,
@@ -1555,23 +1556,12 @@ export async function transitionLotProcess(companyId, actorId, input = {}) {
 export async function listStock(companyId, query = {}) {
   const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200);
   const filter = { companyId };
-  if (query.search) {
-    const tokens = String(query.search)
-      .trim()
-      .toLowerCase()
-      .split(/[^a-z0-9°]+/)
-      .filter(Boolean)
-      .map(token => token.slice(0, 24))
-      .slice(0, 8);
-    if (tokens.length) {
-      filter.itemId = {
-        $in: await ItemMaster.find({
-          companyId,
-          searchTokens: { $all: tokens },
-        }).distinct('_id'),
-      };
-    }
+  const itemFilter = stockItemFilters(query);
+  if (Object.keys(itemFilter).length) {
+    filter.itemId = { $in: await ItemMaster.find({ companyId, ...itemFilter }).distinct('_id') };
   }
+  const restrictItem = filter.itemId?.$in;
+  if (query.itemId && restrictItem && !restrictItem.some(id => String(id) === String(query.itemId))) return [];
   if (query.itemId) filter.itemId = query.itemId;
   if (query.warehouseId) filter.warehouseId = query.warehouseId;
   if (query.qualityStatus) filter.qualityStatus = normalizeCode(query.qualityStatus);
@@ -1600,6 +1590,35 @@ export async function listStock(companyId, query = {}) {
       ? null
       : Number(Number(row.catchOnHand).toFixed(3)),
   }));
+}
+
+export function stockItemFilters(query = {}) {
+  const filter = {};
+  const search = String(query.search || '').slice(0, 150);
+  const tokens = itemPickerSearchTokens(search);
+  if (tokens.length) filter.searchTokens = { $all: tokens };
+  if (query.itemClassId) {
+    objectId(query.itemClassId, 'itemClassId');
+    filter.itemClassId = query.itemClassId;
+  }
+  if (query.temperature) {
+    const raw = String(query.temperature).trim();
+    if (!/^\d{1,5}$/.test(raw)) throw fail('Invalid classification temperature', 400, 'INVALID_TEMPERATURE');
+    filter.attributes = { $elemMatch: { code: 'classification_temperature', normalizedValue: String(Number(raw)) } };
+  }
+  return filter;
+}
+
+export async function stockFilterOptions(companyId) {
+  const [{ classes, attributes }, warehouseCount] = await Promise.all([
+    listItemSetup(companyId), Warehouse.countDocuments({ companyId }),
+  ]);
+  return {
+    categories: classes.filter(row => row.capabilities?.inventory).map(({ _id, code, name }) => ({ _id, code, name })),
+    temperatures: (attributes.find(row => row.code === 'classification_temperature')?.allowedValues || [])
+      .filter(row => row.active !== false).map(({ value, label }) => ({ value: String(value), label })),
+    warehouseCount,
+  };
 }
 
 export async function listTransactions(companyId, query = {}) {

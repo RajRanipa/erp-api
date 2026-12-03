@@ -10,6 +10,7 @@ import {
   validateCampaign,
   activeCampaigns,
   campaignOverview,
+  campaignHighlight,
   campaignProductionReport,
   campaignProductionRecords,
 } from '../controllers/campaignController.js';
@@ -21,6 +22,7 @@ router.use(auth);
 router.get('/active', roleAuth('campaigns:read'), activeCampaigns);
 
 router.get('/overview', roleAuth('campaigns:read'), campaignOverview);
+router.get('/highlight', roleAuth('campaigns:read'), campaignHighlight);
 
 router.get('/', roleAuth('campaigns:read'), listCampaigns);
 

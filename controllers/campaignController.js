@@ -164,6 +164,24 @@ export const listCampaigns = async (req, res) => {
   }
 };
 
+export const campaignHighlight = async (req, res) => {
+  try {
+    const companyId = companyIdFromRequest(req);
+    if (!mongoose.isValidObjectId(companyId)) {
+      throw new AppError('A valid company is required', { statusCode: 400, code: 'INVALID_COMPANY' });
+    }
+    const findByStatus = (status, sort) => Campaign.findOne({ companyId, status })
+      .select('name status startDate endDate').sort(sort).lean();
+    const recentStart = { startDate: -1, createdAt: -1, _id: -1 };
+    const campaign = await findByStatus('RUNNING', recentStart)
+      || await findByStatus('COMPLETED', { endDate: -1, ...recentStart })
+      || await findByStatus('PLANNED', { createdAt: -1, _id: -1 });
+    return res.status(200).json({ data: campaign || null });
+  } catch (err) {
+    return handleError(res, err, req);
+  }
+};
+
 export const campaignOverview = async (req, res) => {
   try {
     const companyId = companyIdFromRequest(req);

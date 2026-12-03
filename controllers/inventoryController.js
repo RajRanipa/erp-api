@@ -3,6 +3,7 @@ import {
   inventorySummary,
   inventoryReceiptContext,
   listStock,
+  stockFilterOptions,
   listTransactions,
   listSerials,
   postConversion,
@@ -46,6 +47,14 @@ export async function getInventoryStock(req, res) {
     return sendSuccess(res, {
       data: await listStock(companyIdFromRequest(req), req.query),
     });
+  } catch (error) {
+    return handleError(res, error, req);
+  }
+}
+
+export async function getStockFilters(req, res) {
+  try {
+    return sendSuccess(res, { data: await stockFilterOptions(companyIdFromRequest(req)) });
   } catch (error) {
     return handleError(res, error, req);
   }

@@ -7,6 +7,7 @@ import {
   createOpeningStockAdjustment,
   createInventoryTransfer,
   getInventoryStock,
+  getStockFilters,
   getInventorySummary,
   getInventoryReceiptContext,
   getInventorySerials,
@@ -29,6 +30,7 @@ router.post(
   replayGatewayInventoryRecords,
 );
 router.get('/stock', roleAuth('inventory:read'), getInventoryStock);
+router.get('/stock/filters', roleAuth('inventory:read'), getStockFilters);
 router.get('/transactions', roleAuth('inventory:read'), getInventoryTransactions);
 router.get('/serials', roleAuth('inventory:read'), getInventorySerials);
 router.post('/receipts', roleAuth('inventory:receipt'), createInventoryReceipt);

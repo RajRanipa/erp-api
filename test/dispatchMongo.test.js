@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import mongoose from 'mongoose';
+import Campaign from '../models/Campaign.js';
+import { campaignHighlight } from '../controllers/campaignController.js';
 import DispatchOrder, { DispatchSerialClaim } from '../models/DispatchOrder.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
@@ -10,8 +12,8 @@ import Membership from '../models/Membership.js';
 import Role from '../models/Role.js';
 import User from '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
-import { captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch } from '../services/dispatchService.js';
-import { postReceipt } from '../services/inventoryService.js';
+import { captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch } from '../services/dispatchService.js';
+import { listStock, postReceipt } from '../services/inventoryService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 
 const id = () => new mongoose.Types.ObjectId();
@@ -33,6 +35,7 @@ test('dispatch rolls back a rejected load and posts a complete load exactly once
     const officeId = id();
     const roleId = id();
     const itemId = id();
+    const itemClassId = id();
     await Warehouse.create({ _id: warehouseId, companyId, name: 'Test', code: 'TEST' });
     await Role.collection.insertOne({ _id: roleId, companyId, key: 'dispatcher', status: 'active', permissions: ['dispatch:execute'] });
     await User.collection.insertOne({ _id: dispatcherId, email: 'dispatcher@example.test', fullName: 'Test Dispatcher', status: 'active', isVerified: true });
@@ -55,14 +58,32 @@ test('dispatch rolls back a rejected load and posts a complete load exactly once
     }
     assert.deepEqual((await dispatchAssignees(String(companyId))).map(user => user.name),
       ['full-access', 'owner', 'Test Dispatcher']);
-    await ItemMaster.collection.insertOne({ _id: itemId, companyId, sku: 'TEST-ROLL', name: 'Test roll',
-      status: 'active', baseUom: 'roll', trackingPolicy: { serialTracked: true }, capabilities: { inventory: true } });
+    await ItemMaster.collection.insertOne({ _id: itemId, companyId, itemClassId, sku: 'TEST-ROLL', name: 'Test roll',
+      status: 'active', baseUom: 'roll', trackingPolicy: { serialTracked: true }, capabilities: { inventory: true },
+      attributes: [{ code: 'classification_temperature', normalizedValue: '1260' }],
+      searchTokens: ['test', 'roll', '1260', '3650', '610', '50'],
+    });
     const actor = { companyId: String(companyId), userId: String(dispatcherId) };
     const office = { ...actor, userId: String(officeId) };
+    const fixtureStart = new Date('2026-11-28T00:00:00.000Z');
+    await Campaign.create({ companyId, name: 'Last finished', startDate: fixtureStart, endDate: fixtureStart, status: 'COMPLETED' });
+    await Campaign.create({ companyId, name: 'Upcoming', startDate: new Date('2026-12-03T00:00:00.000Z'), status: 'PLANNED' });
+    await Campaign.create({ companyId: id(), name: 'Other company', startDate: fixtureStart, status: 'RUNNING' });
+    const highlight = async () => {
+      let payload;
+      await campaignHighlight({ user: actor }, { status(code) { assert.equal(code, 200); return this; }, json(body) { payload = body; } });
+      return payload?.data;
+    };
+    assert.equal((await highlight()).name, 'Last finished');
+    await Campaign.create({ companyId, name: 'On the line', startDate: fixtureStart, status: 'RUNNING' });
+    assert.equal((await highlight()).name, 'On the line');
     const receipt = await postReceipt(actor.companyId, office.userId, {
       itemId, warehouseId, quantity: 2, unitCost: 10, lotNo: 'TEST-STOCK', idempotencyKey: 'fixture-stock',
     });
     const lotId = receipt.transaction.entries[0].lotId;
+    await InventoryLot.updateOne({ _id: lotId }, { packingLabel: 'Plastic Bag' });
+    assert.equal((await listStock(actor.companyId, { search: 'test 3650x610x50', temperature: '1260', itemClassId })).length, 1);
+    assert.equal((await listStock(actor.companyId, { search: 'test', temperature: '1425', itemClassId })).length, 0);
     const serial = await InventorySerial.create({ companyId, itemId, lotId, warehouseId, serialNo: generateInventorySerial() });
     const assign = (reference, lotNo) => createDispatch(office, {
       clientId: String(id()), warehouseId: String(warehouseId), assignedTo: actor.userId, reference, vehicleNo: 'TEST',
@@ -78,13 +99,27 @@ test('dispatch rolls back a rejected load and posts a complete load exactly once
     assert.equal((await DispatchOrder.findById(bad._id)).status, 'ASSIGNED');
 
     const good = await assign('Truck 1', 'TEST-STOCK');
-    await captureScan(actor, String(good._id), serial.serialNo);
+    const load = await getDispatchLoadDetails(actor, String(good._id));
+    assert.equal(load.lines[0].product.attributes[0].normalizedValue, '1260');
+    assert.deepEqual(load.lines[0].packingLabels, ['Plastic Bag']);
+    const officeLoad = await getDispatchLoadDetails(office, String(good._id), true);
+    assert.deepEqual(officeLoad.lines[0].packingLabels, ['Plastic Bag']);
+    await assert.rejects(getDispatchLoadDetails({ ...office, companyId: String(id()) }, String(good._id), true), { code: 'DISPATCH_NOT_FOUND' });
+    const before = (await listDispatch(office, true)).find(row => row._id.equals(good._id));
+    assert.equal(before.scanCount, 0);
+    assert.equal('scans' in before, false);
+    assert.deepEqual(await captureScan(actor, String(good._id), serial.serialNo, { summary: true }), { added: true, scanned: 1, required: 1 });
+    assert.deepEqual(await captureScan(actor, String(good._id), serial.serialNo, { summary: true }), { added: false, scanned: 1, required: 1 });
+    const after = (await listDispatch(office, true, 'ASSIGNED')).find(row => row._id.equals(good._id));
+    assert.equal(after.scanCount, 1);
+    assert.equal('scans' in after, false);
     const repeatScan = await captureScan(actor, String(good._id), serial.serialNo);
     assert.equal(repeatScan.scans.length, 1);
     const completed = await completeDispatch(actor, String(good._id));
     assert.equal(completed.status, 'COMPLETED');
     assert.equal(completed.scans[0].serialNo, serial.serialNo);
     assert.equal(completed.transactionIds.length, 1);
+    assert.deepEqual((await getDispatchLoadDetails(actor, String(good._id))).lines[0].packingLabels, ['Plastic Bag']);
     await completeDispatch(actor, String(good._id));
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 1);
     assert.equal(await DispatchSerialClaim.countDocuments(), 1);

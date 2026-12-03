@@ -1,6 +1,8 @@
 import mongoose from 'mongoose';
 import DispatchOrder, { DispatchSerialClaim } from '../models/DispatchOrder.js';
 import InventorySerial from '../models/InventorySerial.js';
+import InventoryLot from '../models/InventoryLot.js';
+import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Membership from '../models/Membership.js';
 import Role from '../models/Role.js';
@@ -115,6 +117,15 @@ const orderFilter = (actor, office) => ({
 export function listDispatch(actor, office, status) {
   const filter = orderFilter(actor, office);
   if (['ASSIGNED', 'COMPLETED', 'CANCELLED'].includes(status)) filter.status = status;
+  if (office) {
+    return DispatchOrder.aggregate([
+      { $match: { ...filter, companyId: new mongoose.Types.ObjectId(String(actor.companyId)) } },
+      { $sort: { createdAt: -1, _id: -1 } },
+      { $limit: 100 },
+      { $set: { scanCount: { $size: { $ifNull: ['$scans', []] } } } },
+      { $project: { scans: 0, notes: 0, transactionIds: 0 } },
+    ]);
+  }
   return DispatchOrder.find(filter).select('-scans -notes -transactionIds')
     .sort({ createdAt: -1, _id: -1 }).limit(100).lean();
 }
@@ -126,16 +137,66 @@ export async function getDispatch(actor, id, office, session) {
   return order;
 }
 
+export async function getDispatchLoadDetails(actor, id, office = false) {
+  const saved = await getDispatch(actor, id, office);
+  const order = saved.toObject();
+  if (!order.lines.length) return order;
+  const { companyId, warehouseId } = order;
+  const products = ItemMaster.find({ companyId, _id: { $in: order.lines.map(line => line.itemId) } })
+    .select('name sku attributes baseUom').lean();
+  let packing;
+  if (order.status === 'COMPLETED') {
+    const transactions = await InventoryTransaction.find({ companyId, _id: { $in: order.transactionIds } })
+      .select('entries.allocations.lotId').lean();
+    const lots = transactions.flatMap(row => row.entries.flatMap(entry => entry.allocations.map(allocation => allocation.lotId)));
+    packing = InventoryLot.find({ companyId, warehouseId, _id: { $in: lots } }).select('itemId packingLabel').lean();
+  } else if (order.status === 'ASSIGNED') {
+    packing = InventoryLot.aggregate([
+      { $match: { companyId, warehouseId, status: 'OPEN', qualityStatus: 'AVAILABLE',
+        processStatus: { $in: ['AVAILABLE', 'PACKED'] }, onHandQuantity: { $gt: 0 },
+        $or: order.lines.map(line => {
+          const key = line.packingKey?.trim().toUpperCase();
+          return { itemId: line.itemId, ...(line.lotNo ? { lotNo: line.lotNo.trim().toUpperCase() } : {}),
+            ...(key ? { packingKey: key === 'UNPACKED' ? null : key } : {}) };
+        }),
+      } },
+      { $group: { _id: { itemId: '$itemId', packingLabel: '$packingLabel' } } },
+      { $replaceWith: '$_id' },
+    ]);
+  } else {
+    packing = [];
+  }
+  const [items, lots] = await Promise.all([products, packing]);
+  const byId = new Map(items.map(item => [String(item._id), item]));
+  const packingByItem = new Map();
+  for (const lot of lots) {
+    const key = String(lot.itemId);
+    if (!packingByItem.has(key)) packingByItem.set(key, new Set());
+    packingByItem.get(key).add(lot.packingLabel || 'Unpacked');
+  }
+  return {
+    ...order,
+    lines: order.lines.map(line => ({ ...line, product: byId.get(String(line.itemId)) || null,
+      packingLabels: [...(packingByItem.get(String(line.itemId)) || [])].sort(),
+    })),
+  };
+}
+
 const requireOpen = order => {
   if (order.status !== 'ASSIGNED') throw fail('Dispatch order is closed', 409, 'DISPATCH_CLOSED');
 };
 
-export function captureScan(actor, id, code) {
+export function captureScan(actor, id, code, { summary = false } = {}) {
   const serialNo = serialFromScan(code);
   return mongoose.connection.transaction(async session => {
     const order = await getDispatch(actor, id, false, session);
     requireOpen(order);
-    if (order.scans.some(row => row.serialNo === serialNo)) return order;
+    const result = added => summary ? {
+      added,
+      scanned: order.scans.length,
+      required: order.lines.reduce((sum, line) => sum + line.quantity, 0),
+    } : order;
+    if (order.scans.some(row => row.serialNo === serialNo)) return result(false);
     const serial = await InventorySerial.findOne({ companyId: actor.companyId, serialNo,
       qualityStatus: 'ACCEPTED', state: 'AVAILABLE' }).session(session).lean();
     if (!serial) throw fail('Accepted product serial was not found in this company', 404, 'DISPATCH_SERIAL_NOT_FOUND');
@@ -150,7 +211,7 @@ export function captureScan(actor, id, code) {
     }
     order.scans.push({ serialId: serial._id, serialNo, itemId: serial.itemId, scannedBy: actor.userId });
     await order.save({ session });
-    return order;
+    return result(true);
   });
 }
 
