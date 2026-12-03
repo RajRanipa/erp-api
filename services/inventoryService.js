@@ -1607,8 +1607,7 @@ export function stockItemFilters(query = {}) {
 }
 
 // InventoryBalance is the same source used by the by-lot inventory view.
-// Group before joining lot metadata, and don't page-limit individual lots:
-// a packing group can have on-hand stock even when its available count is 0.
+// Group before joining lot metadata, and don't page-limit individual lots.
 export async function groupStockPacking(company, itemIds, { byWarehouse = false, qualityStatus, limit } = {}) {
   if (!itemIds.length) return [];
   objectId(company, 'company');
@@ -1628,6 +1627,9 @@ export async function groupStockPacking(company, itemIds, { byWarehouse = false,
     { $group: { _id: group, onHand: { $sum: '$onHand' }, available: { $sum: '$available' },
       packing: { $first: { $ifNull: ['$lot.packingLabel', 'Unpacked'] } }, uom: { $first: '$uom' } } },
     { $set: { onHand: { $round: ['$onHand', 6] }, available: { $round: ['$available', 6] } } },
+    { $match: { $or: [{ available: { $gt: 0 } }, { $and: [
+      { '_id.packingKey': { $not: /^unpacked$/i } }, { packing: { $not: /^\s*unpacked\s*$/i } },
+    ] }] } },
     ...(byWarehouse ? [] : [
       { $sort: { '_id.packingKey': 1 } },
       { $group: { _id: '$_id.itemId', available: { $sum: '$available' }, packingStock: { $push: {

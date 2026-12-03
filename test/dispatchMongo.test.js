@@ -17,7 +17,7 @@ import Membership from '../models/Membership.js';
 import Role from '../models/Role.js';
 import User from '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
-import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch } from '../services/dispatchService.js';
+import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch, removeDispatchScan } from '../services/dispatchService.js';
 import { listBlanketStockByPacking, listStock, postReceipt } from '../services/inventoryService.js';
 import { assignSalesDispatch, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
@@ -116,11 +116,23 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await assert.rejects(completeDispatch(actor, String(bad._id)), { code: 'DISPATCH_INCOMPLETE' });
     await captureScan(actor, String(bad._id), serial.serialNo);
     await assert.rejects(completeDispatch(actor, String(bad._id)), { code: 'INSUFFICIENT_STOCK' });
-    assert.equal(await DispatchSerialClaim.countDocuments(), 0);
+    assert.equal((await DispatchSerialClaim.findById(serial._id)).state, 'RESERVED');
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 2);
     assert.equal((await DispatchOrder.findById(bad._id)).status, 'ASSIGNED');
 
     const good = await assign('Truck 1', 'TEST-STOCK');
+    await assert.rejects(captureScan(actor, String(good._id), serial.serialNo), { code: 'SERIAL_RESERVED_ON_OTHER_DISPATCH' });
+    await removeDispatchScan(actor, String(bad._id), serial.serialNo);
+    assert.equal(await DispatchSerialClaim.countDocuments(), 0);
+
+    const legacyScan = { serialId: serial._id, serialNo: serial.serialNo, itemId, scannedBy: dispatcherId };
+    const old = await assign('Legacy duplicate', 'TEST-STOCK');
+    await DispatchOrder.updateMany({ _id: { $in: [bad._id, old._id] } }, { $push: { scans: legacyScan } });
+    assert.deepEqual((await getDispatchLoadDetails(actor, String(bad._id))).conflictingSerials, [serial.serialNo]);
+    await assert.rejects(completeDispatch(actor, String(old._id)), { code: 'SERIAL_RESERVED_ON_OTHER_DISPATCH' });
+    await assert.rejects(captureScan(actor, String(good._id), serial.serialNo), { code: 'SERIAL_RESERVED_ON_OTHER_DISPATCH' });
+    await removeDispatchScan(actor, String(old._id), serial.serialNo);
+    await removeDispatchScan(actor, String(bad._id), serial.serialNo);
     const load = await getDispatchLoadDetails(actor, String(good._id));
     assert.equal(load.lines[0].product.attributes[0].normalizedValue, '1260');
     assert.deepEqual(load.lines[0].packingLabels, ['Plastic Bag']);
@@ -145,8 +157,9 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await completeDispatch(actor, String(good._id));
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 1);
     assert.equal(await DispatchSerialClaim.countDocuments(), 1);
+    assert.equal((await DispatchSerialClaim.findById(serial._id)).state, 'DISPATCHED');
     assert.equal(await InventoryTransaction.countDocuments({ referenceType: 'DISPATCH_ORDER' }), 1);
-    await assert.rejects(completeDispatch(actor, String(bad._id)), { code: 'SERIAL_ALREADY_DISPATCHED' });
+    await assert.rejects(captureScan(actor, String(bad._id), serial.serialNo), { code: 'SERIAL_ALREADY_DISPATCHED' });
 
     const seller = { companyId: String(companyId), userId: String(id()) };
     const saleInput = { clientId: String(id()), newCustomerName: 'Test [Customer]', requestedDispatchDate: '2026-12-05',
@@ -157,7 +170,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
       qualityStatus: 'HOLD', onHand: 3, available: 0, baseUom: 'roll' });
     const inventoryPacking = await listBlanketStockByPacking(actor.companyId, { search: '1260 128' });
     assert.deepEqual(inventoryPacking.map(({ packing, onHand, available }) => ({ packing, onHand, available })), [
-      { packing: 'Plastic Bag', onHand: 1, available: 1 }, { packing: 'Unpacked', onHand: 3, available: 0 },
+      { packing: 'Plastic Bag', onHand: 1, available: 1 },
     ]);
     const [pickerRow] = await findSalesItems(seller, '1260 128');
     assert.equal(pickerRow.available, 1);
@@ -166,7 +179,16 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await ItemMaster.collection.updateOne({ _id: itemId }, { $unset: { searchTokens: '' } });
     const legacyProducts = await findSalesItems(seller, '1260°C roll');
     assert.equal(legacyProducts.length, 1);
-    assert.deepEqual(legacyProducts[0].packingLabels, ['Plastic Bag', 'Unpacked']);
+    assert.deepEqual(legacyProducts[0].packingLabels, ['Plastic Bag']);
+    const unpacked = await InventoryLot.create({ companyId, itemId, warehouseId, lotNo: 'AVAILABLE-UNPACKED',
+      onHandQuantity: 2, originalQuantity: 2, baseUom: 'roll' });
+    const unpackedBalance = await InventoryBalance.create({ companyId, itemId, warehouseId, lotId: unpacked._id,
+      onHand: 2, available: 2, baseUom: 'roll' });
+    const unpackedSummary = (await findSalesItems(seller, '1260 128'))[0].packingStock.find(row => row.packing === 'Unpacked');
+    assert.deepEqual({ onHand: unpackedSummary.onHand, available: unpackedSummary.available }, { onHand: 5, available: 2 });
+    await InventoryBalance.updateOne({ _id: unpackedBalance._id }, { available: 0 });
+    const preview = await assign('Unrestricted packing');
+    assert.deepEqual((await getDispatchLoadDetails(actor, String(preview._id))).lines[0].packingLabels, ['Plastic Bag']);
     assert.equal((await findSalesItems(seller, 'TEST-RO')).length, 1);
     assert.equal((await findSalesItems(seller, 'oll')).length, 1);
     assert.equal((await findSalesItems({ ...seller, companyId: String(id()) }, 'TEST-RO')).length, 0);
@@ -195,6 +217,8 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     ]);
     assert.equal(String(salesLoad._id), String(sameLoad._id));
     assert.equal(String(salesLoad.salesOrderId), saleId);
+    assert.equal(salesLoad.salesOrderNumber, sale.number);
+    assert.equal(salesLoad.customerName, 'Test [Customer]');
     assert.equal(String(salesLoad.lines[0].itemId), String(itemId));
     assert.equal(salesLoad.lines[0].quantity, 1);
     assert.match(salesLoad.notes, /Test transporter/);
@@ -207,14 +231,20 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     const finalLoad = await assignSalesDispatch(office, saleId, { ...dispatchInput, clientId: String(id()) });
     assert.notEqual(String(finalLoad._id), String(salesLoad._id));
     const finalSerial = await InventorySerial.create({ companyId, itemId, lotId, warehouseId, serialNo: generateInventorySerial() });
+    const raceOrders = [await assign('Concurrent one'), await assign('Concurrent two')];
+    const simultaneous = await Promise.allSettled(raceOrders.map(race => captureScan(actor, String(race._id), finalSerial.serialNo)));
+    assert.equal(simultaneous.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(simultaneous.find(result => result.status === 'rejected').reason.code, 'SERIAL_RESERVED_ON_OTHER_DISPATCH');
+    const winner = simultaneous.findIndex(result => result.status === 'fulfilled');
+    assert.equal((await DispatchOrder.findById(raceOrders[1 - winner]._id)).scans.length, 0);
+    await cancelDispatch(office, String(raceOrders[winner]._id));
+    assert.equal(await DispatchSerialClaim.exists({ _id: finalSerial._id }), null);
     await captureScan(actor, String(finalLoad._id), finalSerial.serialNo);
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 1);
     await completeDispatch(actor, String(finalLoad._id));
     assert.equal((await getSalesOrder(seller, saleId, false)).status, 'DISPATCHED');
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 0);
-    const [remaining] = await findSalesItems(seller, 'Test roll');
-    assert.equal(remaining.available, 0);
-    assert.deepEqual(remaining.packingLabels, ['Unpacked']);
+    assert.deepEqual(await findSalesItems(seller, 'Test roll'), []);
 
     const pad = await SalesOrder.insertMany(Array.from({ length: 40 }, (_, index) => ({
       companyId, number: `PAGINATION-${index}`, customerId: sale.customerId,

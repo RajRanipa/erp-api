@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import DispatchOrder, { DispatchSerialClaim } from '../models/DispatchOrder.js';
+import InventoryBalance from '../models/InventoryBalance.js';
 import InventorySerial from '../models/InventorySerial.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
@@ -56,7 +57,7 @@ export async function dispatchAssignees(companyId) {
     .sort((left, right) => (left.name || '').localeCompare(right.name || ''));
 }
 
-export async function createDispatch(actor, input, { session = null, salesOrderId } = {}) {
+export async function createDispatch(actor, input, { session = null, salesOrderId, salesOrderNumber, customerName } = {}) {
   const companyId = actor.companyId;
   const warehouseId = requireId(input.warehouseId, 'warehouse');
   const assignedTo = requireId(input.assignedTo, 'dispatcher');
@@ -99,7 +100,7 @@ export async function createDispatch(actor, input, { session = null, salesOrderI
   try {
     const [created] = await DispatchOrder.create([{
       _id: clientId, companyId, warehouseId, assignedTo, createdBy: actor.userId,
-      reference, vehicleNo, notes, salesOrderId,
+      reference, vehicleNo, notes, salesOrderId, salesOrderNumber, customerName,
       lines: lines.map(row => ({ ...row, sku: itemById.get(row.itemId).sku, name: itemById.get(row.itemId).name })),
     }], { session });
     return created;
@@ -161,13 +162,18 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
             ...(key ? { packingKey: key === 'UNPACKED' ? null : key } : {}) };
         }),
       } },
+      { $lookup: { from: InventoryBalance.collection.name, localField: '_id', foreignField: 'lotId', as: 'availableBalance',
+        pipeline: [{ $match: { companyId, qualityStatus: 'AVAILABLE', available: { $gt: 0 } } }, { $limit: 1 }, { $project: { _id: 1 } }] } },
+      { $match: { 'availableBalance.0': { $exists: true } } },
       { $group: { _id: { itemId: '$itemId', packingLabel: '$packingLabel' } } },
       { $replaceWith: '$_id' },
     ]);
   } else {
     packing = [];
   }
-  const [items, lots] = await Promise.all([products, packing]);
+  const [items, lots, claimStatus] = await Promise.all([products, packing,
+    order.status === 'ASSIGNED' ? inspectDispatchClaims(order, order.scans.map(scan => scan.serialId)) : null,
+  ]);
   const byId = new Map(items.map(item => [String(item._id), item]));
   const packingByItem = new Map();
   for (const lot of lots) {
@@ -177,6 +183,7 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
   }
   return {
     ...order,
+    conflictingSerials: claimStatus ? order.scans.filter(scan => claimStatus.blocked.has(String(scan.serialId))).map(scan => scan.serialNo) : [],
     lines: order.lines.map(line => ({ ...line, product: byId.get(String(line.itemId)) || null,
       packingLabels: [...(packingByItem.get(String(line.itemId)) || [])].sort(),
     })),
@@ -187,33 +194,87 @@ const requireOpen = order => {
   if (order.status !== 'ASSIGNED') throw fail('Dispatch order is closed', 409, 'DISPATCH_CLOSED');
 };
 
-export function captureScan(actor, id, code, { summary = false } = {}) {
+const serialAlreadyReserved = () => fail('This label is already scanned on another open dispatch. Remove it from the incorrect order before trying again.', 409, 'SERIAL_RESERVED_ON_OTHER_DISPATCH');
+const serialAlreadyDispatched = () => fail('This label has already been dispatched.', 409, 'SERIAL_ALREADY_DISPATCHED');
+
+async function inspectDispatchClaims(order, serialIds, session = null) {
+  const blocked = new Map();
+  if (!serialIds.length) return { blocked, unclaimed: [] };
+
+  const { companyId } = order;
+  const claims = await DispatchSerialClaim.find({ companyId, _id: { $in: serialIds } }).session(session).lean();
+  const byId = new Map(claims.map(claim => [String(claim._id), claim]));
+  for (const claim of claims) {
+    if (claim.state !== 'RESERVED') blocked.set(String(claim._id), serialAlreadyDispatched);
+    else if (String(claim.orderId) !== String(order._id)) blocked.set(String(claim._id), serialAlreadyReserved);
+  }
+
+  const unclaimed = serialIds.filter(id => !byId.has(String(id)));
+  if (unclaimed.length) {
+    // Keep scans saved by older versions protected without choosing a winner
+    // for pre-existing duplicates. Only a person loading the truck can do that.
+    const elsewhere = await DispatchOrder.distinct('scans.serialId', {
+      companyId, status: 'ASSIGNED', _id: { $ne: order._id }, 'scans.serialId': { $in: unclaimed },
+    }).session(session);
+    const scannedElsewhere = new Set(elsewhere.map(String));
+    for (const id of unclaimed) if (scannedElsewhere.has(String(id))) blocked.set(String(id), serialAlreadyReserved);
+  }
+  return { blocked, unclaimed };
+}
+
+async function reserveDispatchSerials(order, serialIds, session) {
+  const { blocked, unclaimed } = await inspectDispatchClaims(order, serialIds, session);
+  if (blocked.size) throw blocked.values().next().value();
+  if (unclaimed.length) {
+    await DispatchSerialClaim.insertMany(unclaimed.map(_id => ({
+      _id, companyId: order.companyId, orderId: order._id, state: 'RESERVED',
+    })), { session });
+  }
+}
+
+const reservationsOf = order => ({ companyId: order.companyId, orderId: order._id, state: 'RESERVED' });
+
+const scanResult = (order, added, summary) => summary ? {
+  added,
+  scanned: order.scans.length,
+  required: order.lines.reduce((sum, line) => sum + line.quantity, 0),
+} : order;
+
+export async function captureScan(actor, id, code, { summary = false } = {}) {
   const serialNo = serialFromScan(code);
-  return mongoose.connection.transaction(async session => {
-    const order = await getDispatch(actor, id, false, session);
+  try {
+    return await mongoose.connection.transaction(async session => {
+      const order = await getDispatch(actor, id, false, session);
+      requireOpen(order);
+      const previous = order.scans.find(row => row.serialNo === serialNo);
+      if (previous) {
+        await reserveDispatchSerials(order, [previous.serialId], session);
+        return scanResult(order, false, summary);
+      }
+      const serial = await InventorySerial.findOne({ companyId: actor.companyId, serialNo,
+        qualityStatus: 'ACCEPTED', state: 'AVAILABLE' }).session(session).lean();
+      if (!serial) throw fail('Accepted product serial was not found in this company', 404, 'DISPATCH_SERIAL_NOT_FOUND');
+      const item = String(serial.itemId);
+      const line = order.lines.find(row => String(row.itemId) === item);
+      if (!line) throw fail('This product is not on the order', 409, 'WRONG_DISPATCH_ITEM');
+      if (order.scans.filter(row => String(row.itemId) === item).length >= line.quantity) {
+        throw fail('The required quantity of this product is already scanned', 409, 'DISPATCH_LINE_FULL');
+      }
+      await reserveDispatchSerials(order, [serial._id], session);
+      order.scans.push({ serialId: serial._id, serialNo, itemId: serial.itemId, scannedBy: actor.userId });
+      await order.save({ session });
+      return scanResult(order, true, summary);
+    });
+  } catch (error) {
+    if (error?.code !== 11000) throw error;
+    const order = await getDispatch(actor, id, false);
     requireOpen(order);
-    const result = added => summary ? {
-      added,
-      scanned: order.scans.length,
-      required: order.lines.reduce((sum, line) => sum + line.quantity, 0),
-    } : order;
-    if (order.scans.some(row => row.serialNo === serialNo)) return result(false);
-    const serial = await InventorySerial.findOne({ companyId: actor.companyId, serialNo,
-      qualityStatus: 'ACCEPTED', state: 'AVAILABLE' }).session(session).lean();
-    if (!serial) throw fail('Accepted product serial was not found in this company', 404, 'DISPATCH_SERIAL_NOT_FOUND');
-    if (await DispatchSerialClaim.exists({ _id: serial._id }).session(session)) {
-      throw fail('This serial has already been dispatched', 409, 'SERIAL_ALREADY_DISPATCHED');
+    const previous = order.scans.find(row => row.serialNo === serialNo);
+    if (previous && await DispatchSerialClaim.exists({ ...reservationsOf(order), _id: previous.serialId })) {
+      return scanResult(order, false, summary);
     }
-    const item = String(serial.itemId);
-    const line = order.lines.find(row => String(row.itemId) === item);
-    if (!line) throw fail('This product is not on the order', 409, 'WRONG_DISPATCH_ITEM');
-    if (order.scans.filter(row => String(row.itemId) === item).length >= line.quantity) {
-      throw fail('The required quantity of this product is already scanned', 409, 'DISPATCH_LINE_FULL');
-    }
-    order.scans.push({ serialId: serial._id, serialNo, itemId: serial.itemId, scannedBy: actor.userId });
-    await order.save({ session });
-    return result(true);
-  });
+    throw serialAlreadyReserved();
+  }
 }
 
 export function removeDispatchScan(actor, id, code) {
@@ -221,6 +282,9 @@ export function removeDispatchScan(actor, id, code) {
   return mongoose.connection.transaction(async session => {
     const order = await getDispatch(actor, id, false, session);
     requireOpen(order);
+    const scan = order.scans.find(row => row.serialNo === serialNo);
+    if (!scan) return order;
+    await DispatchSerialClaim.deleteOne({ ...reservationsOf(order), _id: scan.serialId }, { session });
     order.scans = order.scans.filter(row => row.serialNo !== serialNo);
     await order.save({ session });
     return order;
@@ -256,9 +320,7 @@ export async function completeDispatch(actor, id) {
       if (serialCount !== order.scans.length) {
         throw fail('A scanned serial is no longer available. Review the loaded labels.', 409, 'DISPATCH_SERIAL_UNAVAILABLE');
       }
-      await DispatchSerialClaim.insertMany(order.scans.map(scan => ({
-        _id: scan.serialId, companyId: actor.companyId, orderId: order._id,
-      })), { session });
+      await reserveDispatchSerials(order, order.scans.map(scan => scan.serialId), session);
       const transactions = [];
       for (const line of order.lines) {
         const result = await postIssueInSession(actor.companyId, actor.userId, {
@@ -274,6 +336,7 @@ export async function completeDispatch(actor, id) {
       order.status = 'COMPLETED';
       order.completedBy = actor.userId;
       order.completedAt = new Date();
+      await DispatchSerialClaim.updateMany(reservationsOf(order), { $set: { state: 'DISPATCHED' } }, { session });
       await order.save({ session });
       return order;
     });
@@ -281,7 +344,7 @@ export async function completeDispatch(actor, id) {
     if (error?.code === 11000) {
       const order = await getDispatch(actor, id, false);
       if (order.status === 'COMPLETED') return order;
-      throw fail('One or more scanned labels are already dispatched', 409, 'SERIAL_ALREADY_DISPATCHED');
+      throw serialAlreadyReserved();
     }
     throw error;
   }
@@ -291,6 +354,7 @@ export function cancelDispatch(actor, id) {
   return mongoose.connection.transaction(async session => {
     const order = await getDispatch(actor, id, true, session);
     requireOpen(order);
+    await DispatchSerialClaim.deleteMany(reservationsOf(order), { session });
     order.status = 'CANCELLED';
     await order.save({ session });
     if (order.salesOrderId) {

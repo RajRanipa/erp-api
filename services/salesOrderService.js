@@ -198,7 +198,7 @@ export async function assignSalesDispatch(actor, orderId, input) {
       reference: `${order.number} · ${customer.name}`.slice(0, 100),
       notes: [text(input.notes, 300, 'loading notes'), requested].filter(Boolean).join('\n').slice(0, 500),
       lines: order.lines.map(line => ({ itemId: String(line.itemId), quantity: line.quantity })),
-    }, { session, salesOrderId: order._id });
+    }, { session, salesOrderId: order._id, salesOrderNumber: order.number, customerName: customer.name });
     if (dispatch.status === 'CANCELLED') {
       throw fail('That dispatch was cancelled. Reopen the dispatch form to create a new assignment.', 409, 'SALES_DISPATCH_CANCELLED');
     }

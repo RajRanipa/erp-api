@@ -26,6 +26,8 @@ const order = new Schema({
   assignedTo: ref('User'),
   createdBy: ref('User'),
   salesOrderId: { type: Schema.Types.ObjectId, ref: 'SalesOrder' },
+  salesOrderNumber: String,
+  customerName: String,
   reference: { type: String, required: true },
   vehicleNo: { type: String, required: true },
   notes: { type: String, default: '' },
@@ -39,6 +41,7 @@ const order = new Schema({
 
 order.index({ companyId: 1, assignedTo: 1, status: 1, createdAt: -1 });
 order.index({ companyId: 1, createdAt: -1 });
+order.index({ companyId: 1, status: 1, 'scans.serialId': 1 }, { partialFilterExpression: { status: 'ASSIGNED' } });
 
 // The built-in unique _id index protects cross-order dispatch even if optional
 // application indexes are unavailable. The key is the immutable serial record ID.
@@ -46,7 +49,10 @@ const claim = new Schema({
   _id: ref('InventorySerial'),
   companyId: ref('Company'),
   orderId: ref('DispatchOrder'),
+  // Historical claims have no state and represent completed dispatches.
+  state: { type: String, enum: ['RESERVED', 'DISPATCHED'] },
 }, { timestamps: true, versionKey: false });
+claim.index({ companyId: 1, orderId: 1, state: 1 });
 
 export const DispatchSerialClaim = mongoose.model('DispatchSerialClaim', claim);
 export default mongoose.model('DispatchOrder', order);
