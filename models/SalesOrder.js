@@ -28,4 +28,5 @@ const order = new Schema({
 order.index({ companyId: 1, number: 1 }, { unique: true });
 order.index({ companyId: 1, createdAt: -1 });
 order.index({ companyId: 1, createdBy: 1, createdAt: -1 });
+order.index({ companyId: 1, dispatchOrderId: 1, cancelledAt: 1 });
 export default mongoose.model('SalesOrder', order);

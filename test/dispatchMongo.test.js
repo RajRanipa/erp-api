@@ -22,7 +22,8 @@ import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatch
 import { listBlanketStockByPacking, listStock, postReceipt } from '../services/inventoryService.js';
 import { assignSalesDispatch, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
-import { mobilePushSettings } from '../services/mobilePushService.js';
+import { mobilePushSettings, sendMobileTestAlert } from '../services/mobilePushService.js';
+import { getMobileOrderWork, markMobileOrderViewed } from '../services/mobileOrderWorkService.js';
 
 const id = () => new mongoose.Types.ObjectId();
 
@@ -101,6 +102,29 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     }
     assert.deepEqual((await dispatchAssignees(String(companyId))).map(user => user.name),
       ['full-access', 'owner', 'Test Dispatcher']);
+    await mobilePushSettings(phoneOwner, rotated, { token, sales: false, dispatch: true });
+    const ownerUser = await User.findOne({ fullName: 'owner' }).lean();
+    const ownerMember = await Membership.findOne({ companyId, userId: ownerUser._id }).lean();
+    const owner = { companyId, userId: ownerUser._id, membershipId: ownerMember._id,
+      isOwner: true, tokenVersion: 0 };
+    const ownerRefresh = 'owner-refresh-for-local-test';
+    const ownerDevice = 'owner-device-for-local-push-test';
+    await RefreshToken.create({ companyId, userId: owner.userId, membershipId: owner.membershipId,
+      token: ownerRefresh, expiresAt: new Date(Date.now() + 60000) });
+    await mobilePushSettings(owner, ownerRefresh, { token: ownerDevice, sales: true, dispatch: true });
+    const fakeMessages = [];
+    for (const kind of ['sales', 'dispatch']) {
+      assert.deepEqual(await sendMobileTestAlert(owner, kind, async message => fakeMessages.push(message)),
+        { sent: 1, partial: false });
+    }
+    assert.deepEqual(fakeMessages.map(message => message.token), [ownerDevice, ownerDevice]);
+    assert.deepEqual(fakeMessages.map(message => message.android.notification.icon),
+      ['ic_erp_sales_notification', 'ic_erp_dispatch_notification']);
+    assert.ok(fakeMessages.every(message => message.notification.title.startsWith('Test')));
+    assert.equal(await pushEvents.countDocuments({ companyId }), 0);
+    assert.equal(await DispatchOrder.countDocuments({ companyId }), 0);
+    assert.equal(await SalesOrder.countDocuments({ companyId }), 0);
+    await assert.rejects(sendMobileTestAlert(phoneOwner, 'dispatch', async () => assert.fail()), { statusCode: 403 });
     await ItemFamily.collection.insertOne({ _id: familyId, companyId, itemClassId, code: 'BLANKET', name: 'Blanket' });
     await ItemMaster.collection.insertOne({ _id: itemId, companyId, itemClassId, familyId, sku: 'TEST-ROLL', name: 'Test roll',
       status: 'active', baseUom: 'roll', trackingPolicy: { serialTracked: true }, capabilities: { inventory: true, sellable: true },
@@ -134,6 +158,11 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
       lines: [{ itemId: String(itemId), quantity: 1, lotNo }],
     });
     const bad = await assign('Wrong lot', 'NONEXISTENT');
+    assert.deepEqual((await getMobileOrderWork(phoneOwner)).dispatch, { unseen: 1, reviewed: 0 });
+    assert.deepEqual(await markMobileOrderViewed(owner, 'dispatch', String(bad._id)), { recorded: false });
+    assert.deepEqual((await getMobileOrderWork(phoneOwner)).dispatch, { unseen: 1, reviewed: 0 });
+    await Promise.all([1, 2].map(() => markMobileOrderViewed(phoneOwner, 'dispatch', String(bad._id))));
+    assert.deepEqual((await getMobileOrderWork(phoneOwner)).dispatch, { unseen: 0, reviewed: 1 });
     await assert.rejects(getDispatch({ ...actor, userId: String(id()) }, String(bad._id), false), { code: 'DISPATCH_NOT_FOUND' });
     await assert.rejects(completeDispatch(actor, String(bad._id)), { code: 'DISPATCH_INCOMPLETE' });
     await captureScan(actor, String(bad._id), serial.serialNo);
@@ -217,6 +246,12 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await assert.rejects(createSalesOrder(seller, { ...saleInput, lines: [...saleInput.lines, ...saleInput.lines] }), { code: 'DUPLICATE_SALES_ITEM' });
     const sale = await createSalesOrder(seller, saleInput);
     const saleId = String(sale._id);
+    assert.deepEqual((await getMobileOrderWork(owner)).sales, { unseen: 1, reviewed: 0 });
+    assert.equal((await getMobileOrderWork(phoneOwner)).sales, null);
+    await assert.rejects(markMobileOrderViewed(phoneOwner, 'sales', saleId), { statusCode: 403 });
+    assert.deepEqual(await markMobileOrderViewed({ ...owner, companyId: id() }, 'sales', saleId), { recorded: false });
+    assert.deepEqual(await markMobileOrderViewed(owner, 'sales', saleId), { recorded: true });
+    assert.deepEqual((await getMobileOrderWork(owner)).sales, { unseen: 0, reviewed: 1 });
     assert.equal(String((await createSalesOrder(seller, saleInput))._id), saleId);
     assert.equal(await pushEvents.countDocuments({ kind: 'sales', companyId, orderId: saleId }), 1);
     assert.equal((await findSalesCustomers(seller, '[Customer]')).length, 1);
@@ -248,6 +283,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 1);
     assert.equal((await getSalesOrder(seller, saleId, false)).status, 'DISPATCH_ASSIGNED');
     assert.equal((await listSalesOrders(office, true, { awaiting: '1' })).orders.length, 0);
+    assert.deepEqual((await getMobileOrderWork(owner)).sales, { unseen: 0, reviewed: 0 });
     await cancelDispatch(office, String(salesLoad._id));
     assert.equal((await getSalesOrder(seller, saleId, false)).status, 'CONFIRMED');
     await assert.rejects(assignSalesDispatch(office, saleId, { ...dispatchInput, clientId: String(salesLoad._id) }), { code: 'SALES_DISPATCH_CANCELLED' });
@@ -264,8 +300,12 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await cancelDispatch(office, String(raceOrders[winner]._id));
     assert.equal(await DispatchSerialClaim.exists({ _id: finalSerial._id }), null);
     await captureScan(actor, String(finalLoad._id), finalSerial.serialNo);
+    const beforeCompleted = (await getMobileOrderWork(phoneOwner)).dispatch;
+    await markMobileOrderViewed(phoneOwner, 'dispatch', String(finalLoad._id));
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 1);
     await completeDispatch(actor, String(finalLoad._id));
+    assert.deepEqual((await getMobileOrderWork(phoneOwner)).dispatch,
+      { unseen: beforeCompleted.unseen - 1, reviewed: beforeCompleted.reviewed });
     assert.equal((await getSalesOrder(seller, saleId, false)).status, 'DISPATCHED');
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 0);
     assert.deepEqual(await findSalesItems(seller, 'Test roll'), []);

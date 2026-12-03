@@ -1,10 +1,9 @@
 import mongoose from 'mongoose';
 import { google } from 'googleapis';
 import RefreshToken from '../models/RefreshToken.js';
-import DispatchOrder from '../models/DispatchOrder.js';
-import SalesOrder from '../models/SalesOrder.js';
 import { AppError } from '../utils/errorHandler.js';
-import { permissionImplies, resolveAccessContext } from './accessControlService.js';
+import { resolveAccessContext } from './accessControlService.js';
+import { mayReviewOrder, orderWork, workKind } from './mobileOrderWorkService.js';
 
 const { Schema } = mongoose;
 const objectId = Schema.Types.ObjectId;
@@ -36,20 +35,21 @@ const MobilePushEvent = mongoose.model('MobilePushEvent', eventSchema);
 
 const alerts = {
   sales: {
-    permission: 'salesorders:manage',
     title: 'New sales order',
     body: 'A confirmed order is waiting for office review.',
+    icon: 'ic_erp_sales_notification',
+    testTitle: 'Test · Sales order',
   },
   dispatch: {
-    permission: 'dispatch:execute',
     title: 'Dispatch order assigned',
     body: 'You have a truck load to prepare.',
+    icon: 'ic_erp_dispatch_notification',
+    testTitle: 'Test · Dispatch order',
   },
 };
 const project = () => process.env.ERP_FCM_PROJECT_ID?.trim() || '';
 export const mobilePushConfigured = () => /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project());
-const allowed = (actor, key) =>
-  actor.isOwner || permissionImplies(new Set(actor.permissions), alerts[key].permission);
+const allowed = mayReviewOrder;
 
 export async function mobilePushSettings(actor, refresh, input) {
   const { companyId, userId } = actor;
@@ -103,27 +103,29 @@ const canReceive = (context, session, kind) => context?.user?.status === 'active
   context.role?.status === 'active' && String(context.membership._id) === String(session.membershipId) &&
   Number(context.user.tokenVersion || 0) === session.tokenVersion && allowed(context, kind);
 
-async function deliver(event) {
-  const { kind, companyId, assignee, orderId } = event;
-  const order = { _id: orderId, companyId };
-  const pending = kind === 'sales'
-    ? await SalesOrder.exists({ ...order, cancelledAt: null, dispatchOrderId: null })
-    : await DispatchOrder.exists({ ...order, assignedTo: assignee, status: 'ASSIGNED' });
-  if (!pending) return;
+async function sendFcm(message) {
+  await (await auth.getClient()).request({
+    url: `https://fcm.googleapis.com/v1/projects/${project()}/messages:send`,
+    method: 'POST', timeout: 8000,
+    data: { message },
+  });
+}
+
+async function sendToDevices({ kind, companyId, userId, createdAt, tag, ttl, test = false }, send = sendFcm) {
   const devices = await MobilePushDevice.find({
-    companyId, [kind]: true, createdAt: { $lte: event.createdAt },
-    ...(assignee ? { userId: assignee } : {}),
+    companyId, [kind]: true,
+    ...(createdAt ? { createdAt: { $lte: createdAt } } : {}),
+    ...(userId ? { userId } : {}),
   }).lean();
-  if (!devices.length) return;
+  if (!devices.length) return { sent: 0, retry: false };
   const logins = await RefreshToken.find({
     _id: { $in: devices.map(device => device.loginId) }, companyId, expiresAt: { $gt: new Date() },
   }).select('userId membershipId tokenVersion').lean();
   const active = new Map(logins.map(login => [String(login._id), login]));
   const contexts = new Map();
   let retry = false;
+  let sent = 0;
   const alert = alerts[kind];
-  const ttl = Math.floor((event.expiresAt.getTime() - Date.now()) / 1000);
-  if (ttl < 1) return;
   for (const device of devices) {
     const login = active.get(String(device.loginId));
     if (!login || String(login.userId) !== String(device.userId)) {
@@ -134,16 +136,16 @@ async function deliver(event) {
     if (!contexts.has(userId)) contexts.set(userId, await resolveAccessContext({ companyId, userId }));
     if (!canReceive(contexts.get(userId), login, kind)) continue;
     try {
-      await (await auth.getClient()).request({
-        url: `https://fcm.googleapis.com/v1/projects/${project()}/messages:send`,
-        method: 'POST', timeout: 8000,
-        data: { message: {
-          token: device._id,
-          notification: { title: alert.title, body: alert.body },
-          android: { priority: 'HIGH', ttl: `${ttl}s`,
-            notification: { channel_id: 'erp_order_alerts', tag: event._id, visibility: 'PRIVATE' } },
-        } },
+      await send({
+        token: device._id,
+        notification: {
+          title: test ? alert.testTitle : alert.title,
+          body: test ? 'Notification test only. No order was created.' : alert.body,
+        },
+        android: { priority: 'HIGH', ttl: `${ttl}s`,
+          notification: { channel_id: 'erp_order_alerts', tag, icon: alert.icon, visibility: 'PRIVATE' } },
       });
+      sent++;
     } catch (error) {
       const details = error.response?.data?.error?.details || [];
       if (details.some(detail => detail.errorCode === 'UNREGISTERED')) {
@@ -153,6 +155,33 @@ async function deliver(event) {
       }
     }
   }
+  return { sent, retry };
+}
+
+export async function sendMobileTestAlert(actor, kind, send = sendFcm) {
+  if (!workKind(kind)) throw new AppError('Choose a sales or dispatch test.', { statusCode: 400 });
+  if (!actor.companyId || !allowed(actor, 'sales') || !allowed(actor, kind)) {
+    throw new AppError('You do not have access to send this test notification.', { statusCode: 403 });
+  }
+  if (!mobilePushConfigured()) throw new AppError('Push delivery is not configured on the ERP server.', { statusCode: 503 });
+  const { sent, retry } = await sendToDevices({
+    kind, companyId: actor.companyId, userId: actor.userId,
+    tag: `test:${kind}`, ttl: 300, test: true,
+  }, send);
+  if (!sent && retry) throw new AppError('Firebase did not accept the test notification. Check the server push configuration.', { statusCode: 502 });
+  if (!sent) throw new AppError('Sign in on your phone with this same account and enable this notification type first.', { statusCode: 409 });
+  return { sent, partial: retry };
+}
+
+async function deliver(event) {
+  const { kind, companyId, assignee, orderId } = event;
+  const { model, pending } = orderWork[kind];
+  if (!await model.exists({ _id: orderId, companyId, ...pending(assignee) })) return;
+  const ttl = Math.floor((event.expiresAt.getTime() - Date.now()) / 1000);
+  if (ttl < 1) return;
+  const { retry } = await sendToDevices({
+    kind, companyId, userId: assignee, createdAt: event.createdAt, tag: event._id, ttl,
+  });
   if (retry) throw new Error('FCM delivery will be retried');
 }
 
