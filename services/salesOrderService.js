@@ -3,9 +3,11 @@ import mongoose from 'mongoose';
 import { DateTime } from 'luxon';
 import DispatchOrder from '../models/DispatchOrder.js';
 import DocumentSequence from '../models/DocumentSequence.js';
+import InventoryLot from '../models/InventoryLot.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Party from '../models/Party.js';
 import SalesOrder from '../models/SalesOrder.js';
+import Warehouse from '../models/Warehouse.js';
 import { AppError } from '../utils/errorHandler.js';
 import { createDispatch } from './dispatchService.js';
 import { itemPickerSearchTokens } from './itemMasterService.js';
@@ -42,14 +44,46 @@ export function customerReady(customer, needsSetup) {
 
 export function findSalesCustomers(actor, search) {
   const q = text(search, 100, 'customer search');
-  const query = q ? { $and: [{ $or: [{ name: new RegExp(escapeRegex(q), 'i') }, { code: new RegExp(`^${escapeRegex(q)}`, 'i') }] }] } : {};
+  const terms = q.split(/\s+/).filter(Boolean).slice(0, 10);
+  const query = terms.length ? { $and: terms.map(term => {
+    const match = new RegExp(escapeRegex(term), 'i');
+    return { $or: [{ name: match }, { legalName: match }, { code: match }] };
+  }) } : {};
   return Party.find({ companyId: actor.companyId, ...customerFilter, ...query }).select('name code status lifecycleStage').sort({ name: 1, _id: 1 }).limit(40).lean();
 }
 
-export function findSalesItems(actor, search) {
-  const tokens = itemPickerSearchTokens(text(search, 150, 'item search'));
-  return ItemMaster.find({ companyId: actor.companyId, ...eligibleItems, ...(tokens.length ? { searchTokens: { $all: tokens } } : {}) })
-    .select(itemDetails).sort({ name: 1, sku: 1, _id: 1 }).limit(40).lean();
+export async function findSalesItems(actor, search) {
+  const q = text(search, 150, 'item search').replace(/(\d)\s*[°º]\s*c\b/gi, '$1');
+  const tokens = itemPickerSearchTokens(q);
+  const filter = { companyId: actor.companyId, ...eligibleItems };
+  const limit = 40;
+  const find = (query, count) => ItemMaster.find(query).select(itemDetails).sort({ name: 1, sku: 1, _id: 1 }).limit(count).lean();
+  const items = await find(tokens.length ? { ...filter, searchTokens: { $all: tokens } } : filter, limit);
+  if (tokens.length && items.length < limit) {
+    // Older items may be missing indexed prefixes. Match their actual names,
+    // SKUs and specifications without changing the sales eligibility rules.
+    const words = tokens.map(token => {
+      const literal = escapeRegex(token);
+      const partialName = new RegExp(literal, 'i');
+      const match = new RegExp(`(?:^|[^a-z0-9])${literal}`, 'i');
+      return { $or: [{ searchTokens: token }, { name: partialName }, { sku: partialName },
+        { 'attributes.displayValue': match }, { 'attributes.normalizedValue': match }, { 'attributes.unit': match }] };
+    });
+    items.push(...await find({ ...filter, _id: { $nin: items.map(item => item._id) }, $and: words }, limit - items.length));
+  }
+  if (!items.length) return [];
+
+  const companyId = new mongoose.Types.ObjectId(String(actor.companyId));
+  const warehouses = await Warehouse.distinct('_id', { companyId, status: 'active' });
+  const lots = await InventoryLot.aggregate([
+    { $match: { companyId, itemId: { $in: items.map(item => item._id) }, warehouseId: { $in: warehouses },
+      status: 'OPEN', qualityStatus: 'AVAILABLE', processStatus: { $in: ['AVAILABLE', 'PACKED'] },
+      onHandQuantity: { $gt: 0 }, $expr: { $gt: ['$onHandQuantity', { $ifNull: ['$reservedQuantity', 0] }] } } },
+    { $group: { _id: '$itemId', labels: { $addToSet: { $ifNull: ['$packingLabel', 'Unpacked'] } } } },
+  ]);
+  const packingByItem = new Map(lots.map(({ _id, labels }) => [String(_id),
+    [...new Set(labels.map(label => label?.trim() || 'Unpacked'))].sort()]));
+  return items.map(item => ({ ...item, packingLabels: packingByItem.get(String(item._id)) || [] }));
 }
 
 export function normalizeSalesOrder(input) {

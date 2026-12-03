@@ -132,11 +132,25 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     const seller = { companyId: String(companyId), userId: String(id()) };
     const saleInput = { clientId: String(id()), newCustomerName: 'Test [Customer]', requestedDispatchDate: '2026-12-05',
       transportName: 'Test transporter', vehicleNo: 'test-2', lines: [{ itemId: String(itemId), quantity: 1 }] };
-    assert.equal((await findSalesItems(seller, 'roll 1260')).length, 1);
+    await InventoryLot.create({ companyId, itemId, warehouseId, lotNo: 'HOLD-PACKING-TEST',
+      qualityStatus: 'HOLD', onHandQuantity: 1, originalQuantity: 1, baseUom: 'roll', packingLabel: 'Held Carton' });
+    await InventoryLot.create({ companyId, itemId, warehouseId, lotNo: 'RESERVED-PACKING-TEST',
+      onHandQuantity: 1, reservedQuantity: 1, originalQuantity: 1, baseUom: 'roll', packingLabel: 'Reserved Carton' });
+    assert.deepEqual((await findSalesItems(seller, 'roll 1260'))[0].packingLabels, ['Plastic Bag']);
+    await ItemMaster.collection.updateOne({ _id: itemId }, { $unset: { searchTokens: '' } });
+    const legacyProducts = await findSalesItems(seller, '1260°C roll');
+    assert.equal(legacyProducts.length, 1);
+    assert.deepEqual(legacyProducts[0].packingLabels, ['Plastic Bag']);
+    assert.equal((await findSalesItems(seller, 'TEST-RO')).length, 1);
+    assert.equal((await findSalesItems(seller, 'oll')).length, 1);
+    assert.equal((await findSalesItems({ ...seller, companyId: String(id()) }, 'TEST-RO')).length, 0);
     const sale = await createSalesOrder(seller, saleInput);
     const saleId = String(sale._id);
     assert.equal(String((await createSalesOrder(seller, saleInput))._id), saleId);
     assert.equal((await findSalesCustomers(seller, '[Customer]')).length, 1);
+    assert.equal((await findSalesCustomers(seller, 'customer TEST')).length, 1);
+    await Party.updateOne({ _id: sale.customerId }, { legalName: 'JNR Engineering Private Limited' });
+    assert.equal((await findSalesCustomers(seller, 'jnr private')).length, 1);
     assert.equal(await Party.countDocuments({ companyId, status: 'inactive', lifecycleStage: 'ONBOARDING' }), 1);
     assert.equal((await listSalesOrders(seller, false, { awaiting: '1' })).orders.length, 1);
     assert.equal((await listSalesOrders(office, false)).orders.length, 0);
@@ -171,6 +185,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await completeDispatch(actor, String(finalLoad._id));
     assert.equal((await getSalesOrder(seller, saleId, false)).status, 'DISPATCHED');
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 0);
+    assert.deepEqual((await findSalesItems(seller, 'Test roll'))[0].packingLabels, []);
 
     const pad = await SalesOrder.insertMany(Array.from({ length: 40 }, (_, index) => ({
       companyId, number: `PAGINATION-${index}`, customerId: sale.customerId,
