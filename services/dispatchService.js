@@ -6,6 +6,7 @@ import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Membership from '../models/Membership.js';
 import Role from '../models/Role.js';
+import SalesOrder from '../models/SalesOrder.js';
 import Warehouse from '../models/Warehouse.js';
 import { AppError } from '../utils/errorHandler.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
@@ -55,7 +56,7 @@ export async function dispatchAssignees(companyId) {
     .sort((left, right) => (left.name || '').localeCompare(right.name || ''));
 }
 
-export async function createDispatch(actor, input) {
+export async function createDispatch(actor, input, { session = null, salesOrderId } = {}) {
   const companyId = actor.companyId;
   const warehouseId = requireId(input.warehouseId, 'warehouse');
   const assignedTo = requireId(input.assignedTo, 'dispatcher');
@@ -63,8 +64,9 @@ export async function createDispatch(actor, input) {
   const reference = text(input.reference, 100, 'office reference');
   const vehicleNo = text(input.vehicleNo, 32, 'vehicle number').toUpperCase();
   const notes = text(input.notes, 500, 'notes', false);
-  const prior = await DispatchOrder.findOne({ companyId, _id: clientId, createdBy: actor.userId }).lean();
-  if (prior) return prior;
+  const prior = await DispatchOrder.findOne({ companyId, _id: clientId, createdBy: actor.userId }).session(session).lean();
+  if (prior && String(prior.salesOrderId || '') === String(salesOrderId || '')) return prior;
+  if (prior) throw fail('Dispatch request identifier is already used', 409, 'DISPATCH_CONFLICT');
   if (!Array.isArray(input.lines) || input.lines.length < 1 || input.lines.length > 30) {
     throw fail('Enter between 1 and 30 unique item lines');
   }
@@ -80,13 +82,11 @@ export async function createDispatch(actor, input) {
   if (ids.size !== lines.length || lines.reduce((sum, row) => sum + row.quantity, 0) > 1000) {
     throw fail('Use one line per item and at most 1000 labels per order');
   }
-  const [warehouse, assignee, items] = await Promise.all([
-    Warehouse.exists({ companyId, _id: warehouseId, status: 'active' }),
-    resolveAccessContext({ userId: assignedTo, companyId }),
-    ItemMaster.find({ companyId, _id: { $in: [...ids] }, status: 'active',
+  const warehouse = await Warehouse.exists({ companyId, _id: warehouseId, status: 'active' }).session(session);
+  const assignee = await resolveAccessContext({ userId: assignedTo, companyId });
+  const items = await ItemMaster.find({ companyId, _id: { $in: [...ids] }, status: 'active',
       'trackingPolicy.serialTracked': true, 'capabilities.inventory': true })
-      .select('sku name').lean(),
-  ]);
+      .select('sku name').session(session).lean();
   if (!warehouse) throw fail('Warehouse is unavailable');
   if (!assignee?.user?.isVerified || assignee.user.status !== 'active'
       || assignee.membership?.status !== 'active' || assignee.role?.status !== 'active'
@@ -97,14 +97,15 @@ export async function createDispatch(actor, input) {
   if (items.length !== ids.size) throw fail('All lines must use active serial-tracked items');
   const itemById = new Map(items.map(item => [String(item._id), item]));
   try {
-    return await DispatchOrder.create({
+    const [created] = await DispatchOrder.create([{
       _id: clientId, companyId, warehouseId, assignedTo, createdBy: actor.userId,
-      reference, vehicleNo, notes,
+      reference, vehicleNo, notes, salesOrderId,
       lines: lines.map(row => ({ ...row, sku: itemById.get(row.itemId).sku, name: itemById.get(row.itemId).name })),
-    });
+    }], { session });
+    return created;
   } catch (error) {
-    if (error?.code !== 11000) throw error;
-    const existing = await DispatchOrder.findOne({ companyId, _id: clientId, createdBy: actor.userId }).lean();
+    if (error?.code !== 11000 || session) throw error;
+    const existing = await DispatchOrder.findOne({ companyId, _id: clientId, createdBy: actor.userId, salesOrderId: null }).lean();
     if (existing) return existing;
     throw fail('Dispatch request identifier is already used', 409, 'DISPATCH_CONFLICT');
   }
@@ -292,6 +293,10 @@ export function cancelDispatch(actor, id) {
     requireOpen(order);
     order.status = 'CANCELLED';
     await order.save({ session });
+    if (order.salesOrderId) {
+      await SalesOrder.updateOne({ _id: order.salesOrderId, companyId: actor.companyId, dispatchOrderId: order._id },
+        { $set: { dispatchOrderId: null } }, { session });
+    }
     return order;
   });
 }

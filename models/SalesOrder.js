@@ -1,0 +1,31 @@
+import mongoose from 'mongoose';
+
+const { Schema } = mongoose;
+const ref = (model, required = true) => ({ type: Schema.Types.ObjectId, ref: model, required });
+const line = new Schema({
+  itemId: ref('ItemMaster'), name: String, sku: String, baseUom: String,
+  attributes: [Schema.Types.Mixed],
+  quantity: { type: Number, required: true, min: 1 },
+}, { _id: false });
+
+const order = new Schema({
+  companyId: ref('Company'),
+  number: { type: String, required: true },
+  customerId: ref('Party'),
+  customerName: { type: String, required: true },
+  requiresCustomerSetup: { type: Boolean, default: false },
+  createdBy: ref('User'),
+  dispatchOrderId: { ...ref('DispatchOrder', false), default: null },
+  cancelledAt: { type: Date, default: null },
+  cancelledBy: ref('User', false),
+  requestedDispatchDate: String,
+  transportName: String,
+  vehicleNo: String,
+  notes: String,
+  lines: { type: [line], required: true },
+}, { timestamps: true });
+
+order.index({ companyId: 1, number: 1 }, { unique: true });
+order.index({ companyId: 1, createdAt: -1 });
+order.index({ companyId: 1, createdBy: 1, createdAt: -1 });
+export default mongoose.model('SalesOrder', order);

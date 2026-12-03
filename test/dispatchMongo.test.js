@@ -8,17 +8,20 @@ import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemMaster from '../models/ItemMaster.js';
+import Party from '../models/Party.js';
+import SalesOrder from '../models/SalesOrder.js';
 import Membership from '../models/Membership.js';
 import Role from '../models/Role.js';
 import User from '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
-import { captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch } from '../services/dispatchService.js';
+import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch } from '../services/dispatchService.js';
 import { listStock, postReceipt } from '../services/inventoryService.js';
+import { assignSalesDispatch, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 
 const id = () => new mongoose.Types.ObjectId();
 
-test('dispatch rolls back a rejected load and posts a complete load exactly once', {
+test('sales confirmation and dispatch are tenant-scoped and issue stock only on completion', {
   skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1',
   timeout: 20000,
 }, async () => {
@@ -28,7 +31,7 @@ test('dispatch rolls back a rejected load and posts a complete load exactly once
     serverSelectionTimeoutMS: 5000,
   });
   try {
-    await Promise.all([DispatchOrder.init(), DispatchSerialClaim.init(), InventoryTransaction.init()]);
+    await Promise.all([DispatchOrder.init(), DispatchSerialClaim.init(), InventoryTransaction.init(), SalesOrder.init(), Party.init()]);
     const companyId = id();
     const warehouseId = id();
     const dispatcherId = id();
@@ -59,7 +62,7 @@ test('dispatch rolls back a rejected load and posts a complete load exactly once
     assert.deepEqual((await dispatchAssignees(String(companyId))).map(user => user.name),
       ['full-access', 'owner', 'Test Dispatcher']);
     await ItemMaster.collection.insertOne({ _id: itemId, companyId, itemClassId, sku: 'TEST-ROLL', name: 'Test roll',
-      status: 'active', baseUom: 'roll', trackingPolicy: { serialTracked: true }, capabilities: { inventory: true },
+      status: 'active', baseUom: 'roll', trackingPolicy: { serialTracked: true }, capabilities: { inventory: true, sellable: true },
       attributes: [{ code: 'classification_temperature', normalizedValue: '1260' }],
       searchTokens: ['test', 'roll', '1260', '3650', '610', '50'],
     });
@@ -125,6 +128,60 @@ test('dispatch rolls back a rejected load and posts a complete load exactly once
     assert.equal(await DispatchSerialClaim.countDocuments(), 1);
     assert.equal(await InventoryTransaction.countDocuments({ referenceType: 'DISPATCH_ORDER' }), 1);
     await assert.rejects(completeDispatch(actor, String(bad._id)), { code: 'SERIAL_ALREADY_DISPATCHED' });
+
+    const seller = { companyId: String(companyId), userId: String(id()) };
+    const saleInput = { clientId: String(id()), newCustomerName: 'Test [Customer]', requestedDispatchDate: '2026-12-05',
+      transportName: 'Test transporter', vehicleNo: 'test-2', lines: [{ itemId: String(itemId), quantity: 1 }] };
+    assert.equal((await findSalesItems(seller, 'roll 1260')).length, 1);
+    const sale = await createSalesOrder(seller, saleInput);
+    const saleId = String(sale._id);
+    assert.equal(String((await createSalesOrder(seller, saleInput))._id), saleId);
+    assert.equal((await findSalesCustomers(seller, '[Customer]')).length, 1);
+    assert.equal(await Party.countDocuments({ companyId, status: 'inactive', lifecycleStage: 'ONBOARDING' }), 1);
+    assert.equal((await listSalesOrders(seller, false, { awaiting: '1' })).orders.length, 1);
+    assert.equal((await listSalesOrders(office, false)).orders.length, 0);
+    await assert.rejects(createSalesOrder(seller, { ...saleInput, clientId: String(id()) }), { code: 'CUSTOMER_ALREADY_EXISTS' });
+    await assert.rejects(getSalesOrder(office, saleId, false), { code: 'SALES_ORDER_NOT_FOUND' });
+    await assert.rejects(getSalesOrder({ ...office, companyId: String(id()) }, saleId, true), { code: 'SALES_ORDER_NOT_FOUND' });
+    const dispatchInput = { clientId: String(id()), warehouseId: String(warehouseId), assignedTo: actor.userId, lines: [{ itemId: String(id()), quantity: 99 }] };
+    await assert.rejects(assignSalesDispatch(office, saleId, dispatchInput), { code: 'CUSTOMER_SETUP_REQUIRED' });
+    await Party.updateOne({ _id: sale.customerId }, { status: 'active', lifecycleStage: 'ACTIVE' });
+    await assert.rejects(assignSalesDispatch(office, saleId, dispatchInput), { code: 'CUSTOMER_SETUP_REQUIRED' });
+    await Party.updateOne({ _id: sale.customerId }, { 'addresses.primaryAddress.line1': 'Test Lane', 'addresses.primaryAddress.city': 'Test City' });
+    const [salesLoad, sameLoad] = await Promise.all([
+      assignSalesDispatch(office, saleId, dispatchInput),
+      assignSalesDispatch(office, saleId, { ...dispatchInput, clientId: String(id()) }),
+    ]);
+    assert.equal(String(salesLoad._id), String(sameLoad._id));
+    assert.equal(String(salesLoad.salesOrderId), saleId);
+    assert.equal(String(salesLoad.lines[0].itemId), String(itemId));
+    assert.equal(salesLoad.lines[0].quantity, 1);
+    assert.match(salesLoad.notes, /Test transporter/);
+    assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 1);
+    assert.equal((await getSalesOrder(seller, saleId, false)).status, 'DISPATCH_ASSIGNED');
+    assert.equal((await listSalesOrders(office, true, { awaiting: '1' })).orders.length, 0);
+    await cancelDispatch(office, String(salesLoad._id));
+    assert.equal((await getSalesOrder(seller, saleId, false)).status, 'CONFIRMED');
+    await assert.rejects(assignSalesDispatch(office, saleId, { ...dispatchInput, clientId: String(salesLoad._id) }), { code: 'SALES_DISPATCH_CANCELLED' });
+    const finalLoad = await assignSalesDispatch(office, saleId, { ...dispatchInput, clientId: String(id()) });
+    assert.notEqual(String(finalLoad._id), String(salesLoad._id));
+    const finalSerial = await InventorySerial.create({ companyId, itemId, lotId, warehouseId, serialNo: generateInventorySerial() });
+    await captureScan(actor, String(finalLoad._id), finalSerial.serialNo);
+    assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 1);
+    await completeDispatch(actor, String(finalLoad._id));
+    assert.equal((await getSalesOrder(seller, saleId, false)).status, 'DISPATCHED');
+    assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 0);
+
+    const pad = await SalesOrder.insertMany(Array.from({ length: 40 }, (_, index) => ({
+      companyId, number: `PAGINATION-${index}`, customerId: sale.customerId,
+      customerName: sale.customerName, createdBy: seller.userId, lines: sale.lines.map(line => line.toObject()),
+    })));
+    const first = await listSalesOrders(seller, false);
+    const second = await listSalesOrders(seller, false, { cursor: first.nextCursor });
+    assert.equal(first.orders.length, 40);
+    assert.equal(second.orders.length, 1);
+    assert.equal(second.nextCursor, null);
+    assert.equal(new Set([...first.orders, ...second.orders].map(row => String(row._id))).size, pad.length + 1);
   } finally {
     await mongoose.disconnect();
   }

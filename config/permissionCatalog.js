@@ -49,6 +49,8 @@ export const PERMISSION_CATALOG = [
 
   define('dispatch:manage', 'Create and view office dispatch orders'),
   define('dispatch:execute', 'Load and complete assigned dispatch orders'),
+  define('salesorders:submit', 'Submit and view own sales orders'),
+  define('salesorders:manage', 'Review company sales orders'),
 
   define('warehouses:read', 'View warehouses'),
   define('warehouses:create', 'Create warehouses'),
@@ -179,12 +181,21 @@ export const DEFAULT_ROLE_TEMPLATES = Object.freeze([
       'items:read',
       'inventory:read',
       ...byPrefix('parties:'),
+      'salesorders:manage',
       'procurement:read',
       'procurement:invoice',
       'procurement:approve',
       'reports:view',
       'transactions:approve',
     ],
+  },
+  {
+    key: 'sales_marketing',
+    name: 'Sales & Marketing',
+    description: 'Submit confirmed customer orders and track their dispatch, without inventory or office controls.',
+    rank: 35,
+    isSystem: true,
+    permissions: ['salesorders:submit'],
   },
   {
     key: 'employee',

@@ -25,6 +25,7 @@ const order = new Schema({
   warehouseId: ref('Warehouse'),
   assignedTo: ref('User'),
   createdBy: ref('User'),
+  salesOrderId: { type: Schema.Types.ObjectId, ref: 'SalesOrder' },
   reference: { type: String, required: true },
   vehicleNo: { type: String, required: true },
   notes: { type: String, default: '' },
