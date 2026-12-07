@@ -19,7 +19,7 @@ import RefreshToken from '../models/RefreshToken.js';
 import User from '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
 import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch, removeDispatchScan } from '../services/dispatchService.js';
-import { listBlanketStockByPacking, listStock, postReceipt } from '../services/inventoryService.js';
+import { inventorySerialDetails, listBlanketStockByPacking, listStock, postReceipt } from '../services/inventoryService.js';
 import { assignSalesDispatch, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 import { mobilePushSettings, sendMobileTestAlert } from '../services/mobilePushService.js';
@@ -168,6 +168,8 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     assert.equal((await listStock(actor.companyId, { search: 'test 3650x610x50', temperature: '1260', itemClassId })).length, 1);
     assert.equal((await listStock(actor.companyId, { search: 'test', temperature: '1425', itemClassId })).length, 0);
     const serial = await InventorySerial.create({ companyId, itemId, lotId, warehouseId, serialNo: generateInventorySerial() });
+    assert.equal((await inventorySerialDetails(String(companyId), serial.serialNo)).serialNo, serial.serialNo);
+    await assert.rejects(inventorySerialDetails(String(id()), serial.serialNo), { code: 'SERIAL_NOT_FOUND' });
     const assign = (reference, lotNo) => createDispatch(office, {
       clientId: String(id()), warehouseId: String(warehouseId), assignedTo: actor.userId, reference, vehicleNo: 'TEST',
       lines: [{ itemId: String(itemId), quantity: 1, lotNo }],

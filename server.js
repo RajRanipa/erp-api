@@ -18,7 +18,6 @@ import itemMasterRoutes from './routes/itemMasterRoutes.js';
 import inventoryRoutes from './routes/inventoryRoutes.js';
 import dispatchRoutes from './routes/dispatchRoutes.js';
 import salesOrderRoutes from './routes/salesOrderRoutes.js';
-import publicTraceRoutes from './routes/publicTraceRoutes.js';
 import manufacturingRoutes from './routes/manufacturingRoutes.js';
 import companyRoutes from './routes/companyRoutes.js'
 import uploadRoutes from './routes/uploadRoutes.js';
@@ -87,9 +86,6 @@ app.get('/', (req, res) => {
 
 // Use routes
 app.use('/auth',authRoutes); // This makes the route http://localhost:5000/api/send-contact-email
-// Public trace routes must be registered before the broad authenticated
-// parameter router mounted at /api, otherwise router.use(auth) intercepts them.
-app.use('/api/public', publicTraceRoutes);
 app.use('/api/campaigns', campaignRoutes);
 app.use('/api/parties', partyRouter);
 app.use('/api/warehouses', warehouseRoutes);

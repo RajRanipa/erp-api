@@ -40,14 +40,14 @@ test('every route authorization requirement exists in the permission catalogue',
   assert.deepEqual(missing, []);
 });
 
-test('public trace API is mounted before authenticated Item Master APIs', () => {
+test('serial details are only exposed through the authenticated inventory API', () => {
   const serverPath = path.resolve(dirname, '../server.js');
   const source = fs.readFileSync(serverPath, 'utf8');
-  const publicTrace = source.indexOf("app.use('/api/public', publicTraceRoutes)");
-  const authenticatedApi = source.indexOf("app.use('/api/item-master', itemMasterRoutes)");
-  assert.ok(publicTrace >= 0, 'public trace route must be mounted');
-  assert.ok(authenticatedApi >= 0, 'Item Master API route must be mounted');
-  assert.ok(publicTrace < authenticatedApi, 'public trace must precede authenticated APIs');
+  const routes = fs.readFileSync(path.resolve(dirname, '../routes/inventoryRoutes.js'), 'utf8');
+  assert.doesNotMatch(source, /publicTraceRoutes|\/api\/public\/trace/);
+  const detailRoute = routes.indexOf("router.get('/serials/:serialNo', readInventory");
+  assert.ok(detailRoute > routes.indexOf('router.use(auth)'));
+  assert.match(routes, /readInventory = roleAuth\('inventory:read'\)/);
 });
 
 test('final inventory and manufacturing APIs are mounted exactly once', () => {

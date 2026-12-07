@@ -1740,12 +1740,12 @@ export async function listSerials(companyId, query = {}) {
     .lean();
 }
 
-export async function publicSerialTrace(serialNo) {
+export async function inventorySerialDetails(companyId, serialNo) {
   const normalized = String(serialNo || '').trim();
   if (!isValidInventorySerial(normalized)) {
     throw fail('Serial number is invalid', 404, 'SERIAL_NOT_FOUND');
   }
-  const serial = await InventorySerial.findOne({ serialNo: normalized })
+  const serial = await InventorySerial.findOne({ companyId, serialNo: normalized })
     .select(
       'serialNo state qualityStatus catchQuantity catchUom catchSource manufacturedAt '
       + 'traceSnapshot campaignId lotId itemId companyId parentSerialId'

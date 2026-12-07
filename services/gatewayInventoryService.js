@@ -8,6 +8,7 @@ import {
   postReceipt,
 } from './inventoryService.js';
 import { AppError } from '../utils/errorHandler.js';
+import { isValidInventorySerial } from '../utils/serialNumber.js';
 
 export const GATEWAY_SIZE_CODE_MAP = Object.freeze({
   1: Object.freeze({ length: 7300, width: 610, thickness: 25 }),
@@ -30,32 +31,24 @@ export const shouldAutoPackGatewayReceipt = (familyCode, receiptInput = {}) =>
   normalizeCode(familyCode) === 'BLANKET'
   && normalizeCode(receiptInput.qualityStatus) === 'AVAILABLE';
 
-const gatewayLabelBaseUrl = () => String(
-  process.env.GATEWAY_LABEL_PUBLIC_BASE_URL
-  || process.env.ERP_PUBLIC_URL
-  || 'https://erp.orientfibertech.com',
-).trim().replace(/\/+$/, '');
-
 const labelWeight = value => Number(Number(value || 0).toFixed(3));
 
 export function buildGatewayPrintJob({
   document,
   serial,
-  publicBaseUrl = gatewayLabelBaseUrl(),
 }) {
   const familyCode = GATEWAY_PRODUCT_FAMILY[Number(document?.productCode)];
-  if (familyCode !== 'BLANKET' || document?.statusOk !== true || !serial?.serialNo) {
+  if (familyCode !== 'BLANKET' || document?.statusOk !== true || !isValidInventorySerial(serial?.serialNo)) {
     return null;
   }
   const serialNo = String(serial.serialNo);
   const manufacturedAt = serial.manufacturedAt || document.at;
-  const traceUrl = `${String(publicBaseUrl).replace(/\/+$/, '')}/trace/${encodeURIComponent(serialNo)}`;
   const snapshot = serial.traceSnapshot || {};
   return {
     schemaVersion: '1.0',
     jobId: `SERIAL_LABEL:${serialNo}`,
     kind: 'SERIAL_LABEL',
-    template: 'BLANKET_ROLL_TRACE_V1',
+    template: 'BLANKET_ROLL_BARCODE_V1',
     copies: 1,
     data: {
       manufacturerName: snapshot.manufacturerName || null,
@@ -73,11 +66,10 @@ export function buildGatewayPrintJob({
       productionRecordId: String(document._id || ''),
       gatewayRecordId: String(document.recordId || ''),
     },
-    qr: {
-      format: 'QR_CODE',
-      value: traceUrl,
+    barcode: {
+      format: 'CODE_128',
+      value: serialNo,
     },
-    traceUrl,
   };
 }
 

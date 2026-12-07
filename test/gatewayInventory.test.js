@@ -186,20 +186,17 @@ test('accepted Blanket response exposes an idempotent printer-ready label job', 
         specifications: [{ code: 'density', label: 'Density', value: '128', unit: 'kg/m³' }],
       },
     },
-    publicBaseUrl: 'https://erp.orientfibertech.com/',
   });
 
   assert.equal(printJob.schemaVersion, '1.0');
   assert.equal(printJob.jobId, 'SERIAL_LABEL:2809188586113070');
-  assert.equal(printJob.template, 'BLANKET_ROLL_TRACE_V1');
+  assert.equal(printJob.template, 'BLANKET_ROLL_BARCODE_V1');
   assert.equal(printJob.copies, 1);
   assert.equal(printJob.data.serialNo, '2809188586113070');
   assert.deepEqual(printJob.data.weight, { value: 14.2, uom: 'kg' });
-  assert.equal(
-    printJob.traceUrl,
-    'https://erp.orientfibertech.com/trace/2809188586113070',
-  );
-  assert.equal(printJob.qr.value, printJob.traceUrl);
+  assert.deepEqual(printJob.barcode, { format: 'CODE_128', value: '2809188586113070' });
+  assert.equal(printJob.qr, undefined);
+  assert.equal(printJob.traceUrl, undefined);
 });
 
 test('rejected Blanket and non-Blanket records do not request customer labels', () => {

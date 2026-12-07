@@ -133,6 +133,7 @@ export async function ingestBlanketBatch({ companyId, payload }) {
     gatewayId,
     sentAt,
     records,
+    labelFormat,
     clientBatchId = null,
     contractVersion = '1.0',
   } = payload || {};
@@ -143,6 +144,15 @@ export async function ingestBlanketBatch({ companyId, payload }) {
     throw new AppError('records must contain between 1 and 100 entries', {
       statusCode: 400,
       code: 'INVALID_PAYLOAD',
+    });
+  }
+  // An older sender would acknowledge production and silently discard a Code 128 job.
+  // Reject before storing any rows so the Pi keeps the whole batch for retry.
+  if (labelFormat !== 'CODE_128' && records.some(record =>
+    Number(record?.productCode) === 1 && normalizeStatus(record?.status))) {
+    throw new AppError('Update the gateway sender and printer worker for Code 128 labels, then retry this batch.', {
+      statusCode: 409,
+      code: 'GATEWAY_BARCODE_UPDATE_REQUIRED',
     });
   }
   const campaign = await runningCampaign(companyId);

@@ -11,6 +11,7 @@ import {
   getInventorySummary,
   getInventoryReceiptContext,
   getInventorySerials,
+  getInventorySerialDetails,
   getInventoryTransactions,
   getGatewayInventoryRecovery,
   replayGatewayInventoryRecords,
@@ -35,6 +36,7 @@ router.get('/stock', (req, res, next) => (req.query.view === 'sales-picker' ? re
 router.get('/stock/filters', roleAuth('inventory:read'), getStockFilters);
 router.get('/transactions', roleAuth('inventory:read'), getInventoryTransactions);
 router.get('/serials', roleAuth('inventory:read'), getInventorySerials);
+router.get('/serials/:serialNo', readInventory, getInventorySerialDetails);
 router.post('/receipts', roleAuth('inventory:receipt'), createInventoryReceipt);
 router.post(
   '/opening-stock-adjustments',

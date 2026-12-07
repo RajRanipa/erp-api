@@ -40,7 +40,7 @@ export function serialFromScan(code) {
       if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw Error();
       serialNo = /^\/trace\/(\d{16})\/?$/.exec(url.pathname)?.[1];
     } catch {
-      throw fail('Scan an ERP trace QR code or a product-serial barcode');
+      throw fail('Scan the roll barcode or an older ERP QR label');
     }
   }
   if (!serialNo || !isValidInventorySerial(serialNo)) throw fail('Invalid product serial number');

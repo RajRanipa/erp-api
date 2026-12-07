@@ -7,6 +7,7 @@ import {
   stockFilterOptions,
   listTransactions,
   listSerials,
+  inventorySerialDetails,
   postConversion,
   postIssue,
   postBlanketPacking,
@@ -36,6 +37,16 @@ const companyIdFromRequest = req => {
 
 const actorIdFromRequest = req =>
   req.user?.userId || req.user?.id || req.user?._id || null;
+
+export async function getInventorySerialDetails(req, res) {
+  try {
+    const data = await inventorySerialDetails(companyIdFromRequest(req), req.params.serialNo);
+    res.set('Cache-Control', 'private, no-store');
+    return sendSuccess(res, { data });
+  } catch (error) {
+    return handleError(res, error, req);
+  }
+}
 
 const idempotencyInput = req => ({
   ...req.body,

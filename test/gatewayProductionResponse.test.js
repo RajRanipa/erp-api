@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildGatewayBatchResponse } from '../services/gatewayProductionService.js';
+import { buildGatewayBatchResponse, ingestBlanketBatch } from '../services/gatewayProductionService.js';
+
+test('an older sender gets a retryable HTTP error before a printable batch is stored', async () => {
+  await assert.rejects(ingestBlanketBatch({
+    companyId: 'test-company',
+    payload: { gatewayId: 'test-pi', records: [{ productCode: 1, status: 1 }] },
+  }), { statusCode: 409, code: 'GATEWAY_BARCODE_UPDATE_REQUIRED' });
+});
 
 test('gateway response carries acknowledgements and print jobs exactly once', () => {
   const printJob = {
     jobId: 'SERIAL_LABEL:5586086916306608',
-    template: 'BLANKET_ROLL_TRACE_V1',
+    template: 'BLANKET_ROLL_BARCODE_V1',
   };
   const response = buildGatewayBatchResponse({
     gatewayId: 'pi-gateway-1',
