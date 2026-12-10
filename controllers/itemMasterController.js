@@ -22,20 +22,10 @@ import {
 } from '../services/itemMasterService.js';
 import { sendCreated, sendSuccess } from '../utils/apiResponse.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
+import { actorIdFromRequest, companyIdFromRequest } from '../utils/companyRequestContext.js';
 
 const fail = (message, statusCode = 400, code = 'ITEM_MASTER_REQUEST_INVALID', details = null) =>
   new AppError(message, { statusCode, code, details });
-
-const companyIdFromRequest = req => {
-  const companyId = req.user?.companyId || req.user?.company?._id || req.user?.company;
-  if (!mongoose.isValidObjectId(companyId)) {
-    throw fail('A valid company context is required', 401, 'COMPANY_CONTEXT_REQUIRED');
-  }
-  return companyId;
-};
-
-const actorIdFromRequest = req =>
-  req.user?.userId || req.user?.id || req.user?._id || null;
 
 const capabilitiesFrom = (input = {}, fallback = {}) => ({
   inventory: input.inventory ?? fallback.inventory ?? true,

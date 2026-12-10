@@ -28,6 +28,7 @@ import {
 const EPSILON = 1e-9;
 const roundQuantity = value => Number(Number(value).toFixed(6));
 const roundMoney = value => Number(Number(value).toFixed(4));
+const listLimit = (value, fallback = 50, max = 200) => Math.min(Math.max(Number(value) || fallback, 1), max);
 const fail = (message, statusCode = 400, code = 'INVENTORY_ERROR', details = null) =>
   new AppError(message, { statusCode, code, details });
 const normalizeOptional = value => String(value ?? '').trim() || null;
@@ -96,11 +97,13 @@ function generatedLotNo(item) {
   return `${item.sku}-${date}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 }
 
-async function loadContext(companyId, itemId, warehouseId, session) {
+async function loadContext(companyId, itemId, warehouseId, session, {
+  item: checkedItem, warehouseVerified = false,
+} = {}) {
   objectId(companyId, 'companyId');
   objectId(itemId, 'itemId');
   objectId(warehouseId, 'warehouseId');
-  const item = await ItemMaster.findOne({
+  const item = checkedItem ?? await ItemMaster.findOne({
     _id: itemId,
     companyId,
     status: 'active',
@@ -113,12 +116,11 @@ async function loadContext(companyId, itemId, warehouseId, session) {
       'INVENTORY_ITEM_NOT_FOUND',
     );
   }
-  const warehouse = await Warehouse.findOne({
-    _id: warehouseId,
-    companyId,
-    status: 'active',
-  }).session(session).select('_id').lean();
-  if (!warehouse) throw fail('Active Warehouse was not found', 404, 'WAREHOUSE_NOT_FOUND');
+  if (!warehouseVerified && !await Warehouse.exists({
+    _id: warehouseId, companyId, status: 'active',
+  }).session(session)) {
+    throw fail('Active Warehouse was not found', 404, 'WAREHOUSE_NOT_FOUND');
+  }
   return item;
 }
 
@@ -134,7 +136,8 @@ async function findExisting(companyId, idempotencyKey, session = null) {
   return query.lean();
 }
 
-export async function runTransaction(work) {
+export async function runTransaction(work, timings) {
+  const startedAt = performance.now();
   const session = await mongoose.startSession();
   try {
     let output;
@@ -143,10 +146,20 @@ export async function runTransaction(work) {
         resetInventoryTransactionAlerts(session);
         output = await work(session);
       });
+      const alertsStartedAt = performance.now();
       await flushInventoryTransactionAlerts(session);
+      if (timings) {
+        timings.transactionMs = Math.round(alertsStartedAt - startedAt);
+        timings.alertMs = Math.round(performance.now() - alertsStartedAt);
+      }
       return output;
     } catch (error) {
+      const alertsStartedAt = performance.now();
       await flushInventoryFailureAlerts(session);
+      if (timings) {
+        timings.transactionMs = Math.round(alertsStartedAt - startedAt);
+        timings.alertMs = Math.round(performance.now() - alertsStartedAt);
+      }
       throw error;
     }
   } finally {
@@ -292,6 +305,13 @@ const humanizeAttribute = value => String(value || '')
   .replaceAll('_', ' ')
   .replace(/\b\w/g, letter => letter.toUpperCase());
 
+const traceSpecifications = (attributes = []) => (attributes || []).map(attribute => ({
+  code: attribute.code,
+  label: humanizeAttribute(attribute.code),
+  value: attribute.displayValue || attribute.normalizedValue,
+  unit: attribute.unit || null,
+}));
+
 function validDateOrNull(value, field) {
   if (value === null || value === undefined || value === '') return null;
   const date = new Date(value);
@@ -321,12 +341,7 @@ async function traceContext(companyId, item, input, lotNo, session) {
       sku: item.sku,
       campaignName: campaign?.name || null,
       lotNo,
-      specifications: (item.attributes || []).map(attribute => ({
-        code: attribute.code,
-        label: humanizeAttribute(attribute.code),
-        value: attribute.displayValue || attribute.normalizedValue,
-        unit: attribute.unit || null,
-      })),
+      specifications: traceSpecifications(item.attributes),
     },
   };
 }
@@ -347,9 +362,9 @@ async function receiptLine(
   companyId,
   input,
   session,
-  { updateAccounting = true, skipSerials = false } = {},
+  { updateAccounting = true, skipSerials = false, gatewayPacking = null, checkedContext } = {},
 ) {
-  const item = await loadContext(companyId, input.itemId, input.warehouseId, session);
+  const item = await loadContext(companyId, input.itemId, input.warehouseId, session, checkedContext);
   const quantity = positive(input.quantity, 'quantity');
   enforceWholeUnit(item, quantity);
   const unitCost = nonNegative(input.unitCost ?? 0, 'unitCost');
@@ -527,8 +542,10 @@ async function receiptLine(
         packingLabel: input.packingLabel || null,
         packagingComponents: input.packagingComponents || [],
       } : {}),
+      ...gatewayPacking,
     }], { session });
   } else {
+    if (gatewayPacking) lot.set(gatewayPacking);
     if (!lot.campaignId && input.campaignId) lot.campaignId = input.campaignId;
     lot.status = 'OPEN';
     lot.originalQuantity = roundQuantity(lot.originalQuantity + quantity);
@@ -765,7 +782,7 @@ async function createPostedTransaction(companyId, actorId, input, entries, sessi
   return transaction;
 }
 
-async function idempotentPost(companyId, idempotencyKey, work) {
+async function idempotentPost(companyId, idempotencyKey, work, timings) {
   const existing = await findExisting(companyId, idempotencyKey);
   if (existing) return { transaction: existing, duplicate: true };
   try {
@@ -774,7 +791,7 @@ async function idempotentPost(companyId, idempotencyKey, work) {
       if (inside) return { transaction: inside, duplicate: true };
       const transaction = await work(session);
       return { transaction, duplicate: false };
-    });
+    }, timings);
   } catch (error) {
     if (error?.code === 11000) {
       const duplicate = await findExisting(companyId, idempotencyKey);
@@ -782,6 +799,18 @@ async function idempotentPost(companyId, idempotencyKey, work) {
     }
     throw error;
   }
+}
+
+async function withReceiptSerials(result, companyId, { includeQualityStatus = false } = {}) {
+  const serialIds = (result.transaction?.entries || []).flatMap(entry => entry.serialIds || []);
+  const serials = serialIds.length
+    ? await InventorySerial.find({ companyId, _id: { $in: serialIds } })
+      .select('serialNo catchQuantity catchUom catchSource manufacturedAt traceSnapshot lotId'
+        + (includeQualityStatus ? ' qualityStatus' : ''))
+      .sort({ createdAt: 1, _id: 1 })
+      .lean()
+    : [];
+  return { ...result, serials };
 }
 
 export async function postReceipt(companyId, actorId, input = {}) {
@@ -792,15 +821,7 @@ export async function postReceipt(companyId, actorId, input = {}) {
       type: 'RECEIPT',
     }, [entry], session);
   });
-  const serialIds = (result.transaction?.entries || [])
-    .flatMap(entry => entry.serialIds || []);
-  result.serials = serialIds.length
-    ? await InventorySerial.find({ companyId, _id: { $in: serialIds } })
-      .select('serialNo catchQuantity catchUom catchSource manufacturedAt traceSnapshot lotId')
-      .sort({ createdAt: 1, _id: 1 })
-      .lean()
-    : [];
-  return result;
+  return withReceiptSerials(result, companyId);
 }
 
 export async function postManualProductionReceipt(companyId, actorId, input = {}) {
@@ -857,7 +878,7 @@ export async function postManualProductionReceipt(companyId, actorId, input = {}
       qualityStatus: 'AVAILABLE',
       processStatus: 'AVAILABLE',
       receiptMode,
-    }, session);
+    }, session, { checkedContext: { item, warehouseVerified: true } });
     return createPostedTransaction(companyId, actorId, {
       ...input,
       type: 'RECEIPT',
@@ -866,15 +887,7 @@ export async function postManualProductionReceipt(companyId, actorId, input = {}
         : 'MANUAL_PRODUCTION',
     }, [entry], session);
   });
-  const serialIds = (result.transaction?.entries || [])
-    .flatMap(entry => entry.serialIds || []);
-  result.serials = serialIds.length
-    ? await InventorySerial.find({ companyId, _id: { $in: serialIds } })
-      .select('serialNo catchQuantity catchUom catchSource manufacturedAt traceSnapshot lotId')
-      .sort({ createdAt: 1, _id: 1 })
-      .lean()
-    : [];
-  return result;
+  return withReceiptSerials(result, companyId);
 }
 
 export async function postOpeningStockAdjustment(companyId, actorId, input = {}) {
@@ -931,7 +944,7 @@ export const eligibleGatewayPlasticBagItems = (items = []) => items.filter(item 
   && item?.capabilities?.consumable
   && normalizeCode(item?.baseUom) === 'NOS');
 
-export async function postGatewayPackedBlanketReceipt(companyId, actorId, input = {}) {
+export async function postGatewayPackedBlanketReceipt(companyId, actorId, input = {}, timings) {
   const result = await idempotentPost(companyId, input.idempotencyKey, async session => {
     const blanket = await ItemMaster.findOne({
       _id: input.itemId,
@@ -1086,34 +1099,23 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
       qualityStatus: 'AVAILABLE',
       processStatus: 'PACKED',
       sourceType: 'PROD_GATEWAY',
-    }, session);
-    await InventoryLot.updateOne(
-      { _id: receipt.lotId, companyId },
-      {
-        $set: {
-          packingLabel,
-          packingKey,
-          packagingComponents: normalizedComponents,
-        },
+    }, session, {
+      // This exact item was validated above using the same MongoDB session.
+      checkedContext: { item: blanket },
+      gatewayPacking: {
+        packingLabel,
+        packingKey,
+        packagingComponents: normalizedComponents,
       },
-      { session },
-    );
+    });
     entries.push(receipt);
     return createPostedTransaction(companyId, actorId, {
       ...input,
       type: 'CONVERSION',
       referenceType: 'PROD_GATEWAY_PACKED_BLANKET',
     }, entries, session);
-  });
-  const serialIds = (result.transaction?.entries || [])
-    .flatMap(entry => entry.serialIds || []);
-  result.serials = serialIds.length
-    ? await InventorySerial.find({ companyId, _id: { $in: serialIds } })
-      .select('serialNo catchQuantity catchUom catchSource manufacturedAt traceSnapshot lotId')
-      .sort({ createdAt: 1, _id: 1 })
-      .lean()
-    : [];
-  return result;
+  }, timings);
+  return withReceiptSerials(result, companyId, { includeQualityStatus: true });
 }
 
 /**
@@ -1554,15 +1556,20 @@ export async function transitionLotProcess(companyId, actorId, input = {}) {
 }
 
 export async function listStock(companyId, query = {}) {
-  const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200);
+  const limit = listLimit(query.limit);
   const filter = { companyId };
   const itemFilter = stockItemFilters(query);
-  if (Object.keys(itemFilter).length) {
-    filter.itemId = { $in: await ItemMaster.find({ companyId, ...itemFilter }).distinct('_id') };
+  const hasItemFilters = Object.keys(itemFilter).length > 0;
+  if (query.itemId) {
+    if (hasItemFilters && (!mongoose.isValidObjectId(query.itemId) || !await ItemMaster.exists({
+      ...itemFilter, companyId, _id: query.itemId,
+    }))) return [];
+    filter.itemId = query.itemId;
+  } else if (hasItemFilters) {
+    const itemIds = await ItemMaster.distinct('_id', { companyId, ...itemFilter });
+    if (!itemIds.length) return [];
+    filter.itemId = { $in: itemIds };
   }
-  const restrictItem = filter.itemId?.$in;
-  if (query.itemId && restrictItem && !restrictItem.some(id => String(id) === String(query.itemId))) return [];
-  if (query.itemId) filter.itemId = query.itemId;
   if (query.warehouseId) filter.warehouseId = query.warehouseId;
   if (query.qualityStatus) filter.qualityStatus = normalizeCode(query.qualityStatus);
   if (query.positiveOnly !== 'false') filter.onHand = { $gt: 0 };
@@ -1646,7 +1653,7 @@ export async function listBlanketStockByPacking(companyId, query = {}) {
   const family = await ItemFamily.exists({ companyId, code: 'BLANKET' });
   if (!family) return [];
   const items = await ItemMaster.find({ companyId, familyId: family._id, ...stockItemFilters(query) })
-    .select('name sku attributes baseUom').sort({ name: 1, sku: 1 }).lean();
+    .select('name sku attributes baseUom').lean();
   const groups = await groupStockPacking(companyId, items.map(item => item._id), { byWarehouse: true, qualityStatus: query.qualityStatus });
   if (!groups.length) return [];
   const warehouses = await Warehouse.find({ companyId, _id: { $in: groups.map(row => row._id.warehouseId) } }).select('name code').lean();
@@ -1672,7 +1679,7 @@ export async function stockFilterOptions(companyId) {
 }
 
 export async function listTransactions(companyId, query = {}) {
-  const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200);
+  const limit = listLimit(query.limit);
   const filter = { companyId };
   if (query.type) filter.type = normalizeCode(query.type);
   if (query.itemId) filter['entries.itemId'] = query.itemId;
@@ -1684,30 +1691,40 @@ export async function listTransactions(companyId, query = {}) {
     .lean();
 }
 
-export async function listSerials(companyId, query = {}) {
-  const limit = Math.min(Math.max(Number(query.limit) || 500, 1), 1000);
-  console.log("limit", limit)
-  console.log("query", query)
-  const filter = { companyId };
-  if (query.state) filter.state = normalizeCode(query.state);
-  if (query.qualityStatus) filter.qualityStatus = normalizeCode(query.qualityStatus);
-  if (query.itemId) filter.itemId = query.itemId;
-  if (query.warehouseId) filter.warehouseId = query.warehouseId;
-  if (query.serialNo) filter.serialNo = String(query.serialNo).trim();
-  if (query.sku) {
-    const item = await ItemMaster.findOne({ companyId, sku: normalizeCode(query.sku) }).select('_id').lean();
-    filter.itemId = item ? item._id : null;
-  }
+async function serialItemFilter(companyId, query) {
+  // Existing precedence is family, then SKU, then ID.
   if (query.familyCode) {
     const family = await ItemFamily.findOne({
       companyId,
       code: normalizeCode(query.familyCode),
       status: 'active',
     }).select('_id').lean();
-    filter.itemId = family
-      ? { $in: await ItemMaster.find({ companyId, familyId: family._id }).distinct('_id') }
+    return family
+      ? { $in: await ItemMaster.distinct('_id', { companyId, familyId: family._id }) }
       : { $in: [] };
   }
+  if (query.sku) {
+    const item = await ItemMaster.exists({ companyId, sku: normalizeCode(query.sku) });
+    return item?._id ?? null;
+  }
+  return query.itemId || undefined;
+}
+
+async function serialLotFilter(companyId, packingKey) {
+  if (!packingKey) return undefined;
+  const key = normalizeCode(packingKey);
+  return { $in: await InventoryLot.distinct('_id', {
+    companyId, packingKey: key === 'UNPACKED' ? null : key,
+  }) };
+}
+
+export async function listSerials(companyId, query = {}) {
+  const limit = listLimit(query.limit, 500, 1000);
+  const filter = { companyId };
+  if (query.state) filter.state = normalizeCode(query.state);
+  if (query.qualityStatus) filter.qualityStatus = normalizeCode(query.qualityStatus);
+  if (query.warehouseId) filter.warehouseId = query.warehouseId;
+  if (query.serialNo) filter.serialNo = String(query.serialNo).trim();
   if (query.date) {
     const startOfDay = new Date(query.date);
     startOfDay.setUTCHours(0, 0, 0, 0);
@@ -1717,15 +1734,11 @@ export async function listSerials(companyId, query = {}) {
 
     filter.manufacturedAt = { $gte: startOfDay, $lte: endOfDay };
   }
-  if (query.packingKey) {
-    const packingKey = normalizeCode(query.packingKey);
-    filter.lotId = {
-      $in: await InventoryLot.find({
-        companyId,
-        packingKey: packingKey === 'UNPACKED' ? null : packingKey,
-      }).distinct('_id'),
-    };
-  }
+  const [itemId, lotId] = await Promise.all([
+    serialItemFilter(companyId, query), serialLotFilter(companyId, query.packingKey),
+  ]);
+  if (itemId !== undefined) filter.itemId = itemId;
+  if (lotId !== undefined) filter.lotId = lotId;
   return InventorySerial.find(filter)
     .populate('itemId', 'sku name attributes baseUom catchUom')
     .populate('warehouseId', 'code name')
@@ -1750,25 +1763,28 @@ export async function inventorySerialDetails(companyId, serialNo) {
       'serialNo state qualityStatus catchQuantity catchUom catchSource manufacturedAt '
       + 'traceSnapshot campaignId lotId itemId companyId parentSerialId'
     )
-    .populate('campaignId', 'name')
-    .populate('lotId', 'lotNo')
-    .populate('itemId', 'sku name attributes')
-    .populate('companyId', 'companyName')
     .lean();
   if (!serial) throw fail('Serial number was not found', 404, 'SERIAL_NOT_FOUND');
   const snapshot = serial.traceSnapshot || {};
+  // Current labels use the immutable snapshot. Only older/incomplete records
+  // need live catalog relations for their original fallback fields.
+  const fallbacks = [];
+  if (!snapshot.productName || !snapshot.sku || !snapshot.specifications) {
+    fallbacks.push({ path: 'itemId', select: 'sku name attributes' });
+  }
+  if (!snapshot.campaignName && serial.campaignId) fallbacks.push({ path: 'campaignId', select: 'name' });
+  if (!snapshot.lotNo) fallbacks.push({ path: 'lotId', select: 'lotNo' });
+  if (!snapshot.manufacturerName) fallbacks.push({ path: 'companyId', select: 'companyName' });
+  if (fallbacks.length) await InventorySerial.populate(serial, fallbacks.map(
+    path => ({ ...path, options: { lean: true } }),
+  ));
   return {
     valid: true,
     serialNo: serial.serialNo,
     product: {
       name: snapshot.productName || serial.itemId?.name,
       sku: snapshot.sku || serial.itemId?.sku,
-      specifications: snapshot.specifications || (serial.itemId?.attributes || []).map(attribute => ({
-        code: attribute.code,
-        label: humanizeAttribute(attribute.code),
-        value: attribute.displayValue || attribute.normalizedValue,
-        unit: attribute.unit || null,
-      })),
+      specifications: snapshot.specifications || traceSpecifications(serial.itemId?.attributes),
     },
     manufacturerName: snapshot.manufacturerName || serial.companyId?.companyName,
     campaignName: snapshot.campaignName || serial.campaignId?.name || null,
@@ -1784,9 +1800,12 @@ export async function inventorySerialDetails(companyId, serialNo) {
 }
 
 export async function inventorySummary(companyId) {
+  objectId(companyId, 'companyId');
+  // Mongoose does not cast aggregation filters the way it casts find().
+  const company = new mongoose.Types.ObjectId(String(companyId));
   const [stock, costs] = await Promise.all([
     InventoryBalance.aggregate([
-      { $match: { companyId } },
+      { $match: { companyId: company } },
       {
         $group: {
           _id: {
@@ -1800,7 +1819,7 @@ export async function inventorySummary(companyId) {
       },
     ]),
     InventoryCostBalance.aggregate([
-      { $match: { companyId } },
+      { $match: { companyId: company } },
       {
         $group: {
           _id: null,

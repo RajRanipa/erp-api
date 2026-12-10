@@ -53,6 +53,11 @@ inventoryBalanceSchema.index({
   qualityStatus: 1,
   available: -1,
 });
+// The default by-lot feed is newest-first and excludes emptied lots.
+inventoryBalanceSchema.index({ companyId: 1, updatedAt: -1, _id: -1 }, {
+  name: 'company_positive_stock_recent',
+  partialFilterExpression: { onHand: { $gt: 0 } },
+});
 
 export default mongoose.models.InventoryBalance
   || mongoose.model('InventoryBalance', inventoryBalanceSchema, 'inventorybalances');

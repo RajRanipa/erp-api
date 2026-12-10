@@ -3,6 +3,7 @@ import { AppError, handleError } from "../utils/errorHandler.js";
 import { sendSuccess } from "../utils/apiResponse.js";
 
 export async function ingestBlanketProduction(req, res) {
+  const startedAt = performance.now();
   const gatewayId = String(req.body?.gatewayId || req.get('X-Gateway-ID') || 'unknown');
   const clientBatchId = String(req.body?.clientBatchId || req.get('X-Idempotency-Key') || 'unknown');
   const records = Array.isArray(req.body?.records) ? req.body.records : [];
@@ -27,6 +28,8 @@ export async function ingestBlanketProduction(req, res) {
       payload: req.body,
     });
 
+    const ingestMs = Math.round(performance.now() - startedAt);
+    res.locals.serverTimings?.push(`gateway_ingest;dur=${ingestMs}`);
     console.info('[gateway:processed]', JSON.stringify({
       gatewayId,
       clientBatchId,
@@ -37,6 +40,7 @@ export async function ingestBlanketProduction(req, res) {
       postedToInventory: result.summary?.postedToInventory || 0,
       inventoryPending: result.summary?.inventoryPending || 0,
       failed: result.summary?.failed || 0,
+      ingestMs,
     }));
 
     return sendSuccess(res, {
@@ -51,6 +55,7 @@ export async function ingestBlanketProduction(req, res) {
       code: err?.code || 'GATEWAY_REQUEST_FAILED',
       message: String(err?.message || err),
       requestId: req.requestId || null,
+      ingestMs: Math.round(performance.now() - startedAt),
     }));
     return handleError(res, err, req);
   }

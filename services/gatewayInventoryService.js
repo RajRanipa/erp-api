@@ -73,7 +73,7 @@ export function buildGatewayPrintJob({
   };
 }
 
-async function attachGatewayPrintJob(document, result) {
+async function attachGatewayPrintJob(document, { serial: committedSerial, ...result }) {
   const required = GATEWAY_PRODUCT_FAMILY[Number(document.productCode)] === 'BLANKET'
     && document.statusOk === true;
   if (!required) {
@@ -85,7 +85,9 @@ async function attachGatewayPrintJob(document, result) {
   const serialFilter = result.serialId
     ? { _id: result.serialId }
     : { serialNo: result.serialNo };
-  const serial = await InventorySerial.findOne({
+  // A new receipt already fetched the committed serial. Replay of a linked
+  // record still loads the same serial from storage.
+  const serial = committedSerial ?? await InventorySerial.findOne({
     ...serialFilter,
     companyId: document.companyId,
   })
@@ -355,17 +357,32 @@ export async function postGatewayInventory(input) {
     item: resolved.item,
   });
   const shouldAutoPack = shouldAutoPackGatewayReceipt(resolved.familyCode, receiptInput);
-  const result = shouldAutoPack
-    ? await postGatewayPackedBlanketReceipt(input.companyId, null, receiptInput)
-    : await postReceipt(input.companyId, null, receiptInput);
+  const timings = {};
+  let result;
+  if (shouldAutoPack) {
+    const startedAt = performance.now();
+    try {
+      result = await postGatewayPackedBlanketReceipt(input.companyId, null, receiptInput, timings);
+    } finally {
+      console.info('[gateway:packed-receipt-timing]', JSON.stringify({
+        recordId: input.recordId,
+        ms: Math.round(performance.now() - startedAt),
+        ...timings,
+      }));
+    }
+  } else {
+    result = await postReceipt(input.companyId, null, receiptInput);
+  }
+  const serial = result.serials?.[0] || null;
   return {
     posted: true,
     status: 'POSTED',
     itemId: resolved.item._id,
     familyCode: resolved.familyCode,
     transactionId: result.transaction._id,
-    serialId: result.serials?.[0]?._id || null,
-    serialNo: result.serials?.[0]?.serialNo || null,
+    serialId: serial?._id || null,
+    serialNo: serial?.serialNo || null,
+    serial,
     duplicate: result.duplicate,
     message: null,
   };

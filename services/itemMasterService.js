@@ -25,6 +25,7 @@ const STATUS_TRANSITIONS = Object.freeze({
 });
 
 const itemSetupCache = new Map();
+const MAX_SETUP_CACHE_COMPANIES = 128;
 const itemSetupCacheTtlMs = () => Math.min(
   Math.max(Number(process.env.ITEM_SETUP_CACHE_TTL_MS || 60000), 0),
   300000,
@@ -187,15 +188,14 @@ function normalizeTypedValue(definition, rawValue) {
   };
 }
 
-async function loadFamily(companyId, familyId, { allowDraft = false } = {}) {
+async function loadFamily(companyId, familyId) {
   if (!mongoose.isValidObjectId(familyId)) {
     throw fail('A valid Item Family is required', 400, 'INVALID_ITEM_FAMILY');
   }
-  const statuses = allowDraft ? ['draft', 'active'] : ['active'];
   const family = await ItemFamily.findOne({
     _id: familyId,
     companyId,
-    status: { $in: statuses },
+    status: 'active',
   })
     .populate('itemClassId')
     .populate('attributeRules.attributeId')
@@ -251,6 +251,27 @@ const generatedSku = (family, fingerprint) => {
   return `${normalizeMasterCode(family.skuPrefix || family.code)}-${digest}`;
 };
 
+function itemIdentityFields(family, { sku, name, attributes, fingerprint }) {
+  const searchValues = [sku, name, family.name,
+    ...attributes.flatMap(attribute => [attribute.displayValue, attribute.normalizedValue])];
+  return {
+    familyId: family._id,
+    itemClassId: family.itemClassId._id,
+    sku,
+    name,
+    attributes,
+    attributeFingerprint: fingerprint,
+    searchText: searchValues.join(' ').toLowerCase(),
+    searchTokens: searchPrefixes(searchValues),
+    baseUom: family.uomPolicy.baseUom,
+    catchUom: family.uomPolicy.catchUom || null,
+    catchMode: family.uomPolicy.catchMode || 'NONE',
+    nominalFactor: family.uomPolicy.nominalFactor ?? null,
+    trackingPolicy: family.trackingPolicy,
+    capabilities: family.capabilities,
+  };
+}
+
 const populatedItemQuery = query => query
   .populate('itemClassId', 'code name capabilities status')
   .populate('familyId', 'code name uomPolicy trackingPolicy capabilities status')
@@ -258,14 +279,9 @@ const populatedItemQuery = query => query
   .populate('createdBy', 'fullName')
   .populate('updatedBy', 'fullName');
 
-function formSchemaFromSetup(setup, familyId) {
-  const family = (setup.families || []).find(
-    candidate => String(candidate._id) === String(familyId),
-  );
+function formSchemaFromSetup({ familiesById, attributesById }, familyId) {
+  const family = familiesById.get(String(familyId));
   if (!family) throw fail('Item Family was not found', 404, 'ITEM_FAMILY_NOT_FOUND');
-  const definitions = new Map(
-    (setup.attributes || []).map(attribute => [String(attribute._id), attribute]),
-  );
   return {
     id: family._id,
     code: family.code,
@@ -278,7 +294,7 @@ function formSchemaFromSetup(setup, familyId) {
     attributes: [...(family.attributeRules || [])]
       .sort((left, right) => left.displayOrder - right.displayOrder)
       .map(rule => {
-        const definition = definitions.get(String(rule.attributeId?._id || rule.attributeId));
+        const definition = attributesById.get(String(rule.attributeId?._id || rule.attributeId));
         if (!definition) {
           throw fail(
             'Item Family contains an inactive attribute definition',
@@ -310,7 +326,7 @@ export async function familyFormSchema(companyId, familyId) {
   if (!mongoose.isValidObjectId(familyId)) {
     throw fail('A valid Item Family is required', 400, 'INVALID_ITEM_FAMILY');
   }
-  return formSchemaFromSetup(await listItemSetup(companyId), familyId);
+  return formSchemaFromSetup(await itemSetupContext(companyId), familyId);
 }
 
 export async function createItemMaster(companyId, actorId, input = {}) {
@@ -320,29 +336,10 @@ export async function createItemMaster(companyId, actorId, input = {}) {
   const name = normalizeWhitespace(input.name);
   if (!name) throw fail('Item name is required', 400, 'ITEM_NAME_REQUIRED');
 
-  const searchValues = [
-    sku,
-    name,
-    family.name,
-    ...attributes.flatMap(attribute => [attribute.displayValue, attribute.normalizedValue]),
-  ];
   const payload = {
     companyId,
-    familyId: family._id,
-    itemClassId: family.itemClassId._id,
-    sku,
-    name,
+    ...itemIdentityFields(family, { sku, name, attributes, fingerprint }),
     description: normalizeWhitespace(input.description),
-    attributes,
-    attributeFingerprint: fingerprint,
-    searchText: searchValues.join(' ').toLowerCase(),
-    searchTokens: searchPrefixes(searchValues),
-    baseUom: family.uomPolicy.baseUom,
-    catchUom: family.uomPolicy.catchUom || null,
-    catchMode: family.uomPolicy.catchMode || 'NONE',
-    nominalFactor: family.uomPolicy.nominalFactor ?? null,
-    trackingPolicy: family.trackingPolicy,
-    capabilities: family.capabilities,
     minimumStock: Number(input.minimumStock || 0),
     status: 'draft',
     statusHistory: [{ from: null, to: 'draft', reason: 'Item created', by: actorId }],
@@ -396,30 +393,11 @@ export async function updateItemMaster(companyId, itemId, actorId, input = {}) {
   const sku = input.sku === undefined ? item.sku : normalizeMasterCode(input.sku);
   if (!sku) throw fail('SKU is required', 400, 'ITEM_SKU_REQUIRED');
 
-  const searchValues = [
-    sku,
-    name,
-    family.name,
-    ...attributes.flatMap(attribute => [attribute.displayValue, attribute.normalizedValue]),
-  ];
   Object.assign(item, {
-    familyId: family._id,
-    itemClassId: family.itemClassId._id,
-    sku,
-    name,
+    ...itemIdentityFields(family, { sku, name, attributes, fingerprint }),
     description: input.description === undefined
       ? item.description
       : normalizeWhitespace(input.description),
-    attributes,
-    attributeFingerprint: fingerprint,
-    searchText: searchValues.join(' ').toLowerCase(),
-    searchTokens: searchPrefixes(searchValues),
-    baseUom: family.uomPolicy.baseUom,
-    catchUom: family.uomPolicy.catchUom || null,
-    catchMode: family.uomPolicy.catchMode || 'NONE',
-    nominalFactor: family.uomPolicy.nominalFactor ?? null,
-    trackingPolicy: family.trackingPolicy,
-    capabilities: family.capabilities,
     minimumStock: input.minimumStock === undefined
       ? item.minimumStock
       : Number(input.minimumStock),
@@ -471,32 +449,30 @@ export async function getItemMaster(companyId, itemId) {
 
 export async function getItemMasterEditContext(companyId, itemId) {
   if (!mongoose.isValidObjectId(itemId)) throw fail('Invalid Item id', 400, 'INVALID_ITEM_ID');
-  const [rawItem, setup] = await Promise.all([
+  const [rawItem, context] = await Promise.all([
     ItemMaster.findOne({ _id: itemId, companyId }).lean(),
-    listItemSetup(companyId),
+    itemSetupContext(companyId),
   ]);
   if (!rawItem) throw fail('Item was not found', 404, 'ITEM_MASTER_NOT_FOUND');
-  const item = hydrateItemRelations(rawItem, setup);
+  const item = hydrateItemRelations(rawItem, context);
   const familyId = item.familyId?._id || item.familyId;
-  const form = formSchemaFromSetup(setup, familyId);
+  const form = formSchemaFromSetup(context, familyId);
 
   const referenceAttributes = form.attributes.filter(
     attribute => attribute.dataType === 'reference' && attribute.referenceFamilyCode,
   );
-  const optionEntries = await Promise.all(
-    referenceAttributes.map(async attribute => [
-      attribute.code,
-      await listItemMasterOptions(companyId, {
-        familyCode: attribute.referenceFamilyCode,
-      }),
-    ]),
-  );
+  const familyCodes = new Set(referenceAttributes.map(attribute => normalizeMasterCode(attribute.referenceFamilyCode)));
+  const optionsByFamily = new Map(await Promise.all([...familyCodes].map(async familyCode => [
+    familyCode, await listItemMasterOptions(companyId, { familyCode }),
+  ])));
 
   return {
     item,
-    setup,
+    setup: context.setup,
     form,
-    referenceOptions: Object.fromEntries(optionEntries),
+    referenceOptions: Object.fromEntries(referenceAttributes.map(attribute => [
+      attribute.code, optionsByFamily.get(normalizeMasterCode(attribute.referenceFamilyCode)),
+    ])),
   };
 }
 
@@ -690,9 +666,9 @@ export async function listItemMasters(companyId, query = {}) {
     }
   }
 
-  const setupPromise = listItemSetup(companyId);
+  const setupPromise = itemSetupContext(companyId);
   if ((query.itemClassCode && !filter.itemClassId) || (query.familyCode && !filter.familyId)) {
-    const { classes, families } = await setupPromise;
+    const { classes, families } = (await setupPromise).setup;
     if (query.itemClassCode && !filter.itemClassId) {
       const code = normalizeMasterCode(query.itemClassCode);
       filter.itemClassId = { $in: classes.filter(row => row.code === code).map(row => row._id) };
@@ -702,13 +678,13 @@ export async function listItemMasters(companyId, query = {}) {
       filter.familyId = { $in: families.filter(row => row.code === code && row.status === 'active').map(row => row._id) };
     }
   }
-  const [rows, setup] = await Promise.all([
+  const [rows, context] = await Promise.all([
     ItemMaster.find(filter).sort({ _id: -1 }).limit(limit + 1).lean(),
     setupPromise,
   ]);
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
-  const data = page.map(item => hydrateItemRelations(item, setup));
+  const data = page.map(item => hydrateItemRelations(item, context));
   return {
     data,
     meta: {
@@ -744,7 +720,7 @@ export async function listItemMasterOptions(companyId, query = {}) {
     if (token) filter.searchTokens = token.slice(0, 24);
   }
   const rows = await ItemMaster.find(filter)
-    .select('_id sku name attributes')
+    .select('_id sku name')
     .sort({ name: 1, sku: 1 })
     .limit(100)
     .lean();
@@ -755,11 +731,19 @@ export async function listItemMasterOptions(companyId, query = {}) {
 }
 
 export async function listItemSetup(companyId) {
+  return (await itemSetupContext(companyId)).setup;
+}
+
+async function itemSetupContext(companyId) {
   const key = String(companyId);
   const ttlMs = itemSetupCacheTtlMs();
   const now = Date.now();
   const cached = itemSetupCache.get(key);
-  if (ttlMs && cached?.expiresAt > now) return cached.promise;
+  if (ttlMs && cached?.expiresAt > now) {
+    itemSetupCache.delete(key);
+    itemSetupCache.set(key, cached);
+    return cached.promise;
+  }
 
   const promise = (async () => {
     const [classes, rawFamilies, attributes] = await Promise.all([
@@ -772,25 +756,32 @@ export async function listItemSetup(companyId) {
       ...family,
       itemClassId: classesById.get(String(family.itemClassId)) || family.itemClassId,
     }));
-    return { classes, families, attributes };
+    return {
+      setup: { classes, families, attributes },
+      classesById,
+      familiesById: new Map(families.map(row => [String(row._id), row])),
+      attributesById: new Map(attributes.map(row => [String(row._id), row])),
+    };
   })();
 
-  if (ttlMs) itemSetupCache.set(key, { expiresAt: now + ttlMs, promise });
+  if (ttlMs) {
+    itemSetupCache.delete(key);
+    itemSetupCache.set(key, { expiresAt: now + ttlMs, promise });
+    if (itemSetupCache.size > MAX_SETUP_CACHE_COMPANIES) {
+      itemSetupCache.delete(itemSetupCache.keys().next().value);
+    }
+  }
   try {
     return await promise;
   } catch (error) {
-    itemSetupCache.delete(key);
+    if (itemSetupCache.get(key)?.promise === promise) itemSetupCache.delete(key);
     throw error;
   }
 }
 
-function hydrateItemRelations(item, setup) {
-  const itemClass = (setup.classes || []).find(
-    candidate => String(candidate._id) === String(item.itemClassId?._id || item.itemClassId),
-  );
-  const family = (setup.families || []).find(
-    candidate => String(candidate._id) === String(item.familyId?._id || item.familyId),
-  );
+function hydrateItemRelations(item, { classesById, familiesById }) {
+  const itemClass = classesById.get(String(item.itemClassId?._id || item.itemClassId));
+  const family = familiesById.get(String(item.familyId?._id || item.familyId));
   return {
     ...item,
     itemClassId: itemClass

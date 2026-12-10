@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import {
   inventorySummary,
   inventoryReceiptContext,
@@ -18,25 +17,12 @@ import {
 } from '../services/inventoryService.js';
 import { findSalesItems } from '../services/salesOrderService.js';
 import { sendCreated, sendSuccess } from '../utils/apiResponse.js';
-import { AppError, handleError } from '../utils/errorHandler.js';
+import { handleError } from '../utils/errorHandler.js';
+import { actorIdFromRequest, companyIdFromRequest } from '../utils/companyRequestContext.js';
 import {
   listPendingGatewayInventory,
   replayGatewayInventory,
 } from '../services/gatewayProductionService.js';
-
-const fail = (message, statusCode = 400, code = 'INVENTORY_REQUEST_INVALID') =>
-  new AppError(message, { statusCode, code });
-
-const companyIdFromRequest = req => {
-  const companyId = req.user?.companyId || req.user?.company?._id || req.user?.company;
-  if (!mongoose.isValidObjectId(companyId)) {
-    throw fail('A valid company context is required', 401, 'COMPANY_CONTEXT_REQUIRED');
-  }
-  return companyId;
-};
-
-const actorIdFromRequest = req =>
-  req.user?.userId || req.user?.id || req.user?._id || null;
 
 export async function getInventorySerialDetails(req, res) {
   try {
@@ -87,7 +73,6 @@ export async function getInventoryTransactions(req, res) {
 
 export async function getInventorySerials(req, res) {
   try {
-    // console.log("req - ", req.query, companyIdFromRequest(req));
     return sendSuccess(res, {
       data: await listSerials(companyIdFromRequest(req), req.query),
     });

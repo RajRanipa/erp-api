@@ -162,17 +162,24 @@ export async function ingestBlanketBatch({ companyId, payload }) {
       code: 'RUNNING_CAMPAIGN_REQUIRED',
     });
   }
-  const batch = await GatewayIngestBatch.create({
-    campaign: campaign._id,
-    companyId,
-    gatewayId: String(gatewayId),
-    clientBatchId,
-    contractVersion,
-    sentAt: safeDate(sentAt),
-    recordsCount: records.length,
-    rawPayload: payload,
-    processingStatus: 'RECEIVED',
-  });
+  // These are independent Mongo operations, outside the inventory transaction.
+  // Keep the batch audit even if the warehouse lookup fails.
+  const [batchWrite, warehouseRead] = await Promise.allSettled([
+    GatewayIngestBatch.create({
+      campaign: campaign._id,
+      companyId,
+      gatewayId: String(gatewayId),
+      clientBatchId,
+      contractVersion,
+      sentAt: safeDate(sentAt),
+      recordsCount: records.length,
+      rawPayload: payload,
+      processingStatus: 'RECEIVED',
+    }),
+    resolveGatewayWarehouseId(companyId),
+  ]);
+  if (batchWrite.status === 'rejected') throw batchWrite.reason;
+  const batch = batchWrite.value;
   console.info('[gateway:batch-saved]', JSON.stringify({
     gatewayId: String(gatewayId),
     clientBatchId,
@@ -180,7 +187,8 @@ export async function ingestBlanketBatch({ companyId, payload }) {
     records: records.length,
     campaignId: String(campaign._id),
   }));
-  const warehouseId = await resolveGatewayWarehouseId(companyId);
+  if (warehouseRead.status === 'rejected') throw warehouseRead.reason;
+  const warehouseId = warehouseRead.value;
   const summary = {
     received: records.length,
     inserted: 0,
@@ -262,6 +270,7 @@ export async function ingestBlanketBatch({ companyId, payload }) {
       }
       result.accepted = true;
       result.retryable = false;
+      const inventoryStartedAt = performance.now();
       const inventory = await postAndLinkGatewayInventory({ document, warehouseId });
       result.inventoryStatus = inventory.status;
       result.code = inventory.posted || inventory.status === 'NOT_APPLICABLE'
@@ -288,6 +297,7 @@ export async function ingestBlanketBatch({ companyId, payload }) {
         duplicate: Boolean(inventory.duplicate),
         printStatus: result.printStatus,
         printJobId: result.printJob?.jobId || null,
+        inventoryMs: Math.round(performance.now() - inventoryStartedAt),
         message: inventory.message || null,
       }));
       if (inventory.posted) {
