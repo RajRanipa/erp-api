@@ -237,6 +237,7 @@ export async function signup(req, res) {
 
 export async function login(req, res) {
   try {
+    console.log("Hit_login_1312")
     const email = normalizeEmail(req.body?.email);
     const password = String(req.body?.password || '');
     const user = await User.findOne({ email }).select('+password');
