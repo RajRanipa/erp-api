@@ -1,6 +1,7 @@
 import express from 'express';
 import dotenv from 'dotenv';
 import connectDB from './config/db.js';
+import mongoose from 'mongoose';
 import mobilePushRoutes from './routes/mobilePushRoutes.js';
 import mobileOrderWorkRoutes from './routes/mobileOrderWorkRoutes.js';
 import { startMobilePushWorker } from './services/mobilePushService.js';
@@ -32,6 +33,9 @@ import permissionsRoute from './routes/permissionsRoute.js';
 import { startReportScheduler } from './services/scheduler.js';
 import { startGatewayInventoryReconciler } from './services/gatewayInventoryReconciler.js';
 import { apiContext } from './middleware/apiMiddleware.js';
+import { backendHealthMiddleware } from './middleware/backendHealthMiddleware.js';
+import { backendIncidentsEnabled, watchBackendDatabase } from './services/backendIncidentService.js';
+import { readyz } from './controllers/readinessController.js';
 import securityProbeGuard from './middleware/securityProbeGuard.js';
 import { expressErrorHandler, notFoundHandler } from './utils/errorHandler.js';
 
@@ -41,6 +45,7 @@ dotenv.config();
 
 // Fail startup before accepting traffic if the database is unavailable.
 await connectDB();
+if (backendIncidentsEnabled()) watchBackendDatabase(mongoose.connection);
 await syncPermissionCatalog({ count: false });
 startMobilePushWorker();
 startOperationsAlertWorker();
@@ -59,6 +64,7 @@ const uploadsBase = path.basename(cwd) === 'backend-api' ? cwd : path.join(cwd, 
 const uploadsDir = path.join(uploadsBase, 'uploads');
 // console.log('[Static] Serving /uploads from:', uploadsDir);
 app.use(apiContext);
+app.use(backendHealthMiddleware);
 app.use(securityProbeGuard);
 app.use('/uploads', express.static(uploadsDir));
 
@@ -78,6 +84,7 @@ app.use(cors({
 app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '2mb' }));
 app.use(cookieParser());
 
+app.get('/readyz', readyz);
 app.get('/', (req, res) => {
   res.json({
     message: 'Backend server is running.',

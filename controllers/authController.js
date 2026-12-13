@@ -17,6 +17,7 @@ import { clearAuthCookies, setAuthCookies } from '../utils/authCookies.js';
 import { resolveAccessContext } from '../services/accessControlService.js';
 import { recordUserAudit } from '../utils/userAudit.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
+import { formatDisplayName } from '../utils/displayName.js';
 
 const APP_NAME = process.env.APP_NAME || 'JNR ERP';
 const OTP_TTL_MS = 10 * 60 * 1000;
@@ -199,7 +200,7 @@ export async function signupVerifyOtp(req, res) {
 
 export async function signup(req, res) {
   try {
-    const fullName = String(req.body?.fullName || '').trim();
+    const fullName = formatDisplayName(String(req.body?.fullName || '').trim());
     const email = normalizeEmail(req.body?.email);
     const password = String(req.body?.password || '');
     const validation = passwordError(password);
@@ -398,7 +399,7 @@ export async function checkAuth(req, res) {
     status: true,
     user: {
       userId: req.user.userId,
-      userName: user?.fullName || '',
+      userName: formatDisplayName(user?.fullName || ''),
       email: user?.email || '',
       companyId: req.user.companyId,
       companyName: company?.companyName || '',

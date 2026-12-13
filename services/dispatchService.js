@@ -10,6 +10,7 @@ import Role from '../models/Role.js';
 import SalesOrder from '../models/SalesOrder.js';
 import Warehouse from '../models/Warehouse.js';
 import { AppError } from '../utils/errorHandler.js';
+import { formatDisplayName } from '../utils/displayName.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
 import { permissionImplies, resolveAccessContext } from './accessControlService.js';
 import { postIssueInSession, runTransaction } from './inventoryService.js';
@@ -54,7 +55,7 @@ export async function dispatchAssignees(companyId) {
   const rows = await Membership.find({ companyId, status: 'active', roleId: { $in: eligible } })
     .select('userId').populate({ path: 'userId', select: 'fullName', match: { status: 'active', isVerified: true } }).lean();
   return rows.filter(row => row.userId)
-    .map(row => ({ _id: row.userId._id, name: row.userId.fullName }))
+    .map(row => ({ _id: row.userId._id, name: formatDisplayName(row.userId.fullName) }))
     .sort((left, right) => (left.name || '').localeCompare(right.name || ''));
 }
 
@@ -260,8 +261,10 @@ export async function captureScan(actor, id, code, { summary = false } = {}) {
         await reserveDispatchSerials(order, [previous.serialId], session);
         return scanResult(order, false, summary);
       }
-      const serial = await InventorySerial.findOne({ companyId: actor.companyId, serialNo,
-        qualityStatus: 'ACCEPTED', state: 'AVAILABLE' }).session(session).lean();
+      // Write the serial's version as part of the reservation so that a
+      // simultaneous barcode quality rejection cannot race the scan.
+      const serial = await InventorySerial.findOneAndUpdate({ companyId: actor.companyId, serialNo,
+        qualityStatus: 'ACCEPTED', state: 'AVAILABLE' }, { $inc: { __v: 1 } }, { session, timestamps: false }).lean();
       if (!serial) throw fail('Accepted product serial was not found in this company', 404, 'DISPATCH_SERIAL_NOT_FOUND');
       const item = String(serial.itemId);
       const line = order.lines.find(row => String(row.itemId) === item);

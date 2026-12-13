@@ -1,10 +1,11 @@
 // models/Invite.js
 import mongoose, { Schema } from 'mongoose';
+import { formatDisplayName } from '../utils/displayName.js';
 
 const InviteSchema = new Schema({
   companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
   email: { type: String, required: true, lowercase: true, trim: true, index: true },
-  inviteeName: { type: String, trim: true, maxlength: 120, default: '' },
+  inviteeName: { type: String, trim: true, set: formatDisplayName, maxlength: 120, default: '' },
   roleId: { type: Schema.Types.ObjectId, ref: 'Role', required: true, index: true },
   roleKey: { type: String, required: true, trim: true },
   // Legacy snapshot retained while old exports and deployments are migrated.

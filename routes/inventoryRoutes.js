@@ -12,10 +12,12 @@ import {
   getInventoryReceiptContext,
   getInventorySerials,
   getInventorySerialDetails,
+  getScannedRollDetails,
   getInventoryTransactions,
   getGatewayInventoryRecovery,
   replayGatewayInventoryRecords,
   rejectInventoryLot,
+  rejectInventorySerial,
 } from '../controllers/inventoryController.js';
 import auth, { roleAuth } from '../middleware/authMiddleware.js';
 
@@ -36,6 +38,8 @@ router.get('/stock', (req, res, next) => (req.query.view === 'sales-picker' ? re
 router.get('/stock/filters', roleAuth('inventory:read'), getStockFilters);
 router.get('/transactions', roleAuth('inventory:read'), getInventoryTransactions);
 router.get('/serials', roleAuth('inventory:read'), getInventorySerials);
+router.get('/serials/:serialNo/product', readInventory, getScannedRollDetails);
+router.post('/serials/:serialNo/product/reject', roleAuth('inventory:read', 'inventory:adjust'), rejectInventorySerial);
 router.get('/serials/:serialNo', readInventory, getInventorySerialDetails);
 router.post('/receipts', roleAuth('inventory:receipt'), createInventoryReceipt);
 router.post(

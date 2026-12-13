@@ -1,5 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { permissionImplies, resolveAccessContext } from '../services/accessControlService.js';
+import { reportBackendWorkerFailure } from '../services/backendIncidentService.js';
+import { formatDisplayName } from '../utils/displayName.js';
 
 const authContextCache = new Map();
 const authCacheTtlMs = () => Math.min(
@@ -102,7 +104,7 @@ const auth = async (req, res, next) => {
     req.user = {
       userId: String(context.user._id),
       email: context.user.email,
-      fullName: context.user.fullName,
+      fullName: formatDisplayName(context.user.fullName),
       companyId: context.companyId ? String(context.companyId) : null,
       membershipId: context.membership?._id ? String(context.membership._id) : null,
       roleId: context.role?._id ? String(context.role._id) : null,
@@ -118,6 +120,9 @@ const auth = async (req, res, next) => {
     return next();
   } catch (error) {
     const expired = error?.name === 'TokenExpiredError';
+    if (!expired && !['JsonWebTokenError', 'NotBeforeError'].includes(error?.name)) {
+      reportBackendWorkerFailure('Authentication', error);
+    }
     return res.status(expired ? 401 : 403).json({
       status: false,
       code: expired ? 'ACCESS_TOKEN_EXPIRED' : 'ACCESS_TOKEN_INVALID',

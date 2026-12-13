@@ -7,6 +7,9 @@ import InventoryBalance from '../models/InventoryBalance.js';
 import InventoryCostBalance from '../models/InventoryCostBalance.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
+import InventoryTransaction from '../models/InventoryTransaction.js';
+import DispatchOrder, { DispatchSerialClaim } from '../models/DispatchOrder.js';
+import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import ItemAttributeDefinition from '../models/ItemAttributeDefinition.js';
 import ItemClass from '../models/ItemClass.js';
 import ItemFamily from '../models/ItemFamily.js';
@@ -17,13 +20,14 @@ import Warehouse from '../models/Warehouse.js';
 import {
   inventorySerialDetails, inventorySummary, listBlanketStockByPacking,
   listSerials, listStock, postIssue, postManualProductionReceipt, postReceiptInSession,
-  runTransaction, stockFilterOptions,
+  rejectScannedRoll, runTransaction, scannedRollDetails, stockFilterOptions,
 } from '../services/inventoryService.js';
 import {
   getItemMasterEditContext, invalidateItemSetupCache, listItemMasterOptions,
   listItemMasters, listItemSetup, updateItemMaster,
 } from '../services/itemMasterService.js';
 import { flushInventoryTransactionAlerts, queueInventoryTransactionAlerts } from '../services/inventoryAlertService.js';
+import { captureScan } from '../services/dispatchService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 
 const id = () => new mongoose.Types.ObjectId();
@@ -268,6 +272,65 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       assert.equal(replay.duplicate, true);
       assert.equal(String(replay.transaction._id), String(result.transaction._id));
       assert.deepEqual(replay.serials, result.serials);
+    });
+
+    await t.test('scanned roll lookup is tenant scoped and rejection moves only a single unreserved unit', async () => {
+      const receive = (lotNo, quantity = 1) => postManualProductionReceipt(tenant, null, {
+        itemId: String(roll), warehouseId: String(warehouseId), campaignId: String(campaign._id),
+        quantity, unitCost: 50, catchQuantity: quantity * 4.25, receiptMode: 'PRODUCTION',
+        manufacturedAt: updatedAt, manualReason: 'Local fixture', idempotencyKey: `rejection-${lotNo}`,
+        lotNo, units: Array.from({ length: quantity }, () => ({ catchQuantity: 4.25, manufacturedAt: updatedAt })),
+      });
+      const receipt = await receive('SCAN-LOT-ONE');
+      const unit = receipt.serials[0];
+      await insert(ProductionBlanketRoll, {
+        companyId, campaign: campaign._id, gatewayId: 'fixture', recordId: 'fixture-roll-no-device', scaleNo: 2,
+        at: updatedAt, inventorySerialNo: unit.serialNo, batchNo: 'B900', weightKg: 4.25, statusOk: true,
+        inventoryStatus: 'POSTED', inventoryLastError: 'Internal fixture text must not appear in scan results',
+      });
+      const details = await scannedRollDetails(tenant, unit.serialNo, { canAdjust: true });
+      assert.equal(details.product.name, 'Ore Blanket');
+      assert.equal(details.warehouse.code, 'W1');
+      assert.equal(details.production.batchNo, 'B900');
+      assert.equal(details.production.inventoryLastError, undefined);
+      assert.equal(details.lot.unitCost, undefined);
+      assert.equal(details.actions.canReject, true, details.actions.rejectionUnavailableReason);
+      assert.equal((await scannedRollDetails(tenant, unit.serialNo)).actions.canReject, false);
+      await assert.rejects(scannedRollDetails(String(otherCompany), unit.serialNo), { code: 'SERIAL_NOT_FOUND' });
+      await assert.rejects(rejectScannedRoll(String(otherCompany), null, { serialNo: unit.serialNo }), { code: 'SERIAL_NOT_FOUND' });
+      const multi = await receive('SCAN-LOT-MULTI', 2);
+      assert.equal((await scannedRollDetails(tenant, multi.serials[0].serialNo, { canAdjust: true })).actions.canReject, false);
+      await assert.rejects(rejectScannedRoll(tenant, null, { serialNo: multi.serials[0].serialNo }), { code: 'SCANNED_ROLL_REJECTION_UNAVAILABLE' });
+
+      await DispatchSerialClaim.create({ _id: unit._id, companyId, orderId: id(), state: 'RESERVED' });
+      assert.equal((await scannedRollDetails(tenant, unit.serialNo, { canAdjust: true })).actions.canReject, false);
+      await assert.rejects(rejectScannedRoll(tenant, null, { serialNo: unit.serialNo }), { code: 'SCANNED_ROLL_DISPATCH_RESERVED' });
+      await DispatchSerialClaim.deleteOne({ _id: unit._id, companyId });
+      const results = await Promise.all([
+        rejectScannedRoll(tenant, null, { serialNo: unit.serialNo }),
+        rejectScannedRoll(tenant, null, { serialNo: unit.serialNo }),
+      ]);
+      assert.deepEqual(results.map(result => result.duplicate).sort(), [false, true]);
+      const updated = await scannedRollDetails(tenant, unit.serialNo, { canAdjust: true });
+      assert.equal(updated.qualityStatus, 'REJECTED');
+      assert.equal(updated.lot.qualityStatus, 'REJECTED');
+      assert.equal(updated.actions.canReject, false);
+      assert.equal(await InventoryTransaction.countDocuments({ companyId, referenceId: unit.serialNo }), 1);
+      const balances = await InventoryBalance.find({ companyId, lotId: unit.lotId, onHand: { $gt: 0 } }).lean();
+      assert.deepEqual(balances.map(row => [row.qualityStatus, row.onHand, row.catchOnHand]), [['REJECTED', 1, 4.25]]);
+
+      const raceReceipt = await receive('SCAN-LOT-RACE');
+      const raceUnit = raceReceipt.serials[0];
+      const assignee = id();
+      const dispatch = await DispatchOrder.create({ companyId, warehouseId, assignedTo: assignee,
+        createdBy: assignee, reference: 'Race fixture', vehicleNo: 'TEST', lines: [{ itemId: roll, quantity: 1 }] });
+      const race = await Promise.allSettled([
+        captureScan({ companyId: tenant, userId: String(assignee) }, String(dispatch._id), raceUnit.serialNo),
+        rejectScannedRoll(tenant, null, { serialNo: raceUnit.serialNo }),
+      ]);
+      assert.equal(race.filter(outcome => outcome.status === 'fulfilled').length, 1);
+      if (race[0].status === 'fulfilled') assert.equal(race[1].reason.code, 'SCANNED_ROLL_DISPATCH_RESERVED');
+      else assert.equal(race[0].reason.code, 'DISPATCH_SERIAL_NOT_FOUND');
     });
 
     await t.test('the low-stock check batches tenant and warehouse reads and keeps one alert per channel per item', async () => {

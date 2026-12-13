@@ -4,6 +4,7 @@ import '../models/User.js';
 import '../models/Role.js';
 import ProductionReportSettings from '../models/ProductionReportSettings.js';
 import { AppError } from '../utils/errorHandler.js';
+import { formatDisplayName } from '../utils/displayName.js';
 import { permissionImplies } from './accessControlService.js';
 
 export const canReadProductionReport = actor => actor?.isOwner === true
@@ -25,7 +26,7 @@ export async function getProductionReportSettings(companyId) {
     ProductionReportSettings.findById(companyId).select('recipientIds').lean(),
     eligibleUsers(companyId),
   ]);
-  const recipients = users.map(user => ({ id: String(user._id), name: user.fullName,
+  const recipients = users.map(user => ({ id: String(user._id), name: formatDisplayName(user.fullName || ''),
     email: user.email, emailEnabled: user.preferences?.notifications?.emailUpdates !== false,
   })).sort((a, b) => a.name.localeCompare(b.name) || a.email.localeCompare(b.email));
   const valid = new Set(recipients.map(user => user.id));

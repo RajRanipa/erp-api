@@ -1,4 +1,5 @@
 import { reconcilePendingGatewayInventory } from "./gatewayProductionService.js";
+import { reportBackendWorkerFailure } from './backendIncidentService.js';
 
 let timer = null;
 let running = false;
@@ -20,6 +21,7 @@ async function runCycle() {
       console.log("[gateway:reconcile]", result);
     }
   } catch (error) {
+    reportBackendWorkerFailure('Gateway', error, process.env.GATEWAY_COMPANY_ID);
     console.error("[gateway:reconcile]", {
       message: error?.message || String(error),
     });

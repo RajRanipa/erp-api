@@ -68,7 +68,7 @@ async function deliverEmail(event, send = sendMail) {
   const sent = new Set((event.emailedUsers || []).map(String));
   let retry = false;
   for (const { roleId: role, userId: user } of memberships) {
-    const actor = { role, permissions: role?.permissions };
+    const actor = { role, permissions: role?.permissions, userId: user?._id };
     if (!user?.email || !role || sent.has(String(user._id))
       || !(event.source === 'production' ? canReadProductionReport(actor)
         : canReceiveOperationsAlerts(actor, event.source))) continue;

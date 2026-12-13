@@ -1,9 +1,11 @@
 import mongoose from 'mongoose';
 import { createHash } from 'node:crypto';
 import { google } from 'googleapis';
+import Membership from '../models/Membership.js';
 import RefreshToken from '../models/RefreshToken.js';
 import { AppError } from '../utils/errorHandler.js';
-import { resolveAccessContext } from './accessControlService.js';
+import sendMail from '../utils/sendMail.js';
+import { permissionImplies, resolveAccessContext } from './accessControlService.js';
 import { mayReviewOrder, orderWork, workKind } from './mobileOrderWorkService.js';
 import { canReceiveOperationsAlerts } from './operationsAlertPermissions.js';
 import { canReadProductionReport } from './productionReportRecipients.js';
@@ -21,12 +23,14 @@ const deviceSchema = new Schema({
   operations: Boolean,
   orderCard: Boolean,
   productionReports: Boolean,
+  mobileEnabled: Boolean,
   platform: { type: String, enum: ['android', 'ios'] },
 }, { timestamps: true });
 deviceSchema.index({ companyId: 1, sales: 1 });
 deviceSchema.index({ companyId: 1, operations: 1 });
 deviceSchema.index({ companyId: 1, userId: 1, dispatch: 1 });
 deviceSchema.index({ companyId: 1, productionReports: 1, userId: 1 });
+deviceSchema.index({ companyId: 1, mobileEnabled: 1, userId: 1 });
 const MobilePushDevice = mongoose.model('MobilePushDevice', deviceSchema);
 
 const eventSchema = new Schema({
@@ -34,7 +38,9 @@ const eventSchema = new Schema({
   companyId: { type: objectId, required: true },
   orderId: { type: objectId, required: true },
   assignee: objectId,
-  kind: { type: String, enum: ['sales', 'dispatch'], required: true },
+  kind: { type: String, enum: ['sales', 'dispatch', 'sales-submitted'], required: true },
+  channel: { type: String, enum: ['email', 'push'] },
+  emailedUsers: [objectId],
   nextAttemptAt: Date,
   expiresAt: { type: Date, required: true },
   attempts: { type: Number, default: 0 },
@@ -44,6 +50,11 @@ eventSchema.index({ nextAttemptAt: 1 });
 const MobilePushEvent = mongoose.model('MobilePushEvent', eventSchema);
 
 const alerts = {
+  'sales-submitted': {
+    title: 'Your sales order was submitted',
+    body: 'Open Orient Factory to view your sales order.',
+    icon: 'ic_erp_sales_notification',
+  },
   sales: {
     title: 'New sales order',
     body: 'A confirmed order is waiting for office review.',
@@ -59,9 +70,11 @@ const alerts = {
 };
 const project = () => process.env.ERP_FCM_PROJECT_ID?.trim() || '';
 export const mobilePushConfigured = () => /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project());
-const allowed = mayReviewOrder;
+const allowed = (actor, kind) => kind === 'sales-submitted'
+  ? actor?.isOwner || permissionImplies(actor?.permissions, 'salesorders:submit')
+  : mayReviewOrder(actor, kind);
 
-export async function mobilePushSettings(actor, refresh, input) {
+export async function mobilePushSettings(actor, refresh, input, { unified = false } = {}) {
   const { companyId, userId } = actor;
   const login = companyId && typeof refresh === 'string' && await RefreshToken.findOne({
     token: RefreshToken.hashToken(refresh), companyId, userId, membershipId: actor.membershipId,
@@ -70,12 +83,14 @@ export async function mobilePushSettings(actor, refresh, input) {
   if (!login) throw new AppError('Sign in again to manage this phone’s alerts.', { statusCode: 401 });
   const scope = { loginId: login._id, companyId, userId };
   if (input === undefined) {
-    const existing = await MobilePushDevice.findOne(scope).select('sales dispatch operations orderCard productionReports').lean();
+    const existing = await MobilePushDevice.findOne(scope).select('sales dispatch operations orderCard productionReports mobileEnabled').lean();
+    const enabled = kind => existing?.mobileEnabled === true || existing?.[kind] === true;
     return { configured: mobilePushConfigured(),
-      sales: allowed(actor, 'sales') && existing?.sales === true,
-      dispatch: allowed(actor, 'dispatch') && existing?.dispatch === true,
-      operations: canReceiveOperationsAlerts(actor) && existing?.operations === true,
-      productionReports: canReadProductionReport(actor) && existing?.productionReports === true,
+      sales: allowed(actor, 'sales') && enabled('sales'),
+      dispatch: allowed(actor, 'dispatch') && enabled('dispatch'),
+      operations: canReceiveOperationsAlerts(actor) && enabled('operations'),
+      productionReports: canReadProductionReport(actor) && enabled('productionReports'),
+      ...(unified ? { mobileEnabled: existing?.mobileEnabled === true } : {}),
       orderCard: existing?.orderCard === true };
   }
   if (input == null) {
@@ -83,48 +98,63 @@ export async function mobilePushSettings(actor, refresh, input) {
     return { sales: false, dispatch: false, operations: false, productionReports: false };
   }
   if (!mobilePushConfigured()) throw new AppError('Push delivery is not configured on the ERP server.', { statusCode: 503 });
-  const { token, sales, dispatch, operations, orderCard = false, productionReports, platform } = input;
+  const { token, sales, dispatch, operations, orderCard = false, productionReports, platform, mobileEnabled } = input;
+  if (mobileEnabled !== undefined && mobileEnabled !== true) {
+    throw new AppError('Invalid notification settings. Use device removal to turn off mobile alerts.', { statusCode: 400 });
+  }
+  const globalOptIn = mobileEnabled === true;
   if (typeof token !== 'string' || !/^[a-zA-Z0-9:_-]{20,4096}$/.test(token)
-      || typeof sales !== 'boolean' || typeof dispatch !== 'boolean'
+      || (!globalOptIn && (typeof sales !== 'boolean' || typeof dispatch !== 'boolean'))
       || (operations !== undefined && typeof operations !== 'boolean')
       || (productionReports !== undefined && typeof productionReports !== 'boolean')
       || (platform !== undefined && !['android', 'ios'].includes(platform))
       || typeof orderCard !== 'boolean') {
     throw new AppError('Invalid notification settings.', { statusCode: 400 });
   }
-  if ((sales && !allowed(actor, 'sales')) || (dispatch && !allowed(actor, 'dispatch'))
+  if (!globalOptIn && ((sales && !allowed(actor, 'sales')) || (dispatch && !allowed(actor, 'dispatch'))
     || (operations && !canReceiveOperationsAlerts(actor))
-    || (productionReports && !canReadProductionReport(actor))) {
+    || (productionReports && !canReadProductionReport(actor)))) {
     throw new AppError('Your role cannot receive these alerts.', { statusCode: 403 });
   }
   // Rotation keeps the same refresh document ID; an installation can point at only one login.
   const existing = operations === undefined || productionReports === undefined || platform === undefined
     ? await MobilePushDevice.findOne(scope).select('operations productionReports platform').lean() : null;
-  const operationalAlerts = canReceiveOperationsAlerts(actor) && (operations ?? existing?.operations === true);
-  const reportAlerts = canReadProductionReport(actor) && (productionReports ?? existing?.productionReports === true);
-  if (!sales && !dispatch && !operationalAlerts && !reportAlerts) {
+  const saleAlerts = allowed(actor, 'sales') && (globalOptIn || sales === true);
+  const dispatchAlerts = allowed(actor, 'dispatch') && (globalOptIn || dispatch === true);
+  const operationalAlerts = canReceiveOperationsAlerts(actor) && (globalOptIn || (operations ?? existing?.operations === true));
+  const reportAlerts = canReadProductionReport(actor) && (globalOptIn || (productionReports ?? existing?.productionReports === true));
+  if (!globalOptIn && !saleAlerts && !dispatchAlerts && !operationalAlerts && !reportAlerts) {
     await MobilePushDevice.deleteOne(scope);
   } else {
     await MobilePushDevice.deleteMany({ ...scope, _id: { $ne: token } });
     await MobilePushDevice.updateOne({ _id: token }, {
-      $set: { ...scope, sales, dispatch, operations: operationalAlerts, orderCard,
-        productionReports: reportAlerts, platform: platform ?? existing?.platform ?? 'android' },
+      $set: { ...scope, sales: saleAlerts, dispatch: dispatchAlerts, operations: operationalAlerts, orderCard,
+        mobileEnabled: globalOptIn, productionReports: reportAlerts, platform: platform ?? existing?.platform ?? 'android' },
     }, { upsert: true });
   }
-  return { sales, dispatch, operations: operationalAlerts, productionReports: reportAlerts };
+  return { sales: saleAlerts, dispatch: dispatchAlerts, operations: operationalAlerts, productionReports: reportAlerts,
+    ...(globalOptIn ? { mobileEnabled: true } : {}) };
 }
 
 const lifetimeMs = 24 * 60 * 60 * 1000;
+const emailOrderAlertsEnabled = () => process.env.ERP_OPERATION_NOTIFICATIONS_ENABLED === 'true';
 
 export async function queueMobileAlert(kind, order, session) {
-  if (!mobilePushConfigured()) return;
-  const { _id: orderId, companyId, assignedTo: assignee } = order;
-  await MobilePushEvent.updateOne(
-    { _id: `${kind}:${orderId}` },
-    { $setOnInsert: { companyId, orderId, assignee, kind, nextAttemptAt: new Date(),
-      expiresAt: new Date(Date.now() + lifetimeMs) } },
-    { upsert: true, session },
-  );
+  const channels = [...(mobilePushConfigured() ? ['push'] : []), ...(emailOrderAlertsEnabled() ? ['email'] : [])];
+  if (!channels.length) return;
+  const { _id: orderId, companyId, assignedTo, createdBy } = order;
+  const audiences = [[kind, assignedTo]];
+  if (kind === 'sales' && createdBy) audiences.push(['sales-submitted', createdBy]);
+  const now = new Date();
+  await MobilePushEvent.bulkWrite(audiences.flatMap(([kind, assignee]) => channels.map(channel => ({
+    updateOne: {
+      // Retain legacy push deduplication keys during rollout.
+      filter: { _id: `${kind}:${orderId}${channel === 'email' ? ':email' : ''}` },
+      update: { $setOnInsert: { companyId, orderId, assignee, kind, channel, nextAttemptAt: now,
+        expiresAt: new Date(+now + lifetimeMs) } },
+      upsert: true,
+    },
+  }))), { session });
 }
 
 const auth = new google.auth.GoogleAuth({ scopes: ['https://www.googleapis.com/auth/firebase.messaging'] });
@@ -161,7 +191,8 @@ export function productionReportPushPayload(event, device, ttl) {
 async function sendToDevices({ kind, companyId, userId, recipientIds, createdAt, tag, ttl, test = false, source,
   notification, report }, send = sendFcm) {
   const devices = await MobilePushDevice.find({
-    companyId, [kind]: true,
+    companyId, ...(kind === 'sales-submitted' ? { mobileEnabled: true }
+      : { $or: [{ mobileEnabled: true }, { [kind]: true }] }),
     ...(createdAt ? { createdAt: { $lte: createdAt } } : {}),
     ...(recipientIds ? { userId: { $in: recipientIds } } : userId ? { userId } : {}),
   }).lean();
@@ -225,7 +256,7 @@ export const sendOperationsPush = (event, send) => event.source === 'production'
   }, send) : Promise.resolve({ sent: 0, retry: false })) : sendToDevices({
   kind: 'operations', source: event.source, companyId: event.companyId,
   tag: String(event._id), ttl: 3600,
-  notification: { title: event.title, body: event.source === 'gateway'
+  notification: { title: event.title, body: event.source === 'backend' ? event.body : event.source === 'gateway'
     ? 'Open Gateway Recovery to see the records that need attention.'
     : 'Sign in to the ERP or check your email for details.' },
 }, send);
@@ -248,20 +279,51 @@ export async function sendMobileTestAlert(actor, kind, send = sendFcm) {
   return { sent, partial: retry };
 }
 
-async function deliver(event) {
+async function deliverOrderEmail(event, send) {
+  const { companyId, assignee, kind } = event;
+  const memberships = await Membership.find({ companyId, status: 'active', ...(assignee ? { userId: assignee } : {}) })
+    .select('roleId userId')
+    .populate({ path: 'roleId', match: { companyId, status: 'active' }, select: 'permissions isOwner' })
+    .populate({ path: 'userId', match: { status: 'active', isVerified: true,
+      'preferences.notifications.emailUpdates': { $ne: false },
+    }, select: 'email' }).lean();
+  const emailed = new Set((event.emailedUsers || []).map(String));
+  const { title, body } = alerts[kind];
+  let retry = false;
+  for (const { userId: user, roleId: role } of memberships) {
+    if (!user?.email || !role || emailed.has(String(user._id))
+      || !allowed({ isOwner: role.isOwner, permissions: role.permissions }, kind)) continue;
+    try {
+      await send({ to: user.email, subject: title, html: `<p>${body}</p>` });
+    } catch {
+      retry = true;
+      continue;
+    }
+    await MobilePushEvent.updateOne({ _id: event._id, attempts: event.attempts }, { $addToSet: { emailedUsers: user._id } });
+  }
+  if (retry) throw new Error('Order email delivery will be retried.');
+}
+
+export async function deliverOrderNotification(event, { sendEmail = sendMail, sendPush = sendFcm } = {}) {
   const { kind, companyId, assignee, orderId } = event;
-  const { model, pending } = orderWork[kind];
+  if ((kind === 'dispatch' || kind === 'sales-submitted') && !assignee) return;
+  const { model, pending } = kind === 'sales-submitted' ? {
+    model: orderWork.sales.model,
+    pending: userId => ({ createdBy: userId, cancelledAt: null }),
+  } : orderWork[kind];
   if (!await model.exists({ _id: orderId, companyId, ...pending(assignee) })) return;
   const ttl = Math.floor((event.expiresAt.getTime() - Date.now()) / 1000);
   if (ttl < 1) return;
+  if (event.channel === 'email') return deliverOrderEmail(event, sendEmail);
   const { retry } = await sendToDevices({
     kind, companyId, userId: assignee, createdAt: event.createdAt, tag: event._id, ttl,
-  });
+  }, sendPush);
   if (retry) throw new Error('FCM delivery will be retried');
 }
 
 export function startMobilePushWorker() {
-  if (!mobilePushConfigured()) return;
+  const channels = [...(mobilePushConfigured() ? ['push', null] : []), ...(emailOrderAlertsEnabled() ? ['email'] : [])];
+  if (!channels.length) return;
   let running = false;
   const tick = async () => {
     if (running) return;
@@ -270,19 +332,19 @@ export function startMobilePushWorker() {
       for (let i = 0; i < 10; i++) {
         const now = Date.now();
         const event = await MobilePushEvent.findOneAndUpdate({
-          expiresAt: { $gt: new Date(now) }, nextAttemptAt: { $lte: new Date(now) },
+          channel: { $in: channels }, expiresAt: { $gt: new Date(now) }, nextAttemptAt: { $lte: new Date(now) },
         }, { $set: { nextAttemptAt: new Date(now + 20 * 60_000) }, $inc: { attempts: 1 } },
         { new: true, sort: { nextAttemptAt: 1 } });
         if (!event) break;
         const lease = { _id: event._id, attempts: event.attempts };
         try {
-          await deliver(event);
+          await deliverOrderNotification(event);
           await MobilePushEvent.deleteOne(lease);
         } catch {
           await MobilePushEvent.updateOne(lease, { $set: {
             nextAttemptAt: new Date(Date.now() + Math.min(2 ** event.attempts, 60) * 30_000),
           } });
-          console.warn('[mobile-push] Delivery will be retried. Check Firebase configuration and connectivity.');
+          console.warn('[order-notifications] Delivery will be retried. Check notification provider configuration and connectivity.');
         }
       }
     } catch {

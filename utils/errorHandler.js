@@ -1,5 +1,6 @@
 // utils/errorHandler.js
 import { sendError } from './apiResponse.js';
+import { classifyBackendError } from './backendIncidentDetails.js';
 
 // Custom AppError class
 export class AppError extends Error {
@@ -117,6 +118,7 @@ const logError = (req, originalError, appError) => {
         statusCode: appError.statusCode,
         code: appError.code,
         message: appError.message,
+        ...(req?.backendIncidentId && appError.statusCode >= 500 ? { incidentId: req.backendIncidentId } : {}),
     };
 
     if (process.env.NODE_ENV !== 'production' && originalError?.stack) {
@@ -130,6 +132,7 @@ const logError = (req, originalError, appError) => {
 // Backward-compatible helper for controllers that still use try/catch.
 export function handleError(res, err, req = null) {
     const appErr = normalizeError(err);
+    if (res.locals && appErr.statusCode >= 500) res.locals.backendFailureType = classifyBackendError(err);
     logError(req || res?.req, err, appErr);
     return sendError(res, {
         statusCode: appErr.statusCode || 500,

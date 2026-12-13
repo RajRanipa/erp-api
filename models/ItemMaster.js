@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { formatDisplayName } from '../utils/displayName.js';
 
 const { Schema } = mongoose;
 
@@ -71,7 +72,7 @@ const itemMasterSchema = new Schema({
     index: true,
   },
   sku: { type: String, required: true, trim: true, uppercase: true, maxlength: 100 },
-  name: { type: String, required: true, trim: true, maxlength: 180 },
+  name: { type: String, required: true, trim: true, set: formatDisplayName, maxlength: 180 },
   description: { type: String, trim: true, maxlength: 2000, default: '' },
   attributes: { type: [attributeValueSchema], default: [] },
   attributeFingerprint: {

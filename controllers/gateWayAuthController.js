@@ -6,6 +6,7 @@ import User from '../models/User.js';
 import { resolveAccessContext } from '../services/accessControlService.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
 import { sendSuccess } from '../utils/apiResponse.js';
+import { formatDisplayName } from '../utils/displayName.js';
 import {
   ACCESS_TOKEN_EXPIRE_MINUTES,
   REFRESH_TOKEN_EXPIRE_DAYS,
@@ -108,7 +109,7 @@ async function issueGatewaySession(req, user, device) {
     refreshTokenExpireAt: refreshTokenExpireAt.getTime(),
     user: {
       id: user._id,
-      fullName: user.fullName,
+      fullName: formatDisplayName(user.fullName),
       email: user.email,
       role: context.roleKey,
       companyId: context.companyId || null,

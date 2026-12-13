@@ -101,9 +101,10 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
       await Membership.collection.insertOne({ companyId: company, userId: candidate, roleId: candidateRole, status: membershipStatus });
     }
     assert.deepEqual((await dispatchAssignees(String(companyId))).map(user => user.name),
-      ['full-access', 'owner', 'Test Dispatcher']);
+      ['Full-Access', 'Owner', 'Test Dispatcher']);
     await mobilePushSettings(phoneOwner, rotated, { token, sales: false, dispatch: true });
-    const ownerUser = await User.findOne({ fullName: 'owner' }).lean();
+    const ownerUser = await User.findOne({ email: 'dispatcher7@example.test' }).lean();
+    assert.equal(ownerUser.fullName, 'owner', 'presentation must not rewrite the legacy name');
     const ownerMember = await Membership.findOne({ companyId, userId: ownerUser._id }).lean();
     const owner = { companyId, userId: ownerUser._id, membershipId: ownerMember._id,
       isOwner: true, tokenVersion: 0 };

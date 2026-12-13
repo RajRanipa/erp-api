@@ -3,7 +3,7 @@ import mongoose from 'mongoose';
 const schema = new mongoose.Schema({
   _id: String,
   companyId: { type: mongoose.Schema.Types.ObjectId, required: true },
-  source: { type: String, enum: ['gateway', 'inventory', 'production'], required: true },
+  source: { type: String, enum: ['gateway', 'inventory', 'production', 'backend'], required: true },
   channel: { type: String, enum: ['email', 'push'], required: true },
   title: { type: String, required: true },
   body: { type: String, required: true },

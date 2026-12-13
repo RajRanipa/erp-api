@@ -15,6 +15,7 @@ import {
 } from '../services/accessControlService.js';
 import { recordUserAudit } from '../utils/userAudit.js';
 import { handleError } from '../utils/errorHandler.js';
+import { formatDisplayName, formatUserForDisplay } from '../utils/displayName.js';
 
 const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const genToken = () => crypto.randomBytes(32).toString('hex');
@@ -31,7 +32,7 @@ const escapeHtml = (value = '') => String(value)
 const safeInvite = (invite) => ({
   _id: String(invite._id),
   email: invite.email,
-  inviteeName: invite.inviteeName || '',
+  inviteeName: formatDisplayName(invite.inviteeName || ''),
   roleId: invite.roleId?._id ? String(invite.roleId._id) : String(invite.roleId || ''),
   roleKey: invite.roleId?.key || invite.roleKey || invite.role,
   roleName: invite.roleId?.name || invite.roleKey || invite.role,
@@ -63,7 +64,7 @@ async function resolveAssignableRole(req, reference) {
 async function sendInviteEmail({ invite, token }) {
   const link = `${process.env.CLIENT_URL}/accept-invite?token=${encodeURIComponent(token)}`;
   const companyName = escapeHtml(invite.companyName || 'JNR ERP');
-  const inviteeName = escapeHtml(invite.inviteeName || '');
+  const inviteeName = escapeHtml(formatDisplayName(invite.inviteeName || ''));
   const roleName = escapeHtml(invite.roleId?.name || invite.roleKey);
 
   await sendMail({
@@ -215,7 +216,7 @@ export async function validateInvite(req, res) {
     companyName: invite.companyName,
     role: invite.roleId?.name || invite.roleKey,
     roleKey: invite.roleId?.key || invite.roleKey,
-    name: invite.inviteeName || '',
+    name: formatDisplayName(invite.inviteeName || ''),
     existingAccount,
     expiresAt: invite.expiresAt,
   });
@@ -430,7 +431,7 @@ export async function listUsers(req, res) {
     const total = result?.total?.[0]?.count || 0;
     return res.json({
       status: true,
-      data: result?.data || [],
+      data: (result?.data || []).map(formatUserForDisplay),
       meta: { total, page, limit, pages: Math.ceil(total / limit) },
     });
   } catch (error) {
@@ -549,7 +550,7 @@ export async function meUser(req, res) {
   return res.json({
     status: true,
     user: {
-      ...user,
+      ...formatUserForDisplay(user),
       role: req.user.role,
       roleName: req.user.roleName,
       companyId: req.user.companyId,
@@ -560,7 +561,7 @@ export async function meUser(req, res) {
 
 export async function updateMyProfile(req, res) {
   try {
-    const fullName = String(req.body?.fullName || '').trim();
+    const fullName = formatDisplayName(String(req.body?.fullName || '').trim());
     if (fullName.length < 2 || fullName.length > 120) {
       return res.status(400).json({ status: false, message: 'Name must be between 2 and 120 characters.' });
     }
@@ -617,5 +618,9 @@ export async function listUserAudit(req, res) {
     .sort({ createdAt: -1 })
     .limit(limit)
     .lean();
-  return res.json({ status: true, data: rows });
+  return res.json({ status: true, data: rows.map(row => ({
+    ...row,
+    actorId: formatUserForDisplay(row.actorId),
+    targetUserId: formatUserForDisplay(row.targetUserId),
+  })) });
 }

@@ -12,6 +12,7 @@ import InventoryTransaction from '../models/InventoryTransaction.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import ProductionOrder from '../models/ProductionOrder.js';
 import { AppError } from '../utils/errorHandler.js';
+import { formatDisplayName, formatUserForDisplay } from '../utils/displayName.js';
 import {
   buildFinishedGoodsSku, finishedGoodsSpecWidths, finishedGoodsTemperature,
   usesFinishedGoodsSku, validateFinishedGoodsSkuNumber,
@@ -315,12 +316,22 @@ function itemSku(family, attributes, fingerprint, suppliedSku, existingItem = nu
   return sku;
 }
 
-const populatedItemQuery = query => query
-  .populate('itemClassId', 'code name capabilities status')
-  .populate('familyId', 'code name uomPolicy trackingPolicy capabilities status')
-  .populate('attributes.attributeId', 'code label dataType unit')
-  .populate('createdBy', 'fullName')
-  .populate('updatedBy', 'fullName');
+async function populatedItemQuery(query) {
+  const item = await query
+    .populate('itemClassId', 'code name capabilities status')
+    .populate('familyId', 'code name uomPolicy trackingPolicy capabilities status')
+    .populate('attributes.attributeId', 'code label dataType unit')
+    .populate('createdBy', 'fullName')
+    .populate('updatedBy', 'fullName')
+    .lean();
+  if (!item) return item;
+  return {
+    ...item,
+    name: formatDisplayName(item.name),
+    createdBy: formatUserForDisplay(item.createdBy),
+    updatedBy: formatUserForDisplay(item.updatedBy),
+  };
+}
 
 function formSchemaFromSetup({ familiesById, attributesById }, familyId) {
   const family = familiesById.get(String(familyId));
@@ -380,7 +391,7 @@ export function prepareItemMasterPayload(companyId, actorId, family, input = {},
     throw fail('The saved legacy SKU is invalid', 400, 'INVALID_LEGACY_SKU');
   }
   const sku = legacySku ?? itemSku(family, attributes, fingerprint, input.sku);
-  const name = normalizeWhitespace(input.name);
+  const name = formatDisplayName(normalizeWhitespace(input.name));
   if (!name) throw fail('Item name is required', 400, 'ITEM_NAME_REQUIRED');
 
   return {
@@ -444,7 +455,7 @@ export async function updateItemMaster(companyId, itemId, actorId, input = {}) {
     ])
   );
   const { attributes, fingerprint } = normalizeItemAttributes(family, suppliedAttributes);
-  const name = input.name === undefined ? item.name : normalizeWhitespace(input.name);
+  const name = input.name === undefined ? item.name : formatDisplayName(normalizeWhitespace(input.name));
   if (!name) throw fail('Item name is required', 400, 'ITEM_NAME_REQUIRED');
   const sku = itemSku(family, attributes, fingerprint, input.sku, item);
   if (!sku) throw fail('SKU is required', 400, 'ITEM_SKU_REQUIRED');
@@ -453,8 +464,11 @@ export async function updateItemMaster(companyId, itemId, actorId, input = {}) {
     baseUom: item.baseUom, catchUom: item.catchUom, catchMode: item.catchMode,
     nominalFactor: item.nominalFactor, trackingPolicy: item.trackingPolicy, capabilities: item.capabilities,
   } : {};
+  const identity = itemIdentityFields(family, { sku, name, attributes, fingerprint });
+  // Do not update a legacy spelling when only the other Item Master fields were changed.
+  if (input.name === undefined) delete identity.name;
   Object.assign(item, {
-    ...itemIdentityFields(family, { sku, name, attributes, fingerprint }),
+    ...identity,
     ...keepSavedPolicies,
     description: input.description === undefined
       ? item.description
@@ -796,7 +810,7 @@ export async function listItemMasterOptions(companyId, query = {}) {
     .lean();
   return rows.map(item => ({
     value: item._id,
-    label: `${item.sku} — ${item.name}`,
+    label: `${item.sku} — ${formatDisplayName(item.name)}`,
   }));
 }
 
@@ -854,6 +868,7 @@ function hydrateItemRelations(item, { classesById, familiesById }) {
   const family = familiesById.get(String(item.familyId?._id || item.familyId));
   return {
     ...item,
+    name: formatDisplayName(item.name),
     itemClassId: itemClass
       ? {
           _id: itemClass._id,

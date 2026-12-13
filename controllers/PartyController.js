@@ -7,6 +7,7 @@ import Party, {
 } from '../models/Party.js';
 import User from '../models/User.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
+import { formatDisplayName } from '../utils/displayName.js';
 import { applyAuditCreate, applyAuditUpdate } from '../utils/auditHelper.js';
 import {
   PARTY_LIST_SELECT,
@@ -241,7 +242,7 @@ export async function getAccountOwnerOptions(req, res) {
       status: true,
       data: users.map(user => ({
         value: String(user._id),
-        label: `${user.fullName} · ${user.email}`,
+        label: `${formatDisplayName(user.fullName)} · ${user.email}`,
         meta: { role: user.role, status: user.status },
       })),
     });

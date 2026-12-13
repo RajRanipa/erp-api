@@ -12,6 +12,8 @@ import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import Warehouse from '../models/Warehouse.js';
 import Campaign from '../models/Campaign.js';
 import Company from '../models/Company.js';
+import DispatchOrder, { DispatchSerialClaim } from '../models/DispatchOrder.js';
+import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import { listItemSetup, stockItemSearchFilter } from './itemMasterService.js';
 import { AppError } from '../utils/errorHandler.js';
 import {
@@ -1530,6 +1532,11 @@ export async function transitionLotProcess(companyId, actorId, input = {}) {
       onHandQuantity: { $gt: 0 },
     }).session(session);
     if (!lot) throw fail('Open inventory lot was not found', 404, 'INVENTORY_LOT_NOT_FOUND');
+    return transitionLoadedLot(companyId, actorId, input, lot, session);
+  });
+}
+
+async function transitionLoadedLot(companyId, actorId, input, lot, session) {
     const toProcessStatus = normalizeCode(input.toProcessStatus);
     if (!(PROCESS_TRANSITIONS[lot.processStatus] || []).includes(toProcessStatus)) {
       throw fail(
@@ -1614,6 +1621,52 @@ export async function transitionLotProcess(companyId, actorId, input = {}) {
         processStatus: toProcessStatus,
       },
     ], session);
+}
+
+function rollRejectionReason(serial, lot) {
+  if (serial.state !== 'AVAILABLE' || serial.qualityStatus !== 'ACCEPTED') {
+    return 'Only an available, accepted roll can be rejected here.';
+  }
+  if (!lot || lot.status !== 'OPEN' || lot.qualityStatus !== 'AVAILABLE' || !(PROCESS_TRANSITIONS[lot.processStatus] || []).includes('REJECTED')) {
+    return 'The linked stock lot is not eligible for rejection.';
+  }
+  if (lot.originalQuantity !== 1 || lot.onHandQuantity !== 1 || Number(lot.reservedQuantity || 0) !== 0
+    || serial.baseQuantity !== 1 || String(lot.warehouseId) !== String(serial.warehouseId)) {
+    return 'Rejecting a roll here requires its own unreserved one-roll lot. Contact inventory control for other lots.';
+  }
+  return null;
+}
+
+async function activeRollDispatch(companyId, serialId, session = null) {
+  // Also recognize older orders that do not have a separate claim document.
+  const claim = await DispatchSerialClaim.exists({ companyId, _id: serialId }).session(session);
+  return claim || await DispatchOrder.exists({ companyId, status: 'ASSIGNED', 'scans.serialId': serialId }).session(session);
+}
+
+export async function rejectScannedRoll(companyId, actorId, { serialNo, note } = {}) {
+  const normalized = String(serialNo || '').trim();
+  if (!isValidInventorySerial(normalized)) throw fail('Serial number is invalid', 404, 'SERIAL_NOT_FOUND');
+  const idempotencyKey = `scanned-roll-quality-reject:${normalized}`;
+  return idempotentPost(companyId, idempotencyKey, async session => {
+    const serial = await InventorySerial.findOne({ companyId, serialNo: normalized }).session(session);
+    if (!serial) throw fail('Serial number was not found', 404, 'SERIAL_NOT_FOUND');
+    const lot = await InventoryLot.findOne({ _id: serial.lotId, companyId, itemId: serial.itemId }).session(session);
+    const reason = rollRejectionReason(serial, lot);
+    if (reason) throw fail(reason, 409, 'SCANNED_ROLL_REJECTION_UNAVAILABLE');
+    if (await InventorySerial.exists({ companyId, lotId: serial.lotId, _id: { $ne: serial._id } }).session(session)) {
+      throw fail('This lot contains other serials. No stock was changed.', 409, 'SCANNED_ROLL_REJECTION_UNAVAILABLE');
+    }
+    if (await activeRollDispatch(companyId, serial._id, session)) {
+      throw fail('Remove this roll from dispatch before rejecting it.', 409, 'SCANNED_ROLL_DISPATCH_RESERVED');
+    }
+    serial.qualityStatus = 'REJECTED';
+    await serial.save({ session });
+    return transitionLoadedLot(companyId, actorId, {
+      idempotencyKey,
+      note: typeof note === 'string' && note.trim() ? note.trim().slice(0, 500) : 'Single roll rejected from barcode lookup',
+      referenceType: 'INVENTORY_SERIAL', referenceId: normalized,
+      toProcessStatus: 'REJECTED', toQualityStatus: 'REJECTED',
+    }, lot, session);
   });
 }
 
@@ -1867,17 +1920,24 @@ export async function inventorySerialDetails(companyId, serialNo) {
   if (fallbacks.length) await InventorySerial.populate(serial, fallbacks.map(
     path => ({ ...path, options: { lean: true } }),
   ));
+  return serialTrace(serial, {
+    item: serial.itemId, campaign: serial.campaignId, lot: serial.lotId, company: serial.companyId,
+  });
+}
+
+function serialTrace(serial, { item, campaign, lot, company }) {
+  const snapshot = serial.traceSnapshot || {};
   return {
     valid: true,
     serialNo: serial.serialNo,
     product: {
-      name: snapshot.productName || serial.itemId?.name,
-      sku: snapshot.sku || serial.itemId?.sku,
-      specifications: snapshot.specifications || traceSpecifications(serial.itemId?.attributes),
+      name: snapshot.productName || item?.name,
+      sku: snapshot.sku || item?.sku,
+      specifications: snapshot.specifications || traceSpecifications(item?.attributes),
     },
-    manufacturerName: snapshot.manufacturerName || serial.companyId?.companyName,
-    campaignName: snapshot.campaignName || serial.campaignId?.name || null,
-    lotNo: snapshot.lotNo || serial.lotId?.lotNo,
+    manufacturerName: snapshot.manufacturerName || company?.companyName,
+    campaignName: snapshot.campaignName || campaign?.name || null,
+    lotNo: snapshot.lotNo || lot?.lotNo,
     manufacturedAt: serial.manufacturedAt,
     weight: serial.catchQuantity,
     weightUom: serial.catchUom,
@@ -1885,6 +1945,49 @@ export async function inventorySerialDetails(companyId, serialNo) {
     qualityStatus: serial.qualityStatus,
     lifecycleStatus: serial.state,
     derivedFromAnotherSerial: Boolean(serial.parentSerialId),
+  };
+}
+
+export async function scannedRollDetails(companyId, serialNo, { canAdjust = false } = {}) {
+  const normalized = String(serialNo || '').trim();
+  if (!isValidInventorySerial(normalized)) throw fail('Serial number is invalid', 404, 'SERIAL_NOT_FOUND');
+  const serial = await InventorySerial.findOne({ companyId, serialNo: normalized }).lean();
+  if (!serial) throw fail('Serial number was not found', 404, 'SERIAL_NOT_FOUND');
+  const [item, warehouse, lot, campaign, production, company] = await Promise.all([
+    ItemMaster.findOne({ _id: serial.itemId, companyId })
+      .select('sku name description attributes baseUom catchUom catchMode nominalFactor status')
+      .lean(),
+    Warehouse.findOne({ _id: serial.warehouseId, companyId }).select('code name').lean(),
+    InventoryLot.findOne({ _id: serial.lotId, companyId, itemId: serial.itemId })
+      .select('lotNo warehouseId bin packingLabel processStatus qualityStatus status receivedAt manufacturedAt expiresAt supplierLotNo originalQuantity onHandQuantity reservedQuantity originalCatchQuantity onHandCatchQuantity baseUom catchUom packagingComponents')
+      .populate({ path: 'packagingComponents.itemId', match: { companyId }, select: 'sku name baseUom' })
+      .lean(),
+    serial.campaignId ? Campaign.findOne({ _id: serial.campaignId, companyId }).select('name startDate endDate status').lean() : null,
+    ProductionBlanketRoll.findOne({ companyId, inventorySerialNo: normalized })
+      .select('recordId batchNo scaleNo at productCode temperatureValue densityValue sizeCode weightKg statusOk inventoryStatus -_id')
+      .lean(),
+    serial.traceSnapshot?.manufacturerName ? null : Company.findById(companyId).select('companyName').lean(),
+  ]);
+  let rejectionUnavailableReason = canAdjust ? rollRejectionReason(serial, lot) : 'You do not have permission to reject stock.';
+  if (!rejectionUnavailableReason) {
+    const [otherSerial, dispatch] = await Promise.all([
+      InventorySerial.exists({ companyId, lotId: serial.lotId, _id: { $ne: serial._id } }),
+      activeRollDispatch(companyId, serial._id),
+    ]);
+    if (otherSerial) rejectionUnavailableReason = 'This stock lot contains other serials.';
+    else if (dispatch) rejectionUnavailableReason = 'Remove this roll from dispatch before rejecting it.';
+  }
+  return {
+    ...serialTrace(serial, { item, lot, campaign, company }),
+    item, warehouse, lot, campaign, production,
+    inventory: {
+      state: serial.state, qualityStatus: serial.qualityStatus,
+      bin: serial.bin || null, baseQuantity: serial.baseQuantity,
+      baseUom: item?.baseUom || lot?.baseUom || null,
+      measuredAt: serial.measuredAt || null, sourceType: serial.sourceType || null,
+      manualReason: serial.manualReason || null, createdAt: serial.createdAt,
+    },
+    actions: { canReject: !rejectionUnavailableReason, rejectionUnavailableReason },
   };
 }
 

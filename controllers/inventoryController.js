@@ -7,6 +7,8 @@ import {
   listTransactions,
   listSerials,
   inventorySerialDetails,
+  scannedRollDetails,
+  rejectScannedRoll,
   postConversion,
   postIssue,
   postBlanketPacking,
@@ -19,6 +21,7 @@ import { findSalesItems } from '../services/salesOrderService.js';
 import { sendCreated, sendSuccess } from '../utils/apiResponse.js';
 import { handleError } from '../utils/errorHandler.js';
 import { actorIdFromRequest, companyIdFromRequest } from '../utils/companyRequestContext.js';
+import { permissionImplies } from '../services/accessControlService.js';
 import {
   listPendingGatewayInventory,
   replayGatewayInventory,
@@ -27,6 +30,18 @@ import {
 export async function getInventorySerialDetails(req, res) {
   try {
     const data = await inventorySerialDetails(companyIdFromRequest(req), req.params.serialNo);
+    res.set('Cache-Control', 'private, no-store');
+    return sendSuccess(res, { data });
+  } catch (error) {
+    return handleError(res, error, req);
+  }
+}
+
+export async function getScannedRollDetails(req, res) {
+  try {
+    const data = await scannedRollDetails(companyIdFromRequest(req), req.params.serialNo, {
+      canAdjust: req.user.isOwner || permissionImplies(req.user.permissions, 'inventory:adjust'),
+    });
     res.set('Cache-Control', 'private, no-store');
     return sendSuccess(res, { data });
   } catch (error) {
@@ -179,3 +194,8 @@ export const rejectInventoryLot = (req, res) =>
       toQualityStatus: 'REJECTED',
     },
   );
+
+export const rejectInventorySerial = (req, res) => post(
+  req, res, rejectScannedRoll, 'Scanned roll downgraded to rejected',
+  { serialNo: req.params.serialNo, note: req.body?.note },
+);
