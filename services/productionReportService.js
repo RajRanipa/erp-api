@@ -1,10 +1,12 @@
 import mongoose from 'mongoose';
+import { randomUUID } from 'node:crypto';
 import { DateTime } from 'luxon';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import ProductionOrder from '../models/ProductionOrder.js';
-import generatePdfFromHtml from '../utils/generatePdfFromHtml.js';
-import sendMail from '../utils/sendMail.js';
-import { sendProductionReport } from './whatsappService.js';
+import ItemMaster from '../models/ItemMaster.js';
+import ItemFamily from '../models/ItemFamily.js';
+import { queueOperationsAlert } from './operationsAlertService.js';
+import { activeProductionReportRecipientIds } from './productionReportRecipients.js';
 
 const REPORT_TIMEZONE = 'Asia/Kolkata';
 const GATEWAY_SIZE_MAP = Object.freeze({
@@ -22,6 +24,24 @@ const PRODUCT_NAMES = Object.freeze({
   4: 'Module',
   5: 'ET',
 });
+const PRODUCTION_ROW_FIELDS = (
+  'companyId campaign gatewayId recordId ingestBatchId at weightKg statusOk '
+  + 'productCode temperatureValue densityValue sizeCode batchNo scaleNo '
+  + 'itemId inventoryStatus inventoryLastError inventorySerialNo createdAt updatedAt'
+);
+const PRODUCTION_ITEM_FIELDS = 'sku name familyId attributes baseUom catchUom';
+const PRODUCTION_FAMILY_FIELDS = 'code name';
+const PRODUCTION_SORT = { at: 1, _id: 1 };
+const REPORT_CURSOR_BATCH_SIZE = 256;
+const MAX_DIRECT_FAMILY_ITEM_IDS = 2000;
+
+function productionItemPopulation() {
+  return {
+    path: 'itemId',
+    select: PRODUCTION_ITEM_FIELDS,
+    populate: { path: 'familyId', select: PRODUCTION_FAMILY_FIELDS },
+  };
+}
 
 function reportCompanyId(companyId) {
   const value = companyId
@@ -99,28 +119,63 @@ function validateRange(start, end) {
   }
 }
 
-async function productionRows(start, end, companyId, filters = {}) {
+function productionFilter(start, end, companyId, { campaignId } = {}) {
   validateRange(start, end);
   const query = {
     companyId: reportCompanyId(companyId),
     at: { $gte: start, $lt: end },
   };
-  if (filters.campaignId) query.campaign = filters.campaignId;
-  if (typeof filters.statusOk === 'boolean') query.statusOk = filters.statusOk;
+  if (campaignId) query.campaign = campaignId;
+  return query;
+}
 
+function productionRowsQuery(query) {
   return ProductionBlanketRoll.find(query)
-    .select(
-      'companyId campaign gatewayId recordId ingestBatchId at weightKg statusOk '
-      + 'productCode temperatureValue densityValue sizeCode batchNo scaleNo '
-      + 'itemId inventoryStatus inventoryLastError inventorySerialNo createdAt updatedAt',
-    )
-    .populate({
-      path: 'itemId',
-      select: 'sku name familyId attributes baseUom catchUom',
-      populate: { path: 'familyId', select: 'code name' },
-    })
-    .sort({ at: 1, _id: 1 })
+    .select(PRODUCTION_ROW_FIELDS)
+    .populate(productionItemPopulation())
+    .sort(PRODUCTION_SORT)
     .lean();
+}
+
+async function* productionReportCursor(query) {
+  const cursor = ProductionBlanketRoll.find(query)
+    .select(PRODUCTION_ROW_FIELDS).sort(PRODUCTION_SORT).lean()
+    .cursor({ batchSize: REPORT_CURSOR_BATCH_SIZE });
+  // Hydrate each referenced item/family once per report and avoid retaining all
+  // rolls just to group them. Keep the original roll order for exact arithmetic.
+  const itemsById = new Map();
+  const pending = [];
+  async function hydrate() {
+    const newIds = [...new Set(pending.flatMap(row => (
+      row.itemId && !itemsById.has(String(row.itemId)) ? [String(row.itemId)] : []
+    )))];
+    if (newIds.length) {
+      const items = await ItemMaster.find({ _id: { $in: newIds } })
+        .select(PRODUCTION_ITEM_FIELDS).populate('familyId', PRODUCTION_FAMILY_FIELDS).lean();
+      for (const id of newIds) itemsById.set(id, null);
+      for (const item of items) itemsById.set(String(item._id), item);
+    }
+    for (const row of pending) {
+      if (row.itemId) row.itemId = itemsById.get(String(row.itemId)) ?? null;
+    }
+    return pending.splice(0);
+  }
+  try {
+    for await (const row of cursor) {
+      pending.push(row);
+      if (pending.length === REPORT_CURSOR_BATCH_SIZE) yield* await hydrate();
+    }
+    if (pending.length) yield* await hydrate();
+  } finally {
+    await cursor.close();
+  }
+}
+
+function productionFamily(row) {
+  return row.itemId?.familyId || {
+    _id: String(row.productCode || ''),
+    name: PRODUCT_NAMES[row.productCode] || `Product ${row.productCode}`,
+  };
 }
 
 function shapeProduction(row) {
@@ -132,10 +187,7 @@ function shapeProduction(row) {
       sku: 'UNMAPPED',
       name: `${PRODUCT_NAMES[row.productCode] || `Product ${row.productCode}`} (unmapped)`,
     },
-    family: item?.familyId || {
-      _id: String(row.productCode || ''),
-      name: PRODUCT_NAMES[row.productCode] || `Product ${row.productCode}`,
-    },
+    family: productionFamily(row),
     temperature: Number.isFinite(Number(row.temperatureValue))
       ? { value: Number(row.temperatureValue), unit: '°C' }
       : null,
@@ -147,63 +199,33 @@ function shapeProduction(row) {
   };
 }
 
+function accumulateRoll(grouped, key, row, shape) {
+  const current = grouped.get(key) || { ...shape(row), totalRolls: 0, totalWeight: 0 };
+  current.totalRolls += 1;
+  current.totalWeight += Number(row.weightKg || 0);
+  grouped.set(key, current);
+}
+
+function shiftGroupKey(row) {
+  return [row.itemId?._id, row.statusOk, row.temperatureValue, row.densityValue, row.sizeCode].join(':');
+}
+
 export async function fetchproduction(start, end, companyId) {
   const grouped = new Map();
-  for (const raw of await productionRows(start, end, companyId)) {
-    const row = shapeProduction(raw);
-    const key = [
-      row.itemId?._id,
-      row.statusOk,
-      row.temperatureValue,
-      row.densityValue,
-      row.sizeCode,
-    ].join(':');
-    const current = grouped.get(key) || { ...row, totalRolls: 0, totalWeight: 0 };
-    current.totalRolls += 1;
-    current.totalWeight += Number(row.weightKg || 0);
-    grouped.set(key, current);
+  for await (const row of productionReportCursor(productionFilter(start, end, companyId))) {
+    accumulateRoll(grouped, shiftGroupKey(row), row, shapeProduction);
   }
   return [...grouped.values()].sort((left, right) => right.totalWeight - left.totalWeight);
 }
 
-function groupRows(rows) {
+export function groupShiftProduction(rows) {
   const grouped = new Map();
-  for (const row of rows) {
-    const key = [
-      row.item?._id || 'unmapped',
-      row.productCode,
-      row.statusOk,
-      row.temperatureValue,
-      row.densityValue,
-      row.sizeCode,
-    ].join(':');
-    const current = grouped.get(key) || { ...row, totalRolls: 0, totalWeight: 0 };
-    current.totalRolls += 1;
-    current.totalWeight += Number(row.weightKg || 0);
-    grouped.set(key, current);
-  }
-  return [...grouped.values()]
-    .map(row => ({ ...row, totalWeight: Number(row.totalWeight.toFixed(3)) }))
-    .sort((left, right) => right.totalWeight - left.totalWeight);
+  for (const row of rows) accumulateRoll(grouped, shiftGroupKey(row), row, value => value);
+  return [...grouped.values()].sort((left, right) => right.totalWeight - left.totalWeight);
 }
 
-function productionSummary(rows) {
-  const summary = rows.reduce((value, row) => {
-    const weight = Number(row.weightKg || 0);
-    value.totalUnits += 1;
-    value.totalWeightKg += weight;
-    if (row.statusOk) {
-      value.acceptedUnits += 1;
-      value.acceptedWeightKg += weight;
-    } else {
-      value.rejectedUnits += 1;
-      value.rejectedWeightKg += weight;
-    }
-    if (row.item?._id) value.mappedUnits += 1;
-    else value.unmappedUnits += 1;
-    if (row.inventorySerialNo) value.serializedUnits += 1;
-    return value;
-  }, {
+function emptyProductionSummary() {
+  return {
     totalUnits: 0,
     totalWeightKg: 0,
     acceptedUnits: 0,
@@ -213,8 +235,26 @@ function productionSummary(rows) {
     mappedUnits: 0,
     unmappedUnits: 0,
     serializedUnits: 0,
-  });
+  };
+}
 
+function countProductionRow(value, row) {
+  const weight = Number(row.weightKg || 0);
+  value.totalUnits += 1;
+  value.totalWeightKg += weight;
+  if (row.statusOk) {
+    value.acceptedUnits += 1;
+    value.acceptedWeightKg += weight;
+  } else {
+    value.rejectedUnits += 1;
+    value.rejectedWeightKg += weight;
+  }
+  if (row.itemId?._id) value.mappedUnits += 1;
+  else value.unmappedUnits += 1;
+  if (row.inventorySerialNo) value.serializedUnits += 1;
+}
+
+function finishProductionSummary(summary) {
   for (const key of ['totalWeightKg', 'acceptedWeightKg', 'rejectedWeightKg']) {
     summary[key] = Number(summary[key].toFixed(3));
   }
@@ -227,7 +267,7 @@ function productionSummary(rows) {
   return summary;
 }
 
-async function campaignReportRows({
+function campaignReportContext({
   campaignId,
   companyId,
   date,
@@ -242,18 +282,8 @@ async function campaignReportRows({
   }
   const normalizedFamilyId = String(familyId || '').trim();
 
-  const allRows = (await productionRows(range.start, range.end, companyId, {
-    campaignId,
-  })).map(shapeProduction);
-
-  const filteredRows = allRows.filter(row => {
-    if (normalizedQuality === 'OK' && !row.statusOk) return false;
-    if (normalizedQuality === 'REJECTED' && row.statusOk) return false;
-    if (normalizedFamilyId && String(row.family?._id || '') !== normalizedFamilyId) return false;
-    return true;
-  });
-
   return {
+    query: productionFilter(range.start, range.end, companyId, { campaignId }),
     range: {
       shift: range.shift,
       date: range.date,
@@ -265,35 +295,100 @@ async function campaignReportRows({
       quality: normalizedQuality,
       familyId: normalizedFamilyId || null,
     },
-    allRows,
-    filteredRows,
   };
 }
 
 export async function getCampaignProductionReport(options) {
-  const {
-    range,
-    appliedFilters,
-    allRows,
-    filteredRows,
-  } = await campaignReportRows(options);
-  const availableFamilies = [...new Map(
-    allRows
-      .filter(row => row.family?._id)
-      .map(row => [String(row.family._id), {
-        _id: row.family._id,
-        code: row.family.code || '',
-        name: row.family.name || 'Unnamed family',
-      }]),
-  ).values()].sort((left, right) => left.name.localeCompare(right.name));
-
+  const { query, range, appliedFilters } = campaignReportContext(options);
+  const { quality, familyId } = appliedFilters;
+  const families = new Map();
+  const groups = new Map();
+  const summary = emptyProductionSummary();
+  for await (const row of productionReportCursor(query)) {
+    const family = productionFamily(row);
+    const familyKey = String(family._id || '');
+    if (familyKey) families.set(familyKey, {
+      _id: family._id, code: family.code || '', name: family.name || 'Unnamed family',
+    });
+    if ((quality === 'OK' && !row.statusOk) || (quality === 'REJECTED' && row.statusOk)) continue;
+    if (familyId && familyKey !== familyId) continue;
+    countProductionRow(summary, row);
+    const key = [
+      row.itemId?._id || 'unmapped', row.productCode, row.statusOk,
+      row.temperatureValue, row.densityValue, row.sizeCode,
+    ].join(':');
+    accumulateRoll(groups, key, row, shapeProduction);
+  }
   return {
     range,
     appliedFilters,
-    filterOptions: { families: availableFamilies },
-    summary: productionSummary(filteredRows),
-    grouped: groupRows(filteredRows),
+    filterOptions: { families: [...families.values()].sort((left, right) => left.name.localeCompare(right.name)) },
+    summary: finishProductionSummary(summary),
+    grouped: [...groups.values()]
+      .map(row => ({ ...row, totalWeight: Number(row.totalWeight.toFixed(3)) }))
+      .sort((left, right) => right.totalWeight - left.totalWeight),
   };
+}
+
+function productionFamilyLookups(itemPath = 'itemId') {
+  // Filter on the populated family where it still exists, otherwise on the
+  // legacy PLC product code as shapeProduction() does. Only IDs are joined here.
+  return [
+    { $lookup: {
+      from: ItemMaster.collection.name,
+      localField: itemPath, foreignField: '_id', as: '_reportItem',
+      pipeline: [{ $project: { familyId: 1 } }],
+    } },
+    { $lookup: {
+      from: ItemFamily.collection.name,
+      localField: '_reportItem.familyId', foreignField: '_id', as: '_reportFamily',
+      pipeline: [{ $project: { _id: 1 } }],
+    } },
+  ];
+}
+
+function productionFamilyFilter(familyId) {
+  return [
+    ...productionFamilyLookups(),
+    { $match: { $expr: { $eq: [
+      { $ifNull: [
+        { $toString: { $arrayElemAt: ['$_reportFamily._id', 0] } },
+        { $cond: [{ $ifNull: ['$productCode', 0] }, { $toString: '$productCode' }, ''] },
+      ] },
+      { $literal: familyId },
+    ] } } },
+  ];
+}
+
+async function resolveProductionRecordFamily(query, familyId) {
+  if (!familyId) return { query };
+  const isMappedFamily = /^[0-9a-f]{24}$/.test(familyId);
+  const productCode = Number(familyId);
+  if (!isMappedFamily && (!Number.isFinite(productCode) || !productCode || String(productCode) !== familyId)) {
+    return { empty: true };
+  }
+  const familyQuery = isMappedFamily ? query : { ...query, productCode };
+  // Usually only a few distinct items exist per shift. Resolve their families
+  // once before counting/paging so the page can use the normal indexed query.
+  // For unusually diverse shifts fall back to the server-side join to avoid
+  // large $in/$nin parameters and keep exactly the same result set.
+  const candidates = await ProductionBlanketRoll.aggregate([
+    { $match: ProductionBlanketRoll.find({ ...familyQuery, itemId: { $ne: null } }).cast() },
+    { $group: { _id: '$itemId' } },
+    { $limit: MAX_DIRECT_FAMILY_ITEM_IDS + 1 },
+    ...productionFamilyLookups('_id'),
+    { $project: { familyId: { $arrayElemAt: ['$_reportFamily._id', 0] } } },
+  ]);
+  if (candidates.length > MAX_DIRECT_FAMILY_ITEM_IDS) {
+    return { query: familyQuery, familyStages: productionFamilyFilter(familyId) };
+  }
+  if (isMappedFamily) {
+    const ids = candidates.filter(item => String(item.familyId) === familyId).map(item => item._id);
+    return ids.length ? { query: { ...query, itemId: { $in: ids } } } : { empty: true };
+  }
+  const withMappedFamily = candidates.filter(item => item.familyId).map(item => item._id);
+  if (withMappedFamily.length) familyQuery.itemId = { $nin: withMappedFamily };
+  return { query: familyQuery };
 }
 
 export async function getCampaignProductionRecords({
@@ -301,21 +396,39 @@ export async function getCampaignProductionRecords({
   limit = 1000,
   ...options
 }) {
-  const {
-    range,
-    appliedFilters,
-    filteredRows,
-  } = await campaignReportRows(options);
+  const { query, range, appliedFilters } = campaignReportContext(options);
+  if (appliedFilters.quality === 'OK') query.statusOk = true;
+  if (appliedFilters.quality === 'REJECTED') query.statusOk = { $ne: true };
   const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
   const safeLimit = Math.min(1000, Math.max(10, Number.parseInt(limit, 10) || 1000));
-  const total = filteredRows.length;
+  const resolved = await resolveProductionRecordFamily(query, appliedFilters.familyId);
+  const { familyStages, query: recordsQuery, empty } = resolved;
+  const match = familyStages && { $match: ProductionBlanketRoll.find(recordsQuery).cast() };
+  let total = 0;
+  if (!empty) {
+    total = familyStages
+      ? (await ProductionBlanketRoll.aggregate([match, ...familyStages, { $count: 'total' }]))[0]?.total ?? 0
+      : await ProductionBlanketRoll.countDocuments(recordsQuery);
+  }
   const pages = Math.max(1, Math.ceil(total / safeLimit));
   const currentPage = Math.min(safePage, pages);
   const startIndex = (currentPage - 1) * safeLimit;
-  const records = filteredRows.slice(startIndex, startIndex + safeLimit).map(row => ({
-    ...row,
-    serialNo: row.inventorySerialNo || null,
-  }));
+  let rows = [];
+  if (total > 0) {
+    if (familyStages) {
+      const projection = Object.fromEntries(PRODUCTION_ROW_FIELDS.split(' ').map(field => [field, 1]));
+      rows = await ProductionBlanketRoll.aggregate([
+        match, { $sort: PRODUCTION_SORT }, ...familyStages,
+        { $skip: startIndex }, { $limit: safeLimit }, { $project: projection },
+      ]);
+      await ProductionBlanketRoll.populate(rows, {
+        ...productionItemPopulation(), options: { lean: true },
+      });
+    } else {
+      rows = await productionRowsQuery(recordsQuery).skip(startIndex).limit(safeLimit);
+    }
+  }
+  const records = rows.map(row => ({ ...shapeProduction(row), serialNo: row.inventorySerialNo || null }));
 
   return {
     range,
@@ -331,7 +444,7 @@ export async function getCampaignProductionRecords({
 }
 
 export async function fetchproductionALL(start, end, companyId) {
-  return (await productionRows(start, end, companyId)).map(shapeProduction);
+  return (await productionRowsQuery(productionFilter(start, end, companyId))).map(shapeProduction);
 }
 
 export async function fetchBatchReport(start, end, companyId) {
@@ -470,56 +583,42 @@ function buildSummary(rows, shift, range, batchReport) {
   ].join('\n');
 }
 
-function recipients(value) {
-  if (!value) return [];
-  const rows = Array.isArray(value) ? value : String(value).replace(/^\[|\]$/g, '').split(',');
-  return rows.map(row => String(row).replace(/\D/g, '')).filter(row => /^\d{10,15}$/.test(row));
-}
-
-export async function fetchAndSendReport(timeOfDay, companyId = null) {
+export async function fetchAndSendReport(timeOfDay, companyId = null, { scheduled = !companyId, date = null } = {}) {
   const shift = String(timeOfDay || '').trim().toUpperCase();
   if (!['DAY', 'NIGHT'].includes(shift)) throw new Error('shift must be DAY or NIGHT');
+  const company = reportCompanyId(companyId);
+  const recipientIds = await activeProductionReportRecipientIds(company);
+  if (!recipientIds.length) return {
+    success: true, skipped: true, emailSent: false,
+    message: 'No active production report recipients are selected. Choose recipients in Settings → Production Reports.',
+  };
   const report = shift === 'DAY'
-    ? await getProductionDay(null, companyId)
-    : await getProductionNight(null, companyId);
+    ? await getProductionDay(date, company)
+    : await getProductionNight(date, company);
   if (!report.data.length && !report.batchReport.totalBatchRecords) {
     return {
       success: true,
       skipped: true,
       emailSent: false,
-      whatsappSent: 0,
       message: `No ${shift} production data found`,
     };
   }
   const html = buildReportHtml(report.data, shift, report.range, report.batchReport);
-  const pdfBuffer = await generatePdfFromHtml(html);
   const summary = buildSummary(report.data, shift, report.range, report.batchReport);
   const reportDate = DateTime.fromISO(report.range.startIST, { setZone: true })
     .setZone(REPORT_TIMEZONE)
     .toFormat('dd-LL-yyyy');
-  const filename = `JNR-PR-${shift.toLowerCase()}-${reportDate}.pdf`;
-  const email = process.env.PRODUCTION_REPORT_EMAIL || 'orientfibertechllp@gmail.com';
-  await sendMail({
-    to: email,
-    subject: `JNR ERP: ${shift} Shift Production Report — ${reportDate}`,
-    html,
+  const reportLookupDate = DateTime.fromISO(report.range.endIST, { setZone: true }).setZone(REPORT_TIMEZONE).toISODate();
+  await queueOperationsAlert({
+    companyId: company, source: 'production', recipientIds, reportShift: shift, reportDate: reportLookupDate,
+    key: `shift-report:${shift}:${reportDate}${scheduled ? '' : `:${randomUUID()}`}`,
+    title: `JNR ERP: ${shift} Shift Production Report — ${reportDate}`,
+    html, body: summary,
   });
-  let whatsappSent = 0;
-  const whatsappRecipients = recipients(process.env.WHATSAPP_RECIPIENT_NUMBER);
-  for (const to of whatsappRecipients) {
-    try {
-      await sendProductionReport({ to, summary, pdfBuffer, filename, shift });
-      whatsappSent += 1;
-    } catch (error) {
-      console.error(`Production report WhatsApp delivery failed for ${to}:`, error.message);
-    }
-  }
   return {
     success: true,
-    emailSent: true,
-    whatsappSent,
-    message: whatsappRecipients.length
-      ? `${shift} report emailed; WhatsApp delivered to ${whatsappSent}/${whatsappRecipients.length}`
-      : `${shift} report emailed; no WhatsApp recipients configured`,
+    emailSent: false,
+    queued: true,
+    message: `${shift} report queued for email and mobile delivery`,
   };
 }

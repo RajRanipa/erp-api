@@ -12,6 +12,10 @@ import InventoryTransaction from '../models/InventoryTransaction.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import ProductionOrder from '../models/ProductionOrder.js';
 import { AppError } from '../utils/errorHandler.js';
+import {
+  buildFinishedGoodsSku, finishedGoodsSpecWidths, finishedGoodsTemperature,
+  usesFinishedGoodsSku, validateFinishedGoodsSkuNumber,
+} from './finishedGoodsSku.js';
 
 const EDITABLE_STATUSES = new Set(['draft', 'returned']);
 const STATUS_TRANSITIONS = Object.freeze({
@@ -210,6 +214,17 @@ async function loadFamily(companyId, familyId) {
 export function normalizeItemAttributes(family, suppliedValues = {}) {
   const attributes = [];
   const identity = [];
+  const structuredSku = usesFinishedGoodsSku(family);
+  if (structuredSku) {
+    const configured = new Set(family.attributeRules?.map(rule => rule.attributeId?.code));
+    for (const field of Object.keys(finishedGoodsSpecWidths)) {
+      const value = valueFromInput(suppliedValues, field);
+      if (!configured.has(field) && value !== null && value !== '') {
+        throw fail(`The selected family does not use ${field} as a specification. Configure it in Item Master setup first.`,
+          400, 'INVALID_FINISHED_GOOD_SKU_SPEC', { field });
+      }
+    }
+  }
 
   for (const rule of [...(family.attributeRules || [])].sort(
     (left, right) => left.displayOrder - right.displayOrder
@@ -218,8 +233,18 @@ export function normalizeItemAttributes(family, suppliedValues = {}) {
     if (!definition || definition.status !== 'active') {
       throw fail('Item Family contains an inactive attribute definition', 409, 'FAMILY_CONFIGURATION_INVALID');
     }
-    const rawValue = valueFromInput(suppliedValues, definition.code);
-    const typed = normalizeTypedValue(definition, rawValue ?? rule.defaultValue);
+    const rawValue = valueFromInput(suppliedValues, definition.code) ?? rule.defaultValue;
+    const specified = rawValue !== null && rawValue !== undefined && rawValue !== '';
+    let typed;
+    if (structuredSku && specified && definition.code === 'classification_temperature' && definition.dataType === 'select') {
+      const temperature = String(finishedGoodsTemperature(rawValue));
+      typed = { valueString: temperature, normalizedValue: temperature, displayValue: `${temperature} °C` };
+    } else {
+      if (structuredSku && Object.hasOwn(finishedGoodsSpecWidths, definition.code)) {
+        validateFinishedGoodsSkuNumber(definition.code, rawValue);
+      }
+      typed = normalizeTypedValue(definition, rawValue);
+    }
     if (!typed) {
       if (rule.required) {
         throw fail(`${definition.label} is required`, 400, 'REQUIRED_ATTRIBUTE_MISSING', {
@@ -272,6 +297,24 @@ function itemIdentityFields(family, { sku, name, attributes, fingerprint }) {
   };
 }
 
+function itemSku(family, attributes, fingerprint, suppliedSku, existingItem = null) {
+  if (!usesFinishedGoodsSku(family)) {
+    return existingItem && (suppliedSku === undefined || suppliedSku === existingItem.sku) ? existingItem.sku
+      : normalizeMasterCode(suppliedSku) || (existingItem ? '' : generatedSku(family, fingerprint));
+  }
+  // An edit to a legacy name or description should not change a SKU already in use.
+  const unchangedIdentity = existingItem && String(existingItem.familyId) === String(family._id)
+    && existingItem.attributeFingerprint === fingerprint;
+  if (unchangedIdentity && (suppliedSku === undefined || suppliedSku === existingItem.sku)) return existingItem.sku;
+
+  const specs = Object.fromEntries(attributes.map(attribute => [attribute.code, attribute.normalizedValue]));
+  const sku = buildFinishedGoodsSku(family.code, specs);
+  if (suppliedSku && suppliedSku !== existingItem?.sku && normalizeMasterCode(suppliedSku) !== sku) {
+    throw fail(`The finished-good SKU for these specifications is ${sku}`, 400, 'FINISHED_GOOD_SKU_MISMATCH', { sku });
+  }
+  return sku;
+}
+
 const populatedItemQuery = query => query
   .populate('itemClassId', 'code name capabilities status')
   .populate('familyId', 'code name uomPolicy trackingPolicy capabilities status')
@@ -291,6 +334,7 @@ function formSchemaFromSetup({ familiesById, attributesById }, familyId) {
     capabilities: family.capabilities,
     uomPolicy: family.uomPolicy,
     trackingPolicy: family.trackingPolicy,
+    structuredSku: usesFinishedGoodsSku(family),
     attributes: [...(family.attributeRules || [])]
       .sort((left, right) => left.displayOrder - right.displayOrder)
       .map(rule => {
@@ -329,14 +373,17 @@ export async function familyFormSchema(companyId, familyId) {
   return formSchemaFromSetup(await itemSetupContext(companyId), familyId);
 }
 
-export async function createItemMaster(companyId, actorId, input = {}) {
-  const family = await loadFamily(companyId, input.familyId);
+export function prepareItemMasterPayload(companyId, actorId, family, input = {}, { preserveLegacySku = false } = {}) {
   const { attributes, fingerprint } = normalizeItemAttributes(family, input.attributes);
-  const sku = normalizeMasterCode(input.sku) || generatedSku(family, fingerprint);
+  const legacySku = preserveLegacySku && !usesFinishedGoodsSku(family) ? String(input.sku || '') : null;
+  if (legacySku !== null && !/^[A-Z0-9][A-Z0-9_-]{0,99}$/.test(legacySku)) {
+    throw fail('The saved legacy SKU is invalid', 400, 'INVALID_LEGACY_SKU');
+  }
+  const sku = legacySku ?? itemSku(family, attributes, fingerprint, input.sku);
   const name = normalizeWhitespace(input.name);
   if (!name) throw fail('Item name is required', 400, 'ITEM_NAME_REQUIRED');
 
-  const payload = {
+  return {
     companyId,
     ...itemIdentityFields(family, { sku, name, attributes, fingerprint }),
     description: normalizeWhitespace(input.description),
@@ -346,12 +393,21 @@ export async function createItemMaster(companyId, actorId, input = {}) {
     createdBy: actorId,
     updatedBy: actorId,
   };
+}
+
+export async function createItemMaster(companyId, actorId, input = {}) {
+  const family = await loadFamily(companyId, input.familyId);
+  const payload = prepareItemMasterPayload(companyId, actorId, family, input);
 
   try {
     const created = await ItemMaster.create(payload);
     return populatedItemQuery(ItemMaster.findById(created._id));
   } catch (error) {
     if (error?.code === 11000) {
+      if (usesFinishedGoodsSku(family) && error.keyPattern?.sku) {
+        throw fail(`SKU ${payload.sku} already belongs to an Item. The format cannot distinguish two Items with the same encoded specifications.`,
+          409, 'DUPLICATE_ITEM_MASTER', { sku: payload.sku });
+      }
       throw fail(
         'An Item with this SKU or family specification identity already exists',
         409,
@@ -390,11 +446,16 @@ export async function updateItemMaster(companyId, itemId, actorId, input = {}) {
   const { attributes, fingerprint } = normalizeItemAttributes(family, suppliedAttributes);
   const name = input.name === undefined ? item.name : normalizeWhitespace(input.name);
   if (!name) throw fail('Item name is required', 400, 'ITEM_NAME_REQUIRED');
-  const sku = input.sku === undefined ? item.sku : normalizeMasterCode(input.sku);
+  const sku = itemSku(family, attributes, fingerprint, input.sku, item);
   if (!sku) throw fail('SKU is required', 400, 'ITEM_SKU_REQUIRED');
 
+  const keepSavedPolicies = String(family._id) === String(item.familyId) ? {
+    baseUom: item.baseUom, catchUom: item.catchUom, catchMode: item.catchMode,
+    nominalFactor: item.nominalFactor, trackingPolicy: item.trackingPolicy, capabilities: item.capabilities,
+  } : {};
   Object.assign(item, {
     ...itemIdentityFields(family, { sku, name, attributes, fingerprint }),
+    ...keepSavedPolicies,
     description: input.description === undefined
       ? item.description
       : normalizeWhitespace(input.description),
@@ -408,6 +469,10 @@ export async function updateItemMaster(companyId, itemId, actorId, input = {}) {
     return populatedItemQuery(ItemMaster.findById(item._id));
   } catch (error) {
     if (error?.code === 11000) {
+      if (usesFinishedGoodsSku(family) && error.keyPattern?.sku) {
+        throw fail(`SKU ${sku} already belongs to another Item. The format cannot distinguish two Items with the same encoded specifications.`,
+          409, 'DUPLICATE_ITEM_MASTER', { sku });
+      }
       throw fail('The updated Item duplicates an existing SKU or specification', 409, 'DUPLICATE_ITEM_MASTER');
     }
     throw error;
@@ -629,6 +694,11 @@ export function stockItemSearchFilter(search) {
   }) };
 }
 
+const ITEM_LIST_VIEWS = new Map([
+  ['catalog', 'sku name familyId itemClassId attributes.displayValue attributes.code baseUom catchUom status'],
+  ['picker', 'sku name description familyId itemClassId attributes baseUom catchUom catchMode nominalFactor trackingPolicy capabilities minimumStock status'],
+]);
+
 export async function listItemMasters(companyId, query = {}) {
   const limit = Math.min(Math.max(Number(query.limit) || 25, 1), 100);
   const filter = { companyId };
@@ -678,10 +748,10 @@ export async function listItemMasters(companyId, query = {}) {
       filter.familyId = { $in: families.filter(row => row.code === code && row.status === 'active').map(row => row._id) };
     }
   }
-  const [rows, context] = await Promise.all([
-    ItemMaster.find(filter).sort({ _id: -1 }).limit(limit + 1).lean(),
-    setupPromise,
-  ]);
+  const rowsQuery = ItemMaster.find(filter).sort({ _id: -1 }).limit(limit + 1).lean();
+  const projection = ITEM_LIST_VIEWS.get(query.view);
+  if (projection) rowsQuery.select(projection);
+  const [rows, context] = await Promise.all([rowsQuery, setupPromise]);
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const data = page.map(item => hydrateItemRelations(item, context));

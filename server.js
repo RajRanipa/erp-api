@@ -4,6 +4,8 @@ import connectDB from './config/db.js';
 import mobilePushRoutes from './routes/mobilePushRoutes.js';
 import mobileOrderWorkRoutes from './routes/mobileOrderWorkRoutes.js';
 import { startMobilePushWorker } from './services/mobilePushService.js';
+import { startOperationsAlertWorker } from './services/operationsAlertService.js';
+import { syncPermissionCatalog } from './services/accessControlService.js';
 import cors from 'cors';
 import authRoutes from './routes/authRoutes.js';
 import chalk from 'chalk';
@@ -39,7 +41,9 @@ dotenv.config();
 
 // Fail startup before accepting traffic if the database is unavailable.
 await connectDB();
+await syncPermissionCatalog({ count: false });
 startMobilePushWorker();
+startOperationsAlertWorker();
 
 // Initialize Express app
 const app = express();
@@ -111,63 +115,6 @@ app.use("/gateway", gatewayRoutes);
 await startReportScheduler();
 startGatewayInventoryReconciler();
 
-
-// This is the password you will enter in the Meta Dashboard
-const VERIFY_TOKEN = 'orient123'; 
-
-// ==========================================
-// 1. THE VERIFICATION ENDPOINT (GET)
-// ==========================================
-// https://erp.orientfibertech.com/webhook
-app.get('/webhook', (req, res) => {
-    const mode = req.query['hub.mode'];
-    const token = req.query['hub.verify_token'];
-    const challenge = req.query['hub.challenge'];
-
-    // Check if the request is a subscription and the token matches
-    if (mode === 'subscribe' && token === VERIFY_TOKEN) {
-        console.log('✅ Webhook verified successfully!');
-        // You MUST return the challenge code exactly as it was sent
-        res.status(200).send(challenge);
-    } else {
-        // Token didn't match
-        res.sendStatus(403);
-    }
-});
-
-// ==========================================
-// 2. THE RECEIVING ENDPOINT (POST)
-// ==========================================
-app.post('/webhook', (req, res) => {
-    const body = req.body;
-
-    // Meta requires a 200 OK response within 20 seconds, or it will retry
-    res.sendStatus(200);
-
-    // Verify this is a WhatsApp API event
-    if (body.object === 'whatsapp_business_account') {
-        // console.log('✅ Received a WhatsApp API event', body.entry);
-        body.entry.forEach(entry => {
-            const changes = entry.changes[0];
-            // console.log("Webhook changes", entry.changes);
-            const value = changes.value;
-
-            // Check if the payload contains a customer message
-            if (value.messages && value.messages.length > 0) {
-                const message = value.messages[0];
-                const fromNumber = message.from; // The customer's phone number
-                
-                // If the customer sent a text message
-                if (message.type === 'text') {
-                    const messageText = message.text.body;
-                    console.log(`📩 New Message from ${fromNumber}: ${messageText}`);
-                    
-                    // Here is where you would write logic to auto-reply or save to a database
-                }
-            }
-        });
-    }
-});
 
 app.use(notFoundHandler);
 app.use(expressErrorHandler);

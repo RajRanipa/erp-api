@@ -85,6 +85,9 @@ const auth = async (req, res, next) => {
         message: 'Your membership in this company is not active.',
       });
     }
+    if (context.companyId && !context.role) {
+      return res.status(403).json({ status: false, code: 'ROLE_INACTIVE', message: 'Your company role is not active.' });
+    }
     if (
       context.membership
       && Number(decoded.membershipVersion || 0) !== Number(context.membership.accessVersion || 0)

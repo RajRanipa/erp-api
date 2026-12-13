@@ -9,6 +9,7 @@ import {
 } from './inventoryService.js';
 import { AppError } from '../utils/errorHandler.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
+import { gatewayFailureResult, gatewayRecoveryFields } from './gatewayRecoveryPolicy.js';
 
 export const GATEWAY_SIZE_CODE_MAP = Object.freeze({
   1: Object.freeze({ length: 7300, width: 610, thickness: 25 }),
@@ -399,7 +400,19 @@ const inventoryLinkFields = result => ({
   inventorySerialNo: result.serialNo || null,
 });
 
-export async function postAndLinkGatewayInventory({ document, warehouseId }) {
+export async function recordGatewayInventoryResult(document, result, leaseToken) {
+  const fields = gatewayRecoveryFields(document, result);
+  await ProductionBlanketRoll.updateOne(
+    { _id: document._id, inventoryPosted: false,
+      ...(leaseToken ? { 'inventoryRecovery.leaseToken': leaseToken } : {}) },
+    { $set: { ...inventoryLinkFields(result), ...fields } },
+  );
+  return attachGatewayPrintJob(document, {
+    ...result, retryScheduled: fields['inventoryRecovery.nextAttemptAt'] instanceof Date,
+  });
+}
+
+export async function postAndLinkGatewayInventory({ document, warehouseId, leaseToken }) {
   if (document.inventoryPosted) {
     return attachGatewayPrintJob(document, {
       posted: true,
@@ -439,16 +452,12 @@ export async function postAndLinkGatewayInventory({ document, warehouseId }) {
         sizeCode: document.sizeCode,
       });
     } catch (error) {
-      result = {
-        posted: false,
-        status: 'FAILED',
-        message: String(error?.message || error).slice(0, 1000),
-      };
+      result = gatewayFailureResult(error);
+      if (result.retryTechnical) console.warn('[gateway:inventory-technical-failure]', {
+        recordId: document.recordId,
+        errorType: error?.name || 'Error',
+      });
     }
   }
-  await ProductionBlanketRoll.updateOne(
-    { _id: document._id },
-    { $set: inventoryLinkFields(result) },
-  );
-  return attachGatewayPrintJob(document, result);
+  return recordGatewayInventoryResult(document, result, leaseToken);
 }

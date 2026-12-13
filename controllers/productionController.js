@@ -1,7 +1,7 @@
 import {
   fetchAndSendReport,
-  fetchproduction,
   fetchproductionALL,
+  groupShiftProduction,
   getProductionDay,
   getProductionNight,
   getTodayDayShiftRange,
@@ -15,10 +15,8 @@ export async function getAllProduction(req, res) {
       return res.status(400).json({ message: 'startDate and endDate required' });
     }
     const { start, end } = getTodayDayShiftRange(startDate);
-    const [data, specificData] = await Promise.all([
-      fetchproduction(start, end, req.user?.companyId),
-      fetchproductionALL(start, end, req.user?.companyId),
-    ]);
+    const specificData = await fetchproductionALL(start, end, req.user?.companyId);
+    const data = groupShiftProduction(specificData);
     return res.json({ success: true, count: data.length, data, specificData });
   } catch (error) {
     return handleError(res, error, req);

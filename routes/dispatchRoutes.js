@@ -27,7 +27,9 @@ router.post('/mine/:id/scans', dispatcher, reply(req =>
 router.delete('/mine/:id/scans/:serial', dispatcher, reply(req => removeDispatchScan(req.user, req.params.id, req.params.serial)));
 router.post('/mine/:id/complete', dispatcher, reply(req => completeDispatch(req.user, req.params.id)));
 router.get('/assignees', office, reply(req => dispatchAssignees(req.user.companyId)));
-router.get('/orders', office, reply(req => listDispatch(req.user, true, req.query.status)));
+router.get('/orders', office, reply(req => listDispatch(req.user, true, req.query.status, {
+  compact: req.query.view === 'summary',
+})));
 router.post('/orders', office, reply(req => createDispatch(req.user, req.body || {}), 201));
 router.get('/orders/:id', office, reply(req => getDispatchLoadDetails(req.user, req.params.id, true)));
 router.post('/orders/:id/cancel', office, reply(req => cancelDispatch(req.user, req.params.id)));

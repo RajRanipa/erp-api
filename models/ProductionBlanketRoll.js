@@ -57,6 +57,13 @@ const ProductionBlanketRollSchema = new Schema(
     // replay of the normal gateway posting path and, when an old Campaign was
     // deleted, which running Campaign was explicitly selected as its repair.
     inventoryRecovery: {
+      attempts: { type: Number, default: 0 },
+      failureCode: { type: String, default: null },
+      nextAttemptAt: { type: Date, default: null },
+      leaseUntil: { type: Date, default: null },
+      leaseToken: { type: String, default: null },
+      reviewRequired: { type: Boolean, default: false },
+      alertPendingAt: { type: Date, default: null },
       lastReplayAt: { type: Date, default: null },
       lastReplayBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
       campaignReassignedAt: { type: Date, default: null },
@@ -82,11 +89,17 @@ ProductionBlanketRollSchema.index({
   at: -1,
 });
 ProductionBlanketRollSchema.index({
+  'inventoryRecovery.alertPendingAt': 1,
+}, { sparse: true, name: 'gateway_recovery_pending_alert' });
+ProductionBlanketRollSchema.index({
   companyId: 1,
   campaign: 1,
   at: -1,
   statusOk: 1,
   itemId: 1,
+});
+ProductionBlanketRollSchema.index({ companyId: 1, campaign: 1, at: 1, _id: 1 }, {
+  name: 'company_campaign_shift_roll_order',
 });
 
 export default mongoose.model("ProductionBlanketRoll", ProductionBlanketRollSchema);

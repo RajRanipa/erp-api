@@ -5,7 +5,6 @@ import Membership from '../models/Membership.js';
 import User from '../models/User.js';
 import {
   ALL_PERMISSION_KEYS,
-  DEFAULT_ROLE_TEMPLATES,
   PERMISSION_CATALOG,
   normalizeRoleKey,
 } from '../config/permissionCatalog.js';
@@ -14,28 +13,33 @@ const objectId = (value) => (
   mongoose.isValidObjectId(value) ? new mongoose.Types.ObjectId(value) : null
 );
 
-export async function syncPermissionCatalog() {
-  const operations = PERMISSION_CATALOG.map((permission) => ({
-    updateOne: {
-      filter: { key: permission.key },
-      update: {
-        $set: {
-          label: permission.label,
-          description: permission.description,
-          module: permission.module,
-          status: 'active',
-          system: true,
-        },
-      },
-      upsert: true,
-    },
+export async function syncPermissionCatalog({ count = true } = {}) {
+  const desired = PERMISSION_CATALOG.map(({ key, label, description, module }) => ({
+    key, label, description, module, status: 'active', system: true,
   }));
-
-  if (operations.length) {
-    await Permission.bulkWrite(operations, { ordered: false });
+  const missingOrChanged = async () => {
+    const definitions = await Permission.find({ key: { $in: ALL_PERMISSION_KEYS } })
+      .select('key label description module status system -_id').lean();
+    const byKey = new Map(definitions.map(definition => [definition.key, definition]));
+    return desired.filter(({ key, ...fields }) => {
+      const existing = byKey.get(key);
+      return !existing || Object.entries(fields).some(([field, value]) => existing[field] !== value);
+    });
+  };
+  // A second server can start with this same catalog during a rolling deploy.
+  for (let attempt = 0; ; attempt += 1) {
+    const changed = await missingOrChanged();
+    if (!changed.length) break;
+    try {
+      await Permission.bulkWrite(changed.map(({ key, ...fields }) => ({
+        updateOne: { filter: { key }, update: { $set: fields }, upsert: true },
+      })), { ordered: false });
+      break;
+    } catch (error) {
+      if (error?.code !== 11000 || attempt >= 2) throw error;
+    }
   }
-
-  return Permission.countDocuments({ status: 'active' });
+  return count ? Permission.countDocuments({ status: 'active' }) : undefined;
 }
 
 export async function ensureCompanyRoles(companyId, actorId = null) {
@@ -44,23 +48,14 @@ export async function ensureCompanyRoles(companyId, actorId = null) {
 
   await syncPermissionCatalog();
 
-  for (const template of DEFAULT_ROLE_TEMPLATES) {
+  // Bootstrap only the protected owner when a workspace is created. All other
+  // company roles and grants are managed as database records in the ERP.
+  if (!await Role.exists({ companyId: scopedCompanyId, isOwner: true, status: 'active' })) {
     await Role.updateOne(
-      { companyId: scopedCompanyId, key: template.key },
-      {
-        $setOnInsert: {
-          companyId: scopedCompanyId,
-          key: template.key,
-          name: template.name,
-          description: template.description,
-          rank: template.rank,
-          isSystem: template.isSystem,
-          isOwner: Boolean(template.isOwner),
-          permissions: template.permissions,
-          status: 'active',
-          createdBy: objectId(actorId),
-        },
-      },
+      { companyId: scopedCompanyId, key: 'owner', isOwner: true },
+      { $setOnInsert: { companyId: scopedCompanyId, key: 'owner', name: 'Owner',
+        description: 'Protected workspace owner.', rank: 100, isSystem: true, isOwner: true,
+        permissions: ALL_PERMISSION_KEYS, status: 'active', createdBy: objectId(actorId) } },
       { upsert: true },
     );
   }
@@ -86,27 +81,10 @@ export async function findCompanyRole(companyId, roleReference) {
 export async function ensureLegacyMembership(user) {
   if (!user?.companyId || !user?._id) return null;
 
-  await ensureCompanyRoles(user.companyId, user._id);
-  let role = await findCompanyRole(user.companyId, user.role || 'employee');
-
-  if (!role) {
-    const key = normalizeRoleKey(user.role || 'employee') || 'employee';
-    role = await Role.findOneAndUpdate(
-      { companyId: user.companyId, key },
-      {
-        $setOnInsert: {
-          companyId: user.companyId,
-          key,
-          name: key.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase()),
-          description: 'Migrated legacy role',
-          permissions: [],
-          rank: 20,
-          createdBy: user._id,
-        },
-      },
-      { upsert: true, new: true },
-    );
-  }
+  // Translate the legacy name only to an existing company role; never grant
+  // privileges or recreate an archived role from a configuration file.
+  const role = await findCompanyRole(user.companyId, user.role);
+  if (!role) return null;
 
   return Membership.findOneAndUpdate(
     { userId: user._id, companyId: user.companyId },
@@ -155,12 +133,16 @@ export async function resolveAccessContext({ userId, companyId = null }) {
     membership = await ensureLegacyMembership(user);
   }
 
-  const role = membership?.roleId || null;
-  const roleKey = role?.key || user.role || 'employee';
-  const isOwner = Boolean(role?.isOwner || (!requestedCompanyId && roleKey === 'owner'));
+  const storedRole = membership?.roleId;
+  const role = storedRole?.status === 'active'
+    && String(storedRole.companyId) === String(requestedCompanyId) ? storedRole : null;
+  const roleKey = role?.key || 'unassigned';
+  const isOwner = membership?.status === 'active' && role?.isOwner === true;
+  const maySetUpWorkspace = !requestedCompanyId && !user.isSetupCompleted && user.role === 'owner';
   const permissions = isOwner
     ? ALL_PERMISSION_KEYS
-    : [...new Set(role?.permissions || [])];
+    : maySetUpWorkspace ? ['companies:create']
+      : membership?.status === 'active' ? [...new Set(role?.permissions || [])] : [];
 
   return {
     user,

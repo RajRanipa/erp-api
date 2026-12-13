@@ -9,9 +9,13 @@ import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemClass from '../models/ItemClass.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
+import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
+import OperationsAlert from '../models/OperationsAlert.js';
+import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import Warehouse from '../models/Warehouse.js';
 import { gatewayIdentityForRecord } from '../services/gatewayInventoryService.js';
-import { ingestBlanketBatch } from '../services/gatewayProductionService.js';
+import { ingestBlanketBatch, reconcilePendingGatewayInventory } from '../services/gatewayProductionService.js';
+import { queuePendingGatewayAlerts } from '../services/operationsAlertService.js';
 import { postReceipt } from '../services/inventoryService.js';
 
 const id = () => new mongoose.Types.ObjectId();
@@ -19,7 +23,7 @@ const id = () => new mongoose.Types.ObjectId();
 test('gateway commits packing and serial before returning one recoverable Code 128 job', {
   skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1',
   timeout: 20000,
-}, async () => {
+}, async t => {
   // Use the fixed test-only loopback replica set; never use ERP credentials.
   await mongoose.connect(`mongodb://127.0.0.1:28149/orient_gateway_test_${id()}?replicaSet=orient_dispatch_test`, {
     serverSelectionTimeoutMS: 5000,
@@ -54,22 +58,34 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     });
 
     let serialReads = 0;
+    let bagCostReads = 0;
+    let scopedBagLookups = 0;
+    let bagReloads = 0;
     const observe = event => {
       if (event.commandName === 'find' && event.command.find === 'inventoryserials') serialReads++;
+      if (event.command.find === 'inventorycostbalances'
+        && String(event.command.filter?.itemId) === String(bag)) bagCostReads++;
+      if (event.command.aggregate === 'itemfamilies'
+        && event.command.pipeline[0].$match?.code === 'PLASTIC_BAG') scopedBagLookups++;
+      if (event.command.find === 'itemmasters'
+        && String(event.command.filter?._id) === String(bag)) bagReloads++;
     };
     const client = mongoose.connection.getClient();
     client.on('commandStarted', observe);
-    const send = (recordId, status = 1) => ingestBlanketBatch({
+    const send = (recordId, status = 1, batchNo = '') => ingestBlanketBatch({
       companyId,
       payload: {
         gatewayId: 'test-pi', labelFormat: 'CODE_128', clientBatchId: recordId,
         records: [{ recordId, scaleNo: status ? 1 : 2, productCode: 1,
-          temperature: 1260, density: 128, sizeCode: 1, weight: 12.345, status, at }],
+          temperature: 1260, density: 128, sizeCode: 1, weight: 12.345, status, at, batchNo }],
       },
     }).then(response => response.recordResults[0]);
     const first = await send('first-roll');
     assert.equal(first.printStatus, 'READY', first.message);
     assert.equal(serialReads, 1, 'fresh label reuses the serial fetched after commit');
+    assert.equal(bagCostReads, 1, 'the existing accounting row is reused for the write');
+    assert.equal(scopedBagLookups, 1, 'bag lookup starts at the indexed plastic bag family');
+    assert.equal(bagReloads, 0, 'the validated bag item is reused for the issue');
     const duplicate = await send('first-roll');
     assert.equal(duplicate.storageStatus, 'DUPLICATE');
     assert.deepEqual(duplicate.printJob, first.printJob);
@@ -94,6 +110,60 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 2);
     assert.equal(await InventorySerial.countDocuments({ companyId, qualityStatus: 'ACCEPTED' }), 2);
     assert.equal((await Campaign.findById(campaign._id).lean()).totalBlanketRollsProduced, 3);
+
+    await postReceipt(companyId, null, { itemId: bag, warehouseId: warehouse._id,
+      quantity: 10, unitCost: 20, lotNo: 'BAG-NEW-PRICE', idempotencyKey: 'fixture-new-bag-price' });
+    const blocked = await send('lot-conflict');
+    assert.equal(blocked.inventoryStatus, 'FAILED');
+    assert.match(blocked.message, /unit cost/);
+    assert.equal(blocked.printJob, null);
+    assert.equal(blocked.awaitingRecoveredLabel, undefined);
+    const reviewed = await ProductionBlanketRoll.findOne({ companyId, recordId: 'lot-conflict' }).lean();
+    assert.equal(reviewed.inventoryRecovery.reviewRequired, true);
+    assert.equal(reviewed.inventoryRecovery.attempts, 1);
+    assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 2);
+    assert.equal((await InventoryLot.aggregate([
+      { $match: { itemId: bag, companyId } },
+      { $group: { _id: null, quantity: { $sum: '$onHandQuantity' } } },
+    ]))[0].quantity, 11, 'failed posting rolls back the bag issue');
+    assert.equal((await reconcilePendingGatewayInventory({ companyId })).claimed, 0);
+    await send('lot-conflict');
+    assert.equal((await ProductionBlanketRoll.findById(reviewed._id).lean()).inventoryRecovery.attempts, 1);
+    assert.equal(await queuePendingGatewayAlerts(), 1);
+    assert.equal(await queuePendingGatewayAlerts(), 0);
+    assert.equal(await OperationsAlert.countDocuments({ companyId, source: 'gateway' }), 2);
+
+    const mock = t.mock.method(ManufacturingRecipe, 'findOne', () => { throw new Error('fixture: temporary database failure'); });
+    const transient = await send('temporary-failure', 1, 'TRANSIENT');
+    mock.mock.restore();
+    assert.equal(transient.awaitingRecoveredLabel, true);
+    assert.equal(transient.printJob, null);
+    assert.equal((await reconcilePendingGatewayInventory({ companyId })).claimed, 0);
+    await ProductionBlanketRoll.updateOne({ companyId, recordId: 'temporary-failure' }, {
+      $set: { 'inventoryRecovery.nextAttemptAt': new Date(0) },
+    });
+    const cycles = await Promise.all([reconcilePendingGatewayInventory({ companyId }), reconcilePendingGatewayInventory({ companyId })]);
+    assert.equal(cycles.reduce((total, cycle) => total + cycle.posted, 0), 1);
+    const recovered = await send('temporary-failure', 1, 'TRANSIENT');
+    assert.equal(recovered.printStatus, 'READY', recovered.message);
+    assert.equal(recovered.printJob.barcode.format, 'CODE_128');
+    assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 3);
+    assert.equal(await InventorySerial.countDocuments({ companyId, qualityStatus: 'ACCEPTED' }), 3);
+
+    // A missing or ambiguous fallback may not consume anything or print.
+    const originalBag = await ItemMaster.findById(bag).lean();
+    await ItemMaster.updateOne({ _id: bag }, { $set: { status: 'archived' } });
+    const missingBag = await send('missing-bag');
+    assert.match(missingBag.message, /Create one active.*PLASTIC_BAG/);
+    assert.equal(missingBag.printJob, null);
+    await ItemMaster.updateOne({ _id: bag }, { $set: { status: 'active' } });
+    await ItemMaster.collection.insertOne({
+      ...originalBag, _id: id(), sku: 'BAG-OTHER', attributeFingerprint: 'bag-other',
+    });
+    const ambiguousBag = await send('ambiguous-bag');
+    assert.match(ambiguousBag.message, /Multiple active PLASTIC_BAG/);
+    assert.equal(ambiguousBag.printJob, null);
+    assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 3);
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

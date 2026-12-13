@@ -22,7 +22,7 @@ import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatch
 import { inventorySerialDetails, listBlanketStockByPacking, listStock, postReceipt } from '../services/inventoryService.js';
 import { assignSalesDispatch, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
-import { mobilePushSettings, sendMobileTestAlert } from '../services/mobilePushService.js';
+import { mobilePushSettings, sendMobileTestAlert, sendOperationsPush } from '../services/mobilePushService.js';
 import { getMobileOrderWork, markMobileOrderViewed } from '../services/mobileOrderWorkService.js';
 
 const id = () => new mongoose.Types.ObjectId();
@@ -81,7 +81,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await login.save();
     await assert.rejects(mobilePushSettings(phoneOwner, refresh), { statusCode: 401 });
     assert.deepEqual(await mobilePushSettings(phoneOwner, rotated),
-      { configured: true, sales: false, dispatch: true, orderCard: false });
+      { configured: true, sales: false, dispatch: true, operations: false, productionReports: false, orderCard: false });
     await mobilePushSettings(phoneOwner, rotated, null);
     assert.equal((await mobilePushSettings(phoneOwner, rotated)).dispatch, false);
     for (const [index, [key, permissions, company, status, userStatus, isVerified, membershipStatus, isOwner]] of [
@@ -123,6 +123,15 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     assert.ok(fakeMessages.every(message => message.notification.title.startsWith('Test')));
     await mobilePushSettings(owner, ownerRefresh, { token: ownerDevice, sales: true, dispatch: true, orderCard: true });
     assert.equal((await mobilePushSettings(owner, ownerRefresh)).orderCard, true);
+    await assert.rejects(mobilePushSettings(phoneOwner, rotated, { token, sales: false, dispatch: true, operations: true }),
+      { statusCode: 403 });
+    await mobilePushSettings(owner, ownerRefresh, { token: ownerDevice, sales: true, dispatch: true, operations: true, orderCard: true });
+    await mobilePushSettings(owner, ownerRefresh, { token: ownerDevice, sales: true, dispatch: true, orderCard: true });
+    assert.equal((await mobilePushSettings(owner, ownerRefresh)).operations, true, 'older clients preserve the new opt-in');
+    const operationsCards = [];
+    await sendOperationsPush({ _id: 'fixture:ops', companyId, source: 'gateway', title: 'Review', body: 'Check recovery.' },
+      async message => operationsCards.push(message));
+    assert.deepEqual(operationsCards.map(message => [message.token, message.data.kind]), [[ownerDevice, 'operations']]);
     const nativeCards = [];
     for (const kind of ['sales', 'dispatch']) {
       await sendMobileTestAlert(owner, kind, async message => nativeCards.push(message));

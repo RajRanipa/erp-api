@@ -62,6 +62,7 @@ inventorySerialSchema.index(
 inventorySerialSchema.index({ companyId: 1, itemId: 1, state: 1, createdAt: 1 });
 inventorySerialSchema.index({ companyId: 1, parentSerialId: 1 });
 inventorySerialSchema.index({ companyId: 1, createdAt: 1, _id: 1 }, { name: 'company_serial_registry_order' });
+inventorySerialSchema.index({ companyId: 1, manufacturedAt: 1 }, { name: 'company_serial_manufactured_date' });
 
 export default mongoose.models.InventorySerial
   || mongoose.model('InventorySerial', inventorySerialSchema, 'inventoryserials');

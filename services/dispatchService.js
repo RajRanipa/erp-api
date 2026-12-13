@@ -123,7 +123,7 @@ const orderFilter = (actor, office) => ({
   companyId: actor.companyId, ...(office ? {} : { assignedTo: actor.userId }),
 });
 
-export function listDispatch(actor, office, status) {
+export function listDispatch(actor, office, status, { compact = false } = {}) {
   const filter = orderFilter(actor, office);
   if (['ASSIGNED', 'COMPLETED', 'CANCELLED'].includes(status)) filter.status = status;
   if (office) {
@@ -132,7 +132,9 @@ export function listDispatch(actor, office, status) {
       { $sort: { createdAt: -1, _id: -1 } },
       { $limit: 100 },
       { $set: { scanCount: { $size: { $ifNull: ['$scans', []] } } } },
-      { $project: { scans: 0, notes: 0, transactionIds: 0 } },
+      { $project: compact
+        ? { reference: 1, vehicleNo: 1, status: 1, scanCount: 1, 'lines.quantity': 1 }
+        : { scans: 0, notes: 0, transactionIds: 0 } },
     ]);
   }
   return DispatchOrder.find(filter).select('-scans -notes -transactionIds')

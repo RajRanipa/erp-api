@@ -3,9 +3,12 @@ import GatewayIngestBatch from '../models/GatewayIngestBatch.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import {
   postAndLinkGatewayInventory,
+  recordGatewayInventoryResult,
   resolveGatewayWarehouseId,
 } from './gatewayInventoryService.js';
+import { GATEWAY_POST_LEASE_MS, gatewayFailureResult } from './gatewayRecoveryPolicy.js';
 import { AppError } from '../utils/errorHandler.js';
+import { randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
 
 const SUPPORTED_PRODUCT_CODES = new Set([1, 2, 3, 4, 5]);
@@ -227,16 +230,22 @@ export async function ingestBlanketBatch({ companyId, payload }) {
     recordResults.push(result);
     let record;
     let document;
+    let foregroundLease = null;
     try {
       record = validateRecord(rawRecord);
       try {
+        const leaseToken = randomUUID();
+        const leaseEnd = new Date(Date.now() + GATEWAY_POST_LEASE_MS);
         document = await ProductionBlanketRoll.create({
           companyId,
           campaign: campaign._id,
           gatewayId: String(gatewayId),
           ...record,
           ingestBatchId: batch._id,
+          // Let the originating request finish before a worker can pick this up.
+          inventoryRecovery: { nextAttemptAt: leaseEnd, leaseUntil: leaseEnd, leaseToken },
         });
+        foregroundLease = leaseToken;
         summary.inserted += 1;
         result.storageStatus = 'INSERTED';
         console.info('[gateway:record-saved]', JSON.stringify({
@@ -271,13 +280,28 @@ export async function ingestBlanketBatch({ companyId, payload }) {
       result.accepted = true;
       result.retryable = false;
       const inventoryStartedAt = performance.now();
-      const inventory = await postAndLinkGatewayInventory({ document, warehouseId });
+      let inventory;
+      if (result.storageStatus === 'DUPLICATE' && !document.inventoryPosted) {
+        const recovery = document.inventoryRecovery;
+        const claim = !recovery?.reviewRequired && recovery?.nextAttemptAt
+          && recovery.nextAttemptAt <= new Date()
+          ? await claimInventoryRecovery(document, autoRecoveryFilter(new Date())) : null;
+        inventory = claim ? await postAndLinkGatewayInventory({ ...claim, warehouseId }) : {
+          status: document.inventoryStatus,
+          message: document.inventoryLastError,
+          retryScheduled: recovery?.reviewRequired !== true && Boolean(recovery?.nextAttemptAt),
+          printStatus: document.statusOk && document.productCode === 1 ? 'PENDING' : 'NOT_APPLICABLE',
+        };
+      } else {
+        inventory = await postAndLinkGatewayInventory({ document, warehouseId, leaseToken: foregroundLease });
+      }
       result.inventoryStatus = inventory.status;
       result.code = inventory.posted || inventory.status === 'NOT_APPLICABLE'
         ? null
         : inventory.status;
       result.message = inventory.message;
       result.printStatus = inventory.printStatus || 'NOT_APPLICABLE';
+      if (result.printStatus === 'PENDING' && inventory.retryScheduled) result.awaitingRecoveredLabel = true;
       result.printJob = inventory.printJob || null;
       if (result.printStatus === 'READY') summary.printJobsReady += 1;
       if (result.printStatus === 'UNAVAILABLE') {
@@ -321,6 +345,7 @@ export async function ingestBlanketBatch({ companyId, payload }) {
         result.printStatus = record?.productCode === 1 && record?.statusOk === true
           ? 'PENDING'
           : 'NOT_APPLICABLE';
+        if (result.printStatus === 'PENDING') result.awaitingRecoveredLabel = true;
         summary.inventoryPending += 1;
         summary.warnings.push(`recordId ${result.recordId}: ${message}`);
         console.warn('[gateway:inventory-failed]', JSON.stringify({
@@ -410,6 +435,31 @@ const pendingInventoryFilter = companyId => ({
   ],
 });
 
+const leaseAvailable = now => ({ $or: [
+  { 'inventoryRecovery.leaseUntil': null },
+  { 'inventoryRecovery.leaseUntil': { $lte: now } },
+] });
+
+const autoRecoveryFilter = now => ({
+  ...pendingInventoryFilter(null),
+  'inventoryRecovery.reviewRequired': { $ne: true },
+  $and: [leaseAvailable(now), { $or: [
+    { 'inventoryRecovery.nextAttemptAt': null },
+    { 'inventoryRecovery.nextAttemptAt': { $lte: now } },
+  ] }],
+});
+
+async function claimInventoryRecovery(document, filter) {
+  const leaseToken = randomUUID();
+  const claimed = await ProductionBlanketRoll.findOneAndUpdate(
+    { _id: document._id, companyId: document.companyId, ...filter },
+    { $set: { 'inventoryRecovery.leaseToken': leaseToken,
+      'inventoryRecovery.leaseUntil': new Date(Date.now() + GATEWAY_POST_LEASE_MS) } },
+    { new: true },
+  ).lean();
+  return claimed ? { document: claimed, leaseToken } : null;
+}
+
 const boundedLimit = (value, fallback = 100) =>
   Math.min(Math.max(Number(value) || fallback, 1), 500);
 
@@ -419,6 +469,7 @@ export async function listPendingGatewayInventory(companyId, { limit = 100 } = {
   const filter = pendingInventoryFilter(companyId);
   const [documents, total] = await Promise.all([
     ProductionBlanketRoll.find(filter)
+      .select('-inventoryRecovery.leaseToken -inventoryRecovery.alertPendingAt')
       .populate({ path: 'campaign', match: { companyId }, select: 'name status' })
       .populate('itemId', 'sku name attributes baseUom catchUom')
       .sort({ at: -1, _id: -1 })
@@ -436,28 +487,19 @@ export async function listPendingGatewayInventory(companyId, { limit = 100 } = {
   };
 }
 
-async function replayCampaign(document, companyId, validCampaignIds, fallbackCampaign, actorId) {
+async function replayCampaign(document, companyId, validCampaignIds, fallbackCampaign, actorId, leaseToken) {
   const originalCampaignId = document.campaign?._id || document.campaign;
   if (validCampaignIds.has(String(originalCampaignId))) return document;
   if (!fallbackCampaign) {
     const message = 'Original Campaign is unavailable; select a running Campaign before retrying';
-    await ProductionBlanketRoll.updateOne(
-      { _id: document._id, companyId, inventoryPosted: false },
-      {
-        $set: {
-          inventoryStatus: 'FAILED',
-          inventoryLastError: message,
-          inventoryLastAttemptAt: new Date(),
-          'inventoryRecovery.lastReplayAt': new Date(),
-          'inventoryRecovery.lastReplayBy': actorId || null,
-        },
-      },
-    );
+    await recordGatewayInventoryResult(document, {
+      status: 'FAILED', failureCode: 'GATEWAY_CAMPAIGN_REVIEW_REQUIRED', message,
+    }, leaseToken);
     return { ...document, recoveryError: message };
   }
   const now = new Date();
   await ProductionBlanketRoll.updateOne(
-    { _id: document._id, companyId, inventoryPosted: false },
+    { _id: document._id, companyId, inventoryPosted: false, 'inventoryRecovery.leaseToken': leaseToken },
     {
       $set: {
         campaign: fallbackCampaign._id,
@@ -532,12 +574,27 @@ export async function replayGatewayInventory({
       });
       continue;
     }
+    const claim = await claimInventoryRecovery(stored, {
+      inventoryPosted: false,
+      $and: [leaseAvailable(new Date())],
+    });
+    if (!claim) {
+      results.push({ productionId, posted: false, status: 'BUSY', message: 'Already posted or currently being retried.' });
+      continue;
+    }
+    const { leaseToken } = claim;
+    await ProductionBlanketRoll.updateOne(
+      { _id: stored._id, companyId, inventoryPosted: false, 'inventoryRecovery.leaseToken': leaseToken },
+      { $set: { 'inventoryRecovery.lastReplayAt': new Date(),
+        'inventoryRecovery.lastReplayBy': actorId || null } },
+    );
     const document = await replayCampaign(
-      stored,
+      claim.document,
       companyId,
       validCampaignIds,
       fallbackCampaign,
       actorId,
+      leaseToken,
     );
     if (document.recoveryError) {
       results.push({
@@ -549,16 +606,7 @@ export async function replayGatewayInventory({
       });
       continue;
     }
-    await ProductionBlanketRoll.updateOne(
-      { _id: document._id, companyId, inventoryPosted: false },
-      {
-        $set: {
-          'inventoryRecovery.lastReplayAt': new Date(),
-          'inventoryRecovery.lastReplayBy': actorId || null,
-        },
-      },
-    );
-    const result = await postAndLinkGatewayInventory({ document, warehouseId });
+    const result = await postAndLinkGatewayInventory({ document, warehouseId, leaseToken });
     results.push({
       productionId,
       recordId: document.recordId,
@@ -588,52 +636,34 @@ export async function replayGatewayInventory({
 
 export async function reconcilePendingGatewayInventory({ limit = 100, companyId = null } = {}) {
   const documents = await ProductionBlanketRoll.find({
-    ...pendingInventoryFilter(companyId),
+    ...autoRecoveryFilter(new Date()),
+    ...(companyId ? { companyId } : {}),
   })
     .sort({ inventoryLastAttemptAt: 1, at: -1, _id: -1 })
     .limit(boundedLimit(limit))
     .lean();
-  const summary = { scanned: documents.length, posted: 0, pending: 0, failed: 0 };
+  const summary = { scanned: documents.length, posted: 0, pending: 0, failed: 0, claimed: 0 };
   const warehouseByCompany = new Map();
-  for (const document of documents) {
+  for (const candidate of documents) {
+    const claim = await claimInventoryRecovery(candidate, autoRecoveryFilter(new Date()));
+    if (!claim) continue;
+    summary.claimed += 1;
+    const { document, leaseToken } = claim;
     const companyKey = String(document.companyId);
-    if (!warehouseByCompany.has(companyKey)) {
-      warehouseByCompany.set(
-        companyKey,
-        await resolveGatewayWarehouseId(document.companyId),
-      );
-    }
     try {
+      if (!warehouseByCompany.has(companyKey)) {
+        warehouseByCompany.set(companyKey, await resolveGatewayWarehouseId(document.companyId));
+      }
       const result = await postAndLinkGatewayInventory({
         document,
         warehouseId: warehouseByCompany.get(companyKey),
+        leaseToken,
       });
-      console.info('[gateway:inventory-reconciled]', JSON.stringify({
-        gatewayId: document.gatewayId,
-        recordId: document.recordId,
-        scaleNo: document.scaleNo,
-        productionId: String(document._id),
-        inventoryStatus: result.status,
-        posted: Boolean(result.posted),
-        duplicate: Boolean(result.duplicate),
-        transactionId: result.transactionId ? String(result.transactionId) : null,
-        serialNo: result.serialNo || null,
-        message: result.message || null,
-      }));
       if (result.posted) summary.posted += 1;
       else if (result.status === 'FAILED') summary.failed += 1;
       else summary.pending += 1;
     } catch (error) {
-      await ProductionBlanketRoll.updateOne(
-        { _id: document._id, inventoryPosted: false },
-        {
-          $set: {
-            inventoryStatus: 'FAILED',
-            inventoryLastError: String(error?.message || error).slice(0, 1000),
-            inventoryLastAttemptAt: new Date(),
-          },
-        },
-      );
+      await recordGatewayInventoryResult(document, gatewayFailureResult(error), leaseToken);
       summary.failed += 1;
     }
   }

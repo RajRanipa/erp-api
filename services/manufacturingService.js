@@ -671,9 +671,14 @@ export async function listProductionOrders(companyId, query = {}) {
   const filter = { companyId };
   if (query.status) filter.status = normalizeCode(query.status);
   if (query.outputItemId) filter.outputItemId = query.outputItemId;
-  return populatedOrder(
-    ProductionOrder.find(filter).sort({ createdAt: -1 }).limit(200)
-  ).lean();
+  const rows = ProductionOrder.find(filter).sort({ createdAt: -1 }).limit(200);
+  if (query.view === 'summary') {
+    return rows.select('orderNo outputItemId plannedQuantity actualOutputQuantity outputUom status outputWarehouseId')
+      .populate('outputItemId', 'sku name')
+      .populate('outputWarehouseId', 'code name')
+      .lean();
+  }
+  return populatedOrder(rows).lean();
 }
 
 export async function getProductionOrder(companyId, orderId) {

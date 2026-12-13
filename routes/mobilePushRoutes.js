@@ -1,5 +1,5 @@
 import express from 'express';
-import auth, { roleAuth } from '../middleware/authMiddleware.js';
+import auth from '../middleware/authMiddleware.js';
 import { rateLimit } from '../middleware/rateLimitMiddleware.js';
 import { mobilePushSettings, sendMobileTestAlert } from '../services/mobilePushService.js';
 import { sendSuccess } from '../utils/apiResponse.js';
@@ -18,7 +18,7 @@ const reply = input => async (req, res) => {
 router.get('/', reply(() => undefined));
 router.post('/', reply(req => req.body || {}));
 router.delete('/', reply(() => null));
-router.post('/test', roleAuth('salesorders:manage'), rateLimit({
+router.post('/test', rateLimit({
   max: 6, windowMs: 60_000, key: req => `${req.user.companyId}:${req.user.userId}`,
 }), async (req, res) => {
   try {

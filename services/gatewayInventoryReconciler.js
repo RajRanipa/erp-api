@@ -12,8 +12,9 @@ async function runCycle() {
   if (running) return;
   running = true;
   try {
+    const configuredLimit = Number(process.env.GATEWAY_RECONCILE_BATCH_SIZE || 10);
     const result = await reconcilePendingGatewayInventory({
-      limit: Number(process.env.GATEWAY_RECONCILE_BATCH_SIZE || 100),
+      limit: Math.max(1, Math.min(25, Number.isFinite(configuredLimit) ? Math.floor(configuredLimit) : 10)),
     });
     if (result.posted || result.failed) {
       console.log("[gateway:reconcile]", result);

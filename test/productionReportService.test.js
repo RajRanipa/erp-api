@@ -1,29 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import mongoose from 'mongoose';
+import ItemFamily from '../models/ItemFamily.js';
+import ItemMaster from '../models/ItemMaster.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import {
+  fetchproduction,
+  fetchproductionALL,
   getCampaignProductionRecords,
   getCampaignProductionReport,
   getSelectedShiftRange,
+  groupShiftProduction,
 } from '../services/productionReportService.js';
 
-const COMPANY_ID = '6909ab791eb1036890994ff4';
-const CAMPAIGN_ID = '6aaa6b6e3cadf166c8eed5fc';
-
-async function withProductionRows(rows, callback) {
-  const originalFind = ProductionBlanketRoll.find;
-  ProductionBlanketRoll.find = () => ({
-    select() { return this; },
-    populate() { return this; },
-    sort() { return this; },
-    lean() { return Promise.resolve(rows); },
-  });
-  try {
-    return await callback();
-  } finally {
-    ProductionBlanketRoll.find = originalFind;
-  }
-}
+const id = () => new mongoose.Types.ObjectId();
 
 test('selected Day shift uses 07:30 to 19:30 IST on the selected date', () => {
   const range = getSelectedShiftRange('2026-09-27', 'DAY');
@@ -48,71 +38,134 @@ test('selected shift rejects unsupported shift names', () => {
   );
 });
 
-test('campaign summary excludes individual records and the records endpoint owns them', async () => {
-  const familyId = '6909ab791eb1036890994fa1';
-  const itemId = '6909ab791eb1036890994fb1';
-  const rows = [
-    {
-      _id: '6909ab791eb1036890994fc1',
-      companyId: COMPANY_ID,
-      campaign: CAMPAIGN_ID,
-      at: new Date('2026-09-27T03:00:00.000Z'),
-      weightKg: 14.25,
-      statusOk: true,
-      productCode: 1,
-      temperatureValue: 1260,
-      densityValue: 128,
-      sizeCode: 1,
-      scaleNo: 1,
-      itemId: {
-        _id: itemId,
-        sku: 'ITEM_ORE_001',
-        name: 'orewool blanket',
-        familyId: { _id: familyId, code: 'BLANKET', name: 'Ceramic Fibre Blanket' },
-      },
-      inventoryStatus: 'POSTED',
-      inventorySerialNo: '100000000000000001',
-    },
-    {
-      _id: '6909ab791eb1036890994fc2',
-      companyId: COMPANY_ID,
-      campaign: CAMPAIGN_ID,
-      at: new Date('2026-09-27T04:00:00.000Z'),
-      weightKg: 13.75,
-      statusOk: false,
-      productCode: 1,
-      temperatureValue: 1260,
-      densityValue: 128,
-      sizeCode: 1,
-      scaleNo: 2,
-      itemId: {
-        _id: itemId,
-        sku: 'ITEM_ORE_001',
-        name: 'orewool blanket',
-        familyId: { _id: familyId, code: 'BLANKET', name: 'Ceramic Fibre Blanket' },
-      },
-      inventoryStatus: 'POSTED',
-      inventorySerialNo: '100000000000000002',
-    },
-  ];
-
-  await withProductionRows(rows, async () => {
-    const filters = {
-      campaignId: CAMPAIGN_ID,
-      companyId: COMPANY_ID,
-      date: '2026-09-27',
-      shift: 'DAY',
-      quality: 'ALL',
-      familyId: '',
-    };
-    const summary = await getCampaignProductionReport(filters);
-    const details = await getCampaignProductionRecords({ ...filters, page: 1, limit: 1000 });
-
-    assert.equal(summary.summary.totalUnits, 2);
-    assert.equal(summary.records, undefined);
-    assert.equal(summary.pagination, undefined);
-    assert.equal(details.records.length, 2);
-    assert.equal(details.pagination.total, 2);
-    assert.equal(details.records[0].serialNo, '100000000000000001');
+test('campaign roll pages and streamed reports preserve legacy outcomes on MongoDB', {
+  skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1', timeout: 30000,
+}, async (t) => {
+  await mongoose.connect(`mongodb://127.0.0.1:28149/orient_report_${id()}?replicaSet=orient_dispatch_test`, {
+    serverSelectionTimeoutMS: 5000, autoIndex: false, monitorCommands: true,
   });
+  try {
+    const companyId = id();
+    const campaignId = id();
+    const familyId = id();
+    const itemId = id();
+    const missingItemFamilyId = id();
+    const filters = { campaignId, companyId, date: '2026-09-27', shift: 'DAY' };
+    const { start, end } = getSelectedShiftRange(filters.date, filters.shift);
+    const rollCount = 2800;
+    await ItemFamily.collection.insertOne({ _id: familyId, code: 'BLANKET', name: 'Ceramic Fibre Blanket' });
+    await ItemMaster.collection.insertMany([
+      { _id: itemId, familyId, sku: 'FG-1', name: 'Orewool blanket', attributes: [{ value: 128 }], baseUom: 'nos' },
+      { _id: missingItemFamilyId, familyId: id(), sku: 'FG-2', name: 'Deleted family', attributes: [] },
+    ]);
+    await ProductionBlanketRoll.createIndexes();
+    const first = {
+      companyId, campaign: campaignId, at: start, gatewayId: 'fixture', weightKg: 14.25,
+      statusOk: true, productCode: 1, temperatureValue: 1260, densityValue: 128,
+      sizeCode: 1, scaleNo: 1, inventoryStatus: 'POSTED',
+    };
+    const sample = Array.from({ length: rollCount }, (_, index) => ({
+      ...first,
+      _id: id(), recordId: `roll-${index}`,
+      at: new Date(start.valueOf() + Math.floor(index / 2) * 1000),
+      weightKg: [2.5005, 0.3001, 13.2145][index % 3],
+      ...(index % 7 === 0 ? { statusOk: false } : {}),
+      ...(index % 11 === 0 ? { inventorySerialNo: `roll-serial-${index}` } : {}),
+      ...(index % 13 === 0 ? { itemId: id(), productCode: 2 }
+        : index % 17 === 0 ? { itemId: missingItemFamilyId }
+          : index % 23 !== 0 ? { itemId } : {}),
+    }));
+    await ProductionBlanketRoll.collection.insertMany([
+      ...sample,
+      { ...first, companyId: id(), recordId: 'other-tenant' },
+      { ...first, campaign: id(), recordId: 'other-campaign' },
+      { ...first, at: end, recordId: 'next-shift' },
+    ]);
+    const pagePlan = await ProductionBlanketRoll.find({
+      companyId, campaign: campaignId, at: { $gte: start, $lt: end },
+    }).sort({ at: 1, _id: 1 }).limit(10).explain('executionStats');
+    assert.match(JSON.stringify(pagePlan.queryPlanner.winningPlan), /company_campaign_shift_roll_order/);
+    assert.ok(pagePlan.executionStats.totalDocsExamined <= 10);
+
+    const legacyRows = (await fetchproductionALL(start, end, companyId))
+      .filter(row => String(row.campaign) === String(campaignId));
+    assert.equal(legacyRows.length, rollCount);
+    const firstPage = await getCampaignProductionRecords({ ...filters, page: 1, limit: 10 });
+    assert.deepEqual(firstPage.records, legacyRows.slice(0, 10).map(row => ({
+      ...row, serialNo: row.inventorySerialNo || null,
+    })));
+    assert.deepEqual(firstPage.pagination, { page: 1, limit: 10, total: rollCount, pages: 280 });
+    const fetchAllSamples = [];
+    const pageSamples = [];
+    const client = mongoose.connection.getClient();
+    const findLimits = [];
+    const trackLimits = ({ commandName, command }) => {
+      if (commandName === 'find' && command.find === ProductionBlanketRoll.collection.name) {
+        findLimits.push(command.limit);
+      }
+    };
+    client.on('commandStarted', trackLimits);
+    for (let sample = 0; sample < 5; sample += 1) {
+      const legacyStarted = performance.now();
+      await fetchproductionALL(start, end, companyId);
+      fetchAllSamples.push(performance.now() - legacyStarted);
+      const pageStarted = performance.now();
+      await getCampaignProductionRecords({ ...filters, page: 1, limit: 10 });
+      pageSamples.push(performance.now() - pageStarted);
+    }
+    client.off('commandStarted', trackLimits);
+    assert.deepEqual(findLimits, [undefined, 10, undefined, 10, undefined, 10, undefined, 10, undefined, 10]);
+    const median = values => values.sort((a, b) => a - b)[2].toFixed(1);
+    t.diagnostic(`Seeded ${rollCount} rolls: fetch-all baseline ${median(fetchAllSamples)} ms; 10-row DB page ${median(pageSamples)} ms (localhost, median of 5 warm runs)`);
+
+    for (const [quality, familyFilter] of [['ALL', String(familyId)], ['REJECTED', '1'], ['OK', '2'], ['ALL', 'no-such-family']]) {
+      const matched = legacyRows.filter(row => (
+        (quality === 'ALL' || (quality === 'OK' ? row.statusOk : !row.statusOk))
+        && String(row.family._id) === familyFilter
+      ));
+      const report = await getCampaignProductionReport({ ...filters, quality, familyId: familyFilter });
+      const lastPage = await getCampaignProductionRecords({ ...filters, quality, familyId: familyFilter, page: 1e9, limit: 10 });
+      const pages = Math.max(1, Math.ceil(matched.length / 10));
+      assert.deepEqual(lastPage.pagination, { page: pages, limit: 10, total: matched.length, pages });
+      assert.deepEqual(lastPage.records, matched.slice((pages - 1) * 10).map(row => ({
+        ...row, serialNo: row.inventorySerialNo || null,
+      })));
+      assert.deepEqual(report.filterOptions.families.map(row => String(row._id)), ['1', '2', String(familyId)]);
+      assert.equal(report.records, undefined);
+      assert.equal(report.pagination, undefined);
+      assert.equal(report.summary.totalUnits, matched.length);
+      assert.equal(report.summary.totalWeightKg, Number(matched.reduce((sum, row) => sum + row.weightKg, 0).toFixed(3)));
+      assert.equal(report.summary.serializedUnits, matched.filter(row => row.inventorySerialNo).length);
+      const oldGroups = new Map();
+      for (const row of matched) {
+        const key = [row.item?._id || 'unmapped', row.productCode, row.statusOk, row.temperatureValue, row.densityValue, row.sizeCode].join(':');
+        const group = oldGroups.get(key) ?? { ...row, totalRolls: 0, totalWeight: 0 };
+        group.totalRolls += 1;
+        group.totalWeight += row.weightKg;
+        oldGroups.set(key, group);
+      }
+      assert.deepEqual(report.grouped, [...oldGroups.values()]
+        .map(row => ({ ...row, totalWeight: Number(row.totalWeight.toFixed(3)) }))
+        .sort((a, b) => b.totalWeight - a.totalWeight));
+    }
+    assert.deepEqual(await fetchproduction(start, end, companyId), groupShiftProduction(await fetchproductionALL(start, end, companyId)));
+
+    const diverseCampaign = id();
+    await ProductionBlanketRoll.collection.insertMany(Array.from({ length: 2002 }, (_, index) => ({
+      ...first, campaign: diverseCampaign, recordId: `diverse-${index}`, itemId: index === 0 ? itemId : id(),
+    })));
+    const largeFamilyPage = await getCampaignProductionRecords({
+      ...filters, campaignId: diverseCampaign, familyId, page: 1, limit: 10,
+    });
+    assert.equal(largeFamilyPage.pagination.total, 1);
+    assert.equal(largeFamilyPage.records[0].item.sku, 'FG-1');
+    const largeLegacyPage = await getCampaignProductionRecords({
+      ...filters, campaignId: diverseCampaign, familyId: '1', page: 1, limit: 10,
+    });
+    assert.equal(largeLegacyPage.pagination.total, 2001);
+    assert.equal(largeLegacyPage.records[0].item.sku, 'UNMAPPED');
+  } finally {
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+  }
 });

@@ -11,16 +11,19 @@ import ItemAttributeDefinition from '../models/ItemAttributeDefinition.js';
 import ItemClass from '../models/ItemClass.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
+import OperationsAlert from '../models/OperationsAlert.js';
 import '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
 import {
   inventorySerialDetails, inventorySummary, listBlanketStockByPacking,
-  listSerials, listStock, postManualProductionReceipt, stockFilterOptions,
+  listSerials, listStock, postIssue, postManualProductionReceipt, postReceiptInSession,
+  runTransaction, stockFilterOptions,
 } from '../services/inventoryService.js';
 import {
   getItemMasterEditContext, invalidateItemSetupCache, listItemMasterOptions,
   listItemMasters, listItemSetup, updateItemMaster,
 } from '../services/itemMasterService.js';
+import { flushInventoryTransactionAlerts, queueInventoryTransactionAlerts } from '../services/inventoryAlertService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 
 const id = () => new mongoose.Types.ObjectId();
@@ -125,6 +128,14 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       assert.equal(stock[0].warehouseId.name, 'Main');
       assert.equal(stock[0].lotId.packagingComponents[0].itemId.sku, 'BAG-01');
       assert.deepEqual([stock[0].onHand, stock[0].available, stock[0].reserved, stock[0].catchOnHand], [4, 3, 1, 19.125]);
+      events.length = 0;
+      const options = await listStock(tenant, { itemId: String(roll), search: 'blanket', temperature: '1260', view: 'packing-options' });
+      assert.deepEqual(options, [{
+        _id: stock[0]._id, itemId: { _id: roll }, warehouseId: { _id: warehouseId },
+        lotId: { _id: lotId, packingLabel: 'Plastic Bag', packingKey: 'PACK-BAG' },
+        available: 3, baseUom: 'roll',
+      }]);
+      assert.equal(events.filter(event => event.command.find === 'itemfamilies').length, 0);
       assert.deepEqual(await listStock(tenant, { itemId: String(roll), temperature: '1425' }), []);
       const grouped = await listBlanketStockByPacking(tenant, { qualityStatus: 'available' });
       assert.equal(grouped.length, 1);
@@ -137,6 +148,14 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       const rows = await listSerials(tenant, { familyCode: 'blanket', sku: 'Ignored by family filter', packingKey: 'pack-bag', date: '2026-12-10' });
       assert.deepEqual(rows.map(row => row.serialNo), [serial, legacySerial]);
       assert.equal(rows[0].lotId.packagingComponents[0].itemId.name, 'Bag 1');
+      events.length = 0;
+      const registry = await listSerials(tenant, { familyCode: 'blanket', packingKey: 'pack-bag', date: '2026-12-10', view: 'registry' });
+      assert.deepEqual(registry.map(row => row.serialNo), [serial, legacySerial]);
+      assert.equal(registry[0].itemId.sku, rows[0].itemId.sku);
+      assert.equal(registry[0].lotId.lotNo, rows[0].lotId.lotNo);
+      assert.deepEqual(registry[0].traceSnapshot, rows[0].traceSnapshot);
+      assert.equal(registry[0].campaignId.name, rows[0].campaignId.name);
+      assert.equal(events.filter(event => event.command.find === 'warehouses').length, 0);
       assert.deepEqual(await inventorySummary(tenant), {
         stock: [{ _id: { qualityStatus: 'AVAILABLE', baseUom: 'roll' }, quantity: 4, available: 3, buckets: 1 }],
         inventoryValue: 200, stockedItems: 1,
@@ -174,7 +193,7 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       assert.equal(updated.name, 'Renamed Draft');
       assert.equal(updated.familyId.code, 'BLANKET');
       const search = await listItemMasters(tenant, { status: 'draft', searchMode: 'picker', search: 'renamed 1260' });
-      assert.deepEqual(search.data.map(item => item.sku), ['DRAFT']);
+      assert.deepEqual(search.data.map(item => item.sku), ['FGBLRT0000000000000']);
     });
 
     await t.test('new indexes cut document scans for the same result pages', async () => {
@@ -183,12 +202,20 @@ test('Inventory and Item Master read paths preserve their client contracts and a
         const time = new Date(updatedAt.getTime() + i * 1000);
         return { i, time, lotId: id() };
       });
+      const quietWarehouse = id();
+      const dateFrom = new Date('2026-12-12T00:00:00.000Z');
+      const dateTo = new Date('2026-12-12T23:59:59.999Z');
       await InventoryBalance.collection.insertMany(fixture.map(({ i, time, lotId }) => ({
-        companyId, itemId: roll, warehouseId, lotId, onHand: i % 5 === 0 ? 1 : 0, updatedAt: time,
+        companyId, itemId: roll, warehouseId: i % 200 === 0 ? quietWarehouse : warehouseId,
+        lotId, onHand: i % 5 === 0 ? 1 : 0, updatedAt: time,
       })));
       await InventorySerial.collection.insertMany(fixture.map(({ i, time, lotId }) => ({
-        companyId, itemId: roll, warehouseId, lotId, createdAt: time,
+        companyId, itemId: roll, warehouseId, lotId, createdAt: time, manufacturedAt: i % 200 === 0 ? dateFrom : time,
         serialNo: `SYNTHETIC-${i}`,
+      })));
+      await InventorySerial.collection.insertMany(fixture.slice(0, 1500).map(({ i, time, lotId }) => ({
+        companyId: otherCompany, itemId: roll, warehouseId, lotId, createdAt: time,
+        manufacturedAt: dateFrom, serialNo: `SYNTHETIC-OTHER-${i}`,
       })));
       await ItemMaster.collection.insertMany(fixture.map(({ i }) => ({
         companyId, familyId, itemClassId, sku: `ITEM-${i}`, attributeFingerprint: `seed-${i}`,
@@ -199,6 +226,10 @@ test('Inventory and Item Master read paths preserve their client contracts and a
           .sort({ updatedAt: -1, _id: -1 }).limit(50), 'companyId_1'],
         ['Serial registry', () => InventorySerial.find({ companyId })
           .sort({ createdAt: 1, _id: 1 }).limit(500), 'companyId_1'],
+        ['Stock in one warehouse', () => InventoryBalance.find({ companyId, warehouseId: quietWarehouse, onHand: { $gt: 0 } })
+          .sort({ updatedAt: -1, _id: -1 }).limit(50), 'company_positive_stock_recent'],
+        ['Serial manufacture-date filters', () => InventorySerial.find({ companyId, manufacturedAt: { $gte: dateFrom, $lte: dateTo } })
+          .sort({ createdAt: 1, _id: 1 }).limit(50), 'manufacturedAt_1'],
         ['Active item picker', () => ItemMaster.find({ companyId, status: { $in: ['active'] } })
           .sort({ _id: -1 }).limit(36), 'companyId_1__id_-1'],
       ];
@@ -237,6 +268,85 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       assert.equal(replay.duplicate, true);
       assert.equal(String(replay.transaction._id), String(result.transaction._id));
       assert.deepEqual(replay.serials, result.serials);
+    });
+
+    await t.test('the low-stock check batches tenant and warehouse reads and keeps one alert per channel per item', async () => {
+      await ItemMaster.updateMany({ _id: { $in: [bag, roll] } }, {
+        $set: { minimumStock: 20000, 'capabilities.inventory': true },
+      });
+      const secondWarehouse = await insert(Warehouse, { companyId, code: 'W2', name: 'Packing', status: 'active' });
+      const session = {};
+      const transaction = {
+        companyId, transactionNo: 'MATERIAL-ISSUE',
+        entries: [{ itemId: bag, warehouseId: secondWarehouse }, { itemId: roll, warehouseId }]
+          .map(entry => ({ ...entry, direction: 'OUT', quantity: 1, qualityStatus: 'AVAILABLE', processStatus: 'AVAILABLE' })),
+      };
+      queueInventoryTransactionAlerts(session, transaction);
+      events.length = 0;
+      await flushInventoryTransactionAlerts(session);
+      assert.equal(events.filter(event => event.command.aggregate === 'inventorybalances').length, 1);
+      assert.equal(events.filter(event => event.command.find === 'warehouses').length, 1);
+      const notices = await OperationsAlert.find({ companyId, source: 'inventory' }).lean();
+      assert.equal(notices.length, 4);
+      for (const notice of notices) {
+        if (notice.body.includes('BAG-01')) {
+          assert.match(notice.body, /Warehouse: Packing/);
+          assert.match(notice.body, /Available stock: 0 nos/);
+        } else {
+          assert.match(notice.body, /Warehouse: Main/);
+          assert.match(notice.body, /ROLL-01/);
+        }
+      }
+      queueInventoryTransactionAlerts(session, transaction);
+      await flushInventoryTransactionAlerts(session);
+      assert.equal(await OperationsAlert.countDocuments({ companyId, source: 'inventory' }), 4);
+    });
+
+    await t.test('multi-line receipts reuse validated metadata and FIFO issues consume past the first MongoDB batch', async () => {
+      const itemId = await insert(ItemMaster, {
+        companyId, familyId: bagFamilyId, itemClassId, sku: 'BAG-FIFO', name: 'FIFO Bag',
+        attributeFingerprint: 'bag-fifo', status: 'active', baseUom: 'nos', catchMode: 'NONE',
+        capabilities: { inventory: true, consumable: true },
+      });
+      events.length = 0;
+      await runTransaction(async session => {
+        for (const line of ['a', 'b']) {
+          await postReceiptInSession(tenant, null, {
+            itemId, warehouseId, idempotencyKey: `multi-${line}`, lotNo: `MULTI-${line}`,
+            quantity: 2, unitCost: 2,
+          }, session);
+        }
+      });
+      assert.equal(events.filter(event => event.command.find === 'itemmasters'
+        && String(event.command.filter._id) === String(itemId)).length, 1);
+      assert.equal(events.filter(event => event.command.find === 'warehouses').length, 1);
+
+      const fifoLots = Array.from({ length: 36 }, (_, i) => ({
+        _id: id(), companyId, itemId, warehouseId, lotNo: `OLDER-${i}`, bin: null,
+        qualityStatus: 'AVAILABLE', processStatus: 'AVAILABLE', status: 'OPEN', receivedAt: updatedAt,
+        originalQuantity: 1, onHandQuantity: 1, unitCost: 2, remainingValue: 2, baseUom: 'nos', __v: 0,
+      }));
+      await InventoryLot.collection.insertMany(fifoLots);
+      await InventoryBalance.collection.insertMany(fifoLots.map(lot => ({
+        companyId, itemId, warehouseId, lotId: lot._id, bin: null, baseUom: 'nos',
+        qualityStatus: 'AVAILABLE', processStatus: 'AVAILABLE', onHand: 1, available: 1,
+      })));
+      await InventoryCostBalance.updateOne({ companyId, itemId }, {
+        $inc: { quantity: fifoLots.length, inventoryValue: 2 * fifoLots.length },
+      });
+      const input = { itemId, warehouseId, idempotencyKey: 'fifo-issue', quantity: 33 };
+      events.length = 0;
+      const result = await postIssue(tenant, null, input);
+      const allocations = result.transaction.entries[0].allocations;
+      assert.deepEqual(allocations.map(lot => lot.lotNo), fifoLots.slice(0, 33).map(lot => lot.lotNo));
+      assert.equal(result.transaction.entries[0].value, 66);
+      assert.equal(events.filter(event => event.command.find === 'inventorycostbalances').length, 1);
+      assert.ok(events.some(event => event.commandName === 'getMore' && event.command.collection === 'inventorylots'));
+      const closed = await InventoryLot.find({ itemId, status: 'CLOSED' }).lean();
+      assert.equal(closed.length, 33);
+      assert.ok(closed.every(lot => lot.onHandQuantity === 0 && lot.remainingValue === 0 && lot.__v === 1));
+      assert.equal((await InventoryCostBalance.findOne({ companyId, itemId })).inventoryValue, 14);
+      assert.equal((await postIssue(tenant, null, input)).duplicate, true);
     });
   } finally {
     invalidateItemSetupCache();

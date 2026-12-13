@@ -2,14 +2,11 @@ import mongoose from 'mongoose';
 import InventoryBalance from '../models/InventoryBalance.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Warehouse from '../models/Warehouse.js';
-import { sendTextMessage } from './whatsappService.js';
+import { queueOperationsAlert } from './operationsAlertService.js';
 
 const EPSILON = 1e-9;
 const pendingTransactions = new WeakMap();
 const pendingFailureAlerts = new WeakMap();
-const alertRecipient = () => (
-  String(process.env.INVENTORY_ALERT_WHATSAPP_NUMBER || '919327622916').replace(/\D/g, '')
-);
 const number = value => Number(value || 0);
 const displayNumber = value => new Intl.NumberFormat('en-IN', {
   maximumFractionDigits: 3,
@@ -92,30 +89,38 @@ export function buildInsufficientAccountingStockMessage({
   ].filter(Boolean).join('\n');
 }
 
-async function operationalStock(companyId, itemId) {
-  const companyObjectId = companyId instanceof mongoose.Types.ObjectId
-    ? companyId
-    : new mongoose.Types.ObjectId(companyId);
-  const itemObjectId = itemId instanceof mongoose.Types.ObjectId
-    ? itemId
-    : new mongoose.Types.ObjectId(itemId);
-  const [stock] = await InventoryBalance.aggregate([
-    { $match: { companyId: companyObjectId, itemId: itemObjectId } },
+const objectId = value => value instanceof mongoose.Types.ObjectId
+  ? value : new mongoose.Types.ObjectId(value);
+const emptyStock = () => ({ onHand: 0, available: 0 });
+
+async function operationalStockByItem(companyId, itemIds) {
+  if (!itemIds.length) return new Map();
+  const rows = await InventoryBalance.aggregate([
+    { $match: { companyId: objectId(companyId), itemId: { $in: itemIds.map(objectId) } } },
     {
       $group: {
-        _id: null,
+        _id: '$itemId',
         onHand: { $sum: '$onHand' },
         available: { $sum: '$available' },
       },
     },
   ]);
-  return { onHand: number(stock?.onHand), available: number(stock?.available) };
+  return new Map(rows.map(({ _id, onHand, available }) => [
+    String(_id), { onHand: number(onHand), available: number(available) },
+  ]));
 }
 
-async function safelySend(text, event, details = {}) {
+async function operationalStock(companyId, itemId) {
+  return (await operationalStockByItem(companyId, [itemId])).get(String(itemId)) ?? emptyStock();
+}
+
+async function safelyQueue(text, event, details = {}) {
   try {
-    await sendTextMessage({ to: alertRecipient(), text });
-    console.info(`[inventory-alert:${event}:sent]`, details);
+    const hour = Math.floor(Date.now() / (60 * 60_000));
+    await queueOperationsAlert({
+      key: `${event}:${details.itemId}:${hour}`, companyId: details.companyId, source: 'inventory',
+      title: event === 'low-stock' ? 'ERP low stock' : 'ERP inventory issue blocked', body: text,
+    });
     return true;
   } catch (error) {
     // Inventory posting and its original validation error must never be replaced
@@ -154,7 +159,7 @@ export async function sendInsufficientAccountingStockAlert({
       operationalStock: stock,
       warehouseName: warehouse ? (warehouse.name || warehouse.code) : null,
     });
-    return safelySend(text, 'insufficient-accounting-stock', {
+    return safelyQueue(text, 'insufficient-accounting-stock', {
       companyId: String(companyId),
       itemId: String(itemId),
       requestedQuantity,
@@ -231,23 +236,25 @@ async function sendLowStockAlertsForTransaction(transaction) {
     .populate('itemClassId', 'name code')
     .lean();
   const itemById = new Map(items.map(item => [String(item._id), item]));
-
-  for (const movement of changed) {
+  const stockByItem = await operationalStockByItem(companyId, items.map(item => item._id));
+  const alerts = changed.flatMap(movement => {
     const item = itemById.get(String(movement.itemId));
-    if (!item) continue;
-    const stock = await operationalStock(companyId, movement.itemId);
-    if (stock.available + EPSILON >= number(item.minimumStock)) continue;
-    const warehouses = movement.warehouseIds.size
-      ? await Warehouse.find({ _id: { $in: [...movement.warehouseIds] }, companyId })
-        .select('name code')
-        .lean()
-      : [];
-    await safelySend(buildLowStockMessage({
+    if (!item) return [];
+    const stock = stockByItem.get(String(movement.itemId)) ?? emptyStock();
+    return stock.available + EPSILON < number(item.minimumStock) ? [{ movement, item, stock }] : [];
+  });
+  const warehouseIds = [...new Set(alerts.flatMap(({ movement }) => [...movement.warehouseIds]))];
+  const warehouses = warehouseIds.length
+    ? await Warehouse.find({ _id: { $in: warehouseIds }, companyId }).select('name code').lean()
+    : [];
+  for (const { movement, item, stock } of alerts) {
+    await safelyQueue(buildLowStockMessage({
       item,
       stock,
       movement,
       transaction,
-      warehouseNames: warehouses.map(row => row.name || row.code),
+      warehouseNames: warehouses.filter(row => movement.warehouseIds.has(String(row._id)))
+        .map(row => row.name || row.code),
     }), 'low-stock', {
       companyId: String(companyId),
       itemId: String(item._id),

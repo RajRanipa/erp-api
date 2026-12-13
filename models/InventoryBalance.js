@@ -58,6 +58,10 @@ inventoryBalanceSchema.index({ companyId: 1, updatedAt: -1, _id: -1 }, {
   name: 'company_positive_stock_recent',
   partialFilterExpression: { onHand: { $gt: 0 } },
 });
+inventoryBalanceSchema.index({ companyId: 1, warehouseId: 1, updatedAt: -1, _id: -1 }, {
+  name: 'warehouse_positive_stock_recent',
+  partialFilterExpression: { onHand: { $gt: 0 } },
+});
 
 export default mongoose.models.InventoryBalance
   || mongoose.model('InventoryBalance', inventoryBalanceSchema, 'inventorybalances');

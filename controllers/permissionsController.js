@@ -8,7 +8,6 @@ import {
   findCompanyRole,
   permissionImplies,
   resolveAccessContext,
-  syncPermissionCatalog,
 } from '../services/accessControlService.js';
 import { recordUserAudit } from '../utils/userAudit.js';
 import { handleError } from '../utils/errorHandler.js';
@@ -42,7 +41,6 @@ async function resolveRole(req, reference) {
 
 export const listPermissions = async (req, res) => {
   try {
-    await syncPermissionCatalog();
     const { q = '', module = '' } = req.query;
     const filter = { status: 'active' };
     if (module) filter.module = String(module).trim().toLowerCase();
@@ -116,7 +114,7 @@ export const createRole = async (req, res) => {
     const requestedPermissions = Array.isArray(req.body?.permissions) ? req.body.permissions : [];
     const permissions = [...new Set(requestedPermissions)];
 
-    if (!key || name.length < 2 || name.length > 80) {
+    if (!key || key === 'owner' || name.length < 2 || name.length > 80) {
       return res.status(400).json({ status: false, message: 'A valid role name is required.' });
     }
     if (!actor.isOwner && rank >= Number(actor.role?.rank || 0)) {
@@ -124,6 +122,9 @@ export const createRole = async (req, res) => {
     }
     if (permissions.some((permission) => !ALL_PERMISSION_KEYS.includes(permission))) {
       return res.status(400).json({ status: false, message: 'One or more permissions are invalid.' });
+    }
+    if (!actor.isOwner && permissions.some(key => !permissionImplies(actor.permissions, key))) {
+      return res.status(403).json({ status: false, message: 'You cannot grant permissions you do not hold.' });
     }
 
     const role = await Role.create({
@@ -180,14 +181,17 @@ export const deleteRole = async (req, res) => {
   try {
     const role = await resolveRole(req, req.params.id);
     if (!role) return res.status(404).json({ status: false, message: 'Role not found.' });
-    if (role.isSystem || role.isOwner) {
-      return res.status(400).json({ status: false, message: 'System roles cannot be archived.' });
+    if (role.isOwner) {
+      return res.status(400).json({ status: false, message: 'The owner role is protected.' });
     }
-    const memberCount = await Membership.countDocuments({ roleId: role._id, status: 'active' });
+    if (!canManageRole(await getActorContext(req), role)) {
+      return res.status(403).json({ status: false, message: 'You cannot archive this role.' });
+    }
+    const memberCount = await Membership.countDocuments({ roleId: role._id });
     if (memberCount) {
       return res.status(409).json({
         status: false,
-        message: 'Move all active members to another role before archiving this role.',
+        message: 'Move all assigned members to another role before archiving this role.',
       });
     }
     role.status = 'archived';
@@ -224,7 +228,7 @@ export const setRolePermissions = async (req, res) => {
       return res.status(400).json({ status: false, message: 'Owner permissions are always unrestricted.' });
     }
     const actor = await getActorContext(req);
-    if (!canManageRole(actor, role, { allowEqual: true })) {
+    if (!canManageRole(actor, role)) {
       return res.status(403).json({ status: false, message: 'You cannot manage this role.' });
     }
     const requestedKeys = req.body?.keys ?? req.body?.permissions;
@@ -234,6 +238,9 @@ export const setRolePermissions = async (req, res) => {
     const keys = [...new Set(requestedKeys)];
     if (keys.some((permission) => !ALL_PERMISSION_KEYS.includes(permission))) {
       return res.status(400).json({ status: false, message: 'One or more permissions are invalid.' });
+    }
+    if (!actor.isOwner && keys.some(key => !permissionImplies(actor.permissions, key))) {
+      return res.status(403).json({ status: false, message: 'You cannot grant permissions you do not hold.' });
     }
     role.permissions = keys;
     role.updatedBy = req.user.userId;

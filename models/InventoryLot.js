@@ -94,7 +94,8 @@ inventoryLotSchema.index({
   qualityStatus: 1,
   status: 1,
   receivedAt: 1,
-});
+  _id: 1,
+}, { name: 'inventory_lot_fifo_order' });
 inventoryLotSchema.index({ companyId: 1, packingKey: 1, status: 1 });
 
 export default mongoose.models.InventoryLot

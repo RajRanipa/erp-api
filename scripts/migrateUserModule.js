@@ -14,7 +14,7 @@ import {
   syncPermissionCatalog,
 } from '../services/accessControlService.js';
 import { normalizeRoleKey } from '../config/permissionCatalog.js';
-import { ALL_PERMISSION_KEYS, DEFAULT_ROLE_TEMPLATES } from '../config/permissionCatalog.js';
+import { ALL_PERMISSION_KEYS } from '../config/permissionCatalog.js';
 
 const APPLY = process.argv.includes('--apply');
 const mongoUri = process.env.MONGO_URI
@@ -78,20 +78,12 @@ try {
   report.usersWithCompany = users.length;
 
   for (const company of companies) {
-    const existingRoles = await Role.find({ companyId: company._id }).select('key permissions rank').lean();
-    const byKey = new Map(existingRoles.map((role) => [role.key, role]));
-    for (const template of DEFAULT_ROLE_TEMPLATES) {
-      const role = byKey.get(template.key);
-      if (!role) report.rolesToCreate += 1;
-      else if (!Array.isArray(role.permissions) || !Number.isFinite(role.rank)) {
-        report.rolesNeedingRepair += 1;
-      }
-    }
     const activeOwnerRoles = await Role.countDocuments({
       companyId: company._id,
       isOwner: true,
       status: 'active',
     });
+    if (activeOwnerRoles === 0) report.rolesToCreate += 1;
     if (activeOwnerRoles > 1) {
       report.blockers.push({
         companyId: String(company._id),
@@ -102,7 +94,12 @@ try {
 
   for (const user of users) {
     const exists = await Membership.exists({ userId: user._id, companyId: user.companyId });
-    if (!exists) report.membershipsToCreate += 1;
+    if (!exists) {
+      report.membershipsToCreate += 1;
+      if (user.role !== 'owner' && !await findCompanyRole(user.companyId, user.role)) {
+        report.blockers.push({ userId: String(user._id), message: 'Create the legacy company role in ERP settings before migrating this user.' });
+      }
+    }
   }
 
   report.invitesToMigrate = await Invite.countDocuments({
@@ -132,25 +129,9 @@ try {
 
     for (const user of users) {
       try {
-        let role = await findCompanyRole(user.companyId, user.role || 'employee');
-        if (!role) {
-          const key = normalizeRoleKey(user.role || 'employee') || 'employee';
-          role = await Role.findOneAndUpdate(
-            { companyId: user.companyId, key },
-            {
-              $setOnInsert: {
-                companyId: user.companyId,
-                key,
-                name: key.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase()),
-                description: 'Migrated legacy role',
-                permissions: [],
-                rank: 20,
-                createdBy: user._id,
-              },
-            },
-            { upsert: true, new: true },
-          );
-        }
+        if (await Membership.exists({ userId: user._id, companyId: user.companyId })) continue;
+        const role = await findCompanyRole(user.companyId, user.role);
+        if (!role) throw new Error('Create the legacy company role in ERP settings before migrating this user.');
         await Membership.findOneAndUpdate(
           { userId: user._id, companyId: user.companyId },
           {

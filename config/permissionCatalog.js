@@ -8,6 +8,8 @@ const define = (key, label, description = '') => ({
 export const PERMISSION_CATALOG = [
   define('dashboard:read', 'View dashboard'),
   define('settings:read', 'View settings'),
+  define('notifications:operations', 'Receive operations alerts', 'Email and mobile alerts for the ERP modules this role can access.'),
+  define('notifications:production:manage', 'Manage production report recipients', 'Choose which company members receive production reports by email or mobile.'),
   define('manufacturing:read', 'Open manufacturing workspace'),
   define('crm:read', 'Open CRM workspace'),
   define('warehouse:read', 'Open warehouse workspace'),
@@ -88,132 +90,6 @@ export const PERMISSION_CATALOG = [
 export const ALL_PERMISSION_KEYS = Object.freeze(
   PERMISSION_CATALOG.map(({ key }) => key),
 );
-
-const byPrefix = (...prefixes) =>
-  ALL_PERMISSION_KEYS.filter((key) => prefixes.some((prefix) => key.startsWith(prefix)));
-
-const without = (keys, denied) => keys.filter((key) => !denied.includes(key));
-
-export const DEFAULT_ROLE_TEMPLATES = Object.freeze([
-  {
-    key: 'owner',
-    name: 'Owner',
-    description: 'Workspace owner with unrestricted access.',
-    rank: 100,
-    isSystem: true,
-    isOwner: true,
-    permissions: ALL_PERMISSION_KEYS,
-  },
-  {
-    key: 'admin',
-    name: 'Administrator',
-    description: 'Company administrator without ownership transfer authority.',
-    rank: 90,
-    isSystem: true,
-    permissions: without(ALL_PERMISSION_KEYS, ['companies:delete']),
-  },
-  {
-    key: 'manager',
-    name: 'Manager',
-    description: 'Operational manager with member and master-data access.',
-    rank: 70,
-    isSystem: true,
-    permissions: [
-      'dashboard:read',
-      'settings:read',
-      'manufacturing:read',
-      'crm:read',
-      'warehouse:read',
-      ...byPrefix('items:', 'inventory:', 'warehouses:', 'parties:', 'procurement:', 'campaigns:', 'production:'),
-      'users:read',
-      'users:invite:read',
-      'users:invite:create',
-      'users:invite:resend',
-      'users:invite:revoke',
-      'reports:view',
-    ],
-  },
-  {
-    key: 'production_manager',
-    name: 'Production Manager',
-    description: 'Manufacturing, batch, item and inventory operations.',
-    rank: 60,
-    isSystem: true,
-    permissions: [
-      'dashboard:read',
-      'manufacturing:read',
-      'warehouse:read',
-      ...byPrefix('items:', 'inventory:', 'warehouses:', 'campaigns:', 'production:'),
-      'parties:read',
-      'procurement:read',
-      'procurement:create',
-      'procurement:update',
-      'procurement:submit',
-      'reports:view',
-    ],
-  },
-  {
-    key: 'store_operator',
-    name: 'Store Operator',
-    description: 'Warehouse and inventory operations.',
-    rank: 50,
-    isSystem: true,
-    permissions: [
-      'dashboard:read',
-      'warehouse:read',
-      'items:read',
-      ...byPrefix('inventory:', 'warehouses:'),
-      'parties:read',
-      'procurement:read',
-      'procurement:receive',
-      'procurement:return',
-    ],
-  },
-  {
-    key: 'accountant',
-    name: 'Accountant',
-    description: 'Business-partner, reporting and transaction access.',
-    rank: 50,
-    isSystem: true,
-    permissions: [
-      'dashboard:read',
-      'crm:read',
-      'items:read',
-      'inventory:read',
-      ...byPrefix('parties:'),
-      'salesorders:manage',
-      'procurement:read',
-      'procurement:invoice',
-      'procurement:approve',
-      'reports:view',
-      'transactions:approve',
-    ],
-  },
-  {
-    key: 'sales_marketing',
-    name: 'Sales & Marketing',
-    description: 'Submit confirmed customer orders and track their dispatch, without inventory or office controls.',
-    rank: 35,
-    isSystem: true,
-    permissions: ['salesorders:submit'],
-  },
-  {
-    key: 'employee',
-    name: 'Employee',
-    description: 'Standard operational access.',
-    rank: 30,
-    isSystem: true,
-    permissions: ['dashboard:read', 'items:read', 'inventory:read', 'parties:read', 'procurement:read'],
-  },
-  {
-    key: 'viewer',
-    name: 'Viewer',
-    description: 'Read-only workspace access.',
-    rank: 10,
-    isSystem: true,
-    permissions: ['dashboard:read', 'items:read', 'inventory:read', 'parties:read', 'procurement:read', 'reports:view'],
-  },
-]);
 
 export function normalizeRoleKey(value = '') {
   return String(value)

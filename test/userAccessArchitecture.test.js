@@ -5,7 +5,6 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   ALL_PERMISSION_KEYS,
-  DEFAULT_ROLE_TEMPLATES,
   normalizeRoleKey,
 } from '../config/permissionCatalog.js';
 import { canManageRole, permissionImplies } from '../services/accessControlService.js';
@@ -57,11 +56,13 @@ test('final inventory and manufacturing APIs are mounted exactly once', () => {
   assert.equal(source.match(/app\.use\('\/api\/manufacturing', manufacturingRoutes\)/g)?.length, 1);
 });
 
-test('default owner role is protected and receives the complete catalogue', () => {
-  const owner = DEFAULT_ROLE_TEMPLATES.find((role) => role.key === 'owner');
-  assert.equal(owner.isOwner, true);
-  assert.equal(owner.rank, 100);
-  assert.deepEqual([...owner.permissions].sort(), [...ALL_PERMISSION_KEYS].sort());
+test('only the protected owner is bootstrapped, and company roles are loaded from memberships', () => {
+  const service = fs.readFileSync(path.resolve(dirname, '../services/accessControlService.js'), 'utf8');
+  const catalog = fs.readFileSync(path.resolve(dirname, '../config/permissionCatalog.js'), 'utf8');
+  assert.doesNotMatch(catalog, /DEFAULT_ROLE_TEMPLATES/);
+  assert.match(service, /rank: 100, isSystem: true, isOwner: true/);
+  assert.match(service, /permissions: ALL_PERMISSION_KEYS/);
+  assert.match(service, /membership\?\.roleId/);
 });
 
 test('role authority prevents peer and owner escalation', () => {

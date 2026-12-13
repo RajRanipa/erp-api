@@ -136,11 +136,15 @@ async function paginatedList({
   query,
   dateField,
   select,
+  summaryOmit,
   populate = [],
 }) {
   const { page, limit, skip } = listOptions(query);
+  const fields = query.view === 'summary' && summaryOmit
+    ? select.split(' ').filter(field => field !== summaryOmit).join(' ')
+    : select;
   let rowsQuery = Model.find(filter)
-    .select(select)
+    .select(fields)
     .sort({ [dateField]: -1, _id: -1 })
     .skip(skip)
     .limit(limit)
@@ -346,6 +350,7 @@ export async function listPurchaseOrders(req, res) {
     query: req.query,
     dateField: 'orderDate',
     select: 'poNumber supplierId supplierSnapshot warehouseId orderDate expectedDeliveryDate currency totals status lines createdAt updatedAt',
+    summaryOmit: 'lines',
     populate: [supplierPopulate, warehousePopulate],
   });
   return sendSuccess(res, { data: result.rows, meta: result.meta });
@@ -445,6 +450,7 @@ export async function listGoodsReceipts(req, res) {
     query: req.query,
     dateField: 'receivedAt',
     select: 'grnNumber purchaseOrderId supplierId warehouseId receivedAt supplierInvoiceNo deliveryChallanNo lines status postedAt createdAt',
+    summaryOmit: 'lines',
     populate: [
       supplierPopulate,
       warehousePopulate,
@@ -556,6 +562,7 @@ export async function listPurchaseReturns(req, res) {
     query: req.query,
     dateField: 'returnDate',
     select: 'returnNumber purchaseOrderId goodsReceiptId supplierId warehouseId returnDate supplierCreditNoteNo lines status postedAt createdAt',
+    summaryOmit: 'lines',
     populate: [
       supplierPopulate,
       warehousePopulate,
@@ -661,6 +668,7 @@ export async function listPurchaseInvoices(req, res) {
     query: req.query,
     dateField: 'invoiceDate',
     select: 'invoiceNumber supplierInvoiceNumber purchaseOrderId supplierId invoiceDate dueDate currency totals matchStatus variances status createdAt',
+    summaryOmit: 'variances',
     populate: [
       supplierPopulate,
       { path: 'purchaseOrderId', select: 'poNumber status' },

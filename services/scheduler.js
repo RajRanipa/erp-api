@@ -1,38 +1,26 @@
 import cron from 'node-cron';
+import { DateTime } from 'luxon';
 import { fetchAndSendReport } from './productionReportService.js';
+import { companiesReceivingProductionReports } from './productionReportRecipients.js';
 
-// 2. Schedule the tasks using node-cron
+const timezone = 'Asia/Kolkata';
 export function startReportScheduler() {
-    console.log('✅ Report scheduler initialized');
-
-    cron.schedule('0 8 * * *', async () => {
-        console.log('8:00 AM Task');
+  if (process.env.ERP_REPORT_SCHEDULER_ENABLED === 'false') return;
+  const run = shift => async () => {
+    const date = DateTime.now().setZone(timezone).toISODate();
+    try {
+      for await (const companyId of companiesReceivingProductionReports()) {
         try {
-            await fetchAndSendReport('NIGHT');
+          await fetchAndSendReport(shift, companyId, { scheduled: true, date });
         } catch (error) {
-            console.error('❌ Report cron failed:', error);
+          console.error('[production-report:schedule-company]', { companyId: String(companyId), shift, errorType: error?.name });
         }
-    }, {
-        scheduled: true,
-        timezone: "Asia/Kolkata" // Adjust timezone as needed
-    });
-
-    cron.schedule('0 20 * * *', async () => {
-        console.log('8:00 PM Task');
-        try {
-            await fetchAndSendReport('DAY');
-        } catch (error) {
-            console.error('❌ Report cron failed:', error);
-        }
-    }, {
-        scheduled: true,
-        timezone: "Asia/Kolkata" // Adjust timezone as needed
-    });
-    console.log('⏰ Database Email Scheduler is now running...');
+      }
+    } catch (error) {
+      console.error('[production-report:schedule]', { shift, errorType: error?.name });
+    }
+  };
+  cron.schedule('0 8 * * *', run('NIGHT'), { timezone });
+  cron.schedule('0 20 * * *', run('DAY'), { timezone });
 }
-
-
-
-
-
 

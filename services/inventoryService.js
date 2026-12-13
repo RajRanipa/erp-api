@@ -6,6 +6,7 @@ import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemFamily from '../models/ItemFamily.js';
+import ItemClass from '../models/ItemClass.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import Warehouse from '../models/Warehouse.js';
@@ -34,6 +35,7 @@ const fail = (message, statusCode = 400, code = 'INVENTORY_ERROR', details = nul
 const normalizeOptional = value => String(value ?? '').trim() || null;
 const normalizeCode = value => String(value ?? '').trim().toUpperCase();
 const serialTracked = item => Boolean(item?.trackingPolicy?.serialTracked);
+const transactionContext = new WeakMap();
 
 export const shouldCreateTraceSerials = (item, sourceType, skipSerials = false) =>
   serialTracked(item)
@@ -103,12 +105,19 @@ async function loadContext(companyId, itemId, warehouseId, session, {
   objectId(companyId, 'companyId');
   objectId(itemId, 'itemId');
   objectId(warehouseId, 'warehouseId');
-  const item = checkedItem ?? await ItemMaster.findOne({
-    _id: itemId,
-    companyId,
-    status: 'active',
-    'capabilities.inventory': true,
-  }).session(session).lean();
+  const context = transactionContext.get(session);
+  const itemKey = `${companyId}:${itemId}`;
+  const warehouseKey = `${companyId}:${warehouseId}`;
+  let item = checkedItem ?? context?.items.get(itemKey);
+  if (!item) {
+    item = await ItemMaster.findOne({
+      _id: itemId,
+      companyId,
+      status: 'active',
+      'capabilities.inventory': true,
+    }).session(session).lean();
+    if (item) context?.items.set(itemKey, item);
+  }
   if (!item) {
     throw fail(
       'Active inventory-enabled Item Master was not found',
@@ -116,10 +125,11 @@ async function loadContext(companyId, itemId, warehouseId, session, {
       'INVENTORY_ITEM_NOT_FOUND',
     );
   }
-  if (!warehouseVerified && !await Warehouse.exists({
-    _id: warehouseId, companyId, status: 'active',
-  }).session(session)) {
-    throw fail('Active Warehouse was not found', 404, 'WAREHOUSE_NOT_FOUND');
+  if (!warehouseVerified && !context?.warehouses.has(warehouseKey)) {
+    if (!await Warehouse.exists({ _id: warehouseId, companyId, status: 'active' }).session(session)) {
+      throw fail('Active Warehouse was not found', 404, 'WAREHOUSE_NOT_FOUND');
+    }
+    context?.warehouses.add(warehouseKey);
   }
   return item;
 }
@@ -144,6 +154,8 @@ export async function runTransaction(work, timings) {
     try {
       await session.withTransaction(async () => {
         resetInventoryTransactionAlerts(session);
+        // withTransaction may rerun this callback with a new database snapshot.
+        transactionContext.set(session, { items: new Map(), warehouses: new Set() });
         output = await work(session);
       });
       const alertsStartedAt = performance.now();
@@ -163,6 +175,7 @@ export async function runTransaction(work, timings) {
       throw error;
     }
   } finally {
+    transactionContext.delete(session);
     await session.endSession();
   }
 }
@@ -227,8 +240,8 @@ async function applyBalance({
   return balance;
 }
 
-async function addAccountingValue(companyId, itemId, quantity, value, session) {
-  let balance = await InventoryCostBalance.findOne({ companyId, itemId }).session(session);
+async function addAccountingValue(companyId, itemId, quantity, value, session, checkedBalance) {
+  let balance = checkedBalance ?? await InventoryCostBalance.findOne({ companyId, itemId }).session(session);
   if (!balance) {
     balance = new InventoryCostBalance({
       companyId,
@@ -254,16 +267,16 @@ async function addAccountingValue(companyId, itemId, quantity, value, session) {
   return balance;
 }
 
-async function currentAverageCost(companyId, item, quantity, session, context = {}) {
+async function checkAccountingStock(companyId, item, quantity, session, context = {}) {
   const itemId = item._id;
-  const balance = await InventoryCostBalance.findOne({ companyId, itemId }).session(session).lean();
+  const balance = await InventoryCostBalance.findOne({ companyId, itemId }).session(session);
   if (!balance || balance.quantity + EPSILON < quantity) {
     queueInsufficientAccountingStockAlert(session, {
       companyId,
       item,
       itemId,
       requestedQuantity: quantity,
-      balance,
+      balance: balance?.toObject() ?? null,
       context,
     });
     throw fail(
@@ -279,7 +292,7 @@ async function currentAverageCost(companyId, item, quantity, session, context = 
       },
     );
   }
-  return Number(balance.movingAverageCost || 0);
+  return balance;
 }
 
 function receiptCatchQuantity(item, input, quantity) {
@@ -496,19 +509,20 @@ async function receiptLine(
     warehouseId: input.warehouseId,
     lotNo,
   }).session(session);
-  if (lot && (
-    lot.qualityStatus !== qualityStatus
-    || lot.processStatus !== processStatus
-    || normalizeOptional(lot.bin) !== bin
-    || Math.abs(lot.unitCost - unitCost) > 0.0001
-    || (preservePacking && normalizeOptional(lot.packingKey) !== normalizeOptional(input.packingKey))
-    || (lot.campaignId && input.campaignId
-      && String(lot.campaignId) !== String(input.campaignId))
-  )) {
-    throw fail(
+  if (lot) {
+    const differences = [
+      lot.qualityStatus !== qualityStatus && 'quality',
+      lot.processStatus !== processStatus && 'process status',
+      normalizeOptional(lot.bin) !== bin && 'bin',
+      Math.abs(lot.unitCost - unitCost) > 0.0001 && 'unit cost',
+      preservePacking && normalizeOptional(lot.packingKey) !== normalizeOptional(input.packingKey) && 'packing',
+      lot.campaignId && input.campaignId && String(lot.campaignId) !== String(input.campaignId) && 'campaign',
+    ].filter(Boolean);
+    if (differences.length) throw fail(
       'An existing lot cannot be reused with different location, quality or cost',
       409,
       'LOT_IDENTITY_CONFLICT',
+      { differingFields: differences },
     );
   }
   if (!lot) {
@@ -641,61 +655,82 @@ async function allocateIssueLots(companyId, item, input, quantity, session) {
       ? null
       : normalizeCode(input.packingKey);
   }
-  const lots = await InventoryLot.find(filter)
+  const lots = InventoryLot.find(filter)
     .sort({ receivedAt: 1, _id: 1 })
-    .session(session);
+    .select('onHandQuantity onHandCatchQuantity remainingValue bin qualityStatus processStatus lotNo unitCost')
+    .session(session)
+    .cursor({ batchSize: 32 });
   let remaining = quantity;
   const allocations = [];
-  for (const lot of lots) {
-    if (remaining <= EPSILON) break;
-    const allocated = roundQuantity(Math.min(lot.onHandQuantity, remaining));
-    const ratio = lot.onHandQuantity > 0 ? allocated / lot.onHandQuantity : 0;
-    const catchQuantity = lot.onHandCatchQuantity === null
-      ? null
-      : roundQuantity(lot.onHandCatchQuantity * ratio);
-    const physicalValue = roundMoney(lot.remainingValue * ratio);
-    const updated = await InventoryLot.findOneAndUpdate(
-      { _id: lot._id, onHandQuantity: { $gte: allocated } },
-      {
-        $inc: {
-          onHandQuantity: -allocated,
-          remainingValue: -physicalValue,
-          ...(catchQuantity === null ? {} : { onHandCatchQuantity: -catchQuantity }),
+  let allocationError;
+  try {
+    while (remaining > EPSILON) {
+      const lot = await lots.next();
+      if (!lot) break;
+      const allocated = roundQuantity(Math.min(lot.onHandQuantity, remaining));
+      const ratio = lot.onHandQuantity > 0 ? allocated / lot.onHandQuantity : 0;
+      const catchQuantity = lot.onHandCatchQuantity === null
+        ? null
+        : roundQuantity(lot.onHandCatchQuantity * ratio);
+      const physicalValue = roundMoney(lot.remainingValue * ratio);
+      const closesLot = lot.onHandQuantity - allocated <= EPSILON;
+      const updated = await InventoryLot.updateOne(
+        { _id: lot._id, onHandQuantity: closesLot ? lot.onHandQuantity : { $gte: allocated } },
+        closesLot ? {
+          $set: {
+            onHandQuantity: 0,
+            remainingValue: 0,
+            status: 'CLOSED',
+            ...(catchQuantity === null ? {} : { onHandCatchQuantity: 0 }),
+          },
+          // A completed lot previously incremented the optimistic version in
+          // save(). Keep it for other workflows that update a loaded lot.
+          $inc: { __v: 1 },
+        } : {
+          $inc: {
+            onHandQuantity: -allocated,
+            remainingValue: -physicalValue,
+            ...(catchQuantity === null ? {} : { onHandCatchQuantity: -catchQuantity }),
+          },
         },
-      },
-      { new: true, session, runValidators: true },
-    );
-    if (!updated) throw fail('Stock changed while allocating FIFO lots', 409, 'STOCK_CONFLICT');
-    if (updated.onHandQuantity <= EPSILON) {
-      updated.onHandQuantity = 0;
-      updated.remainingValue = 0;
-      if (updated.onHandCatchQuantity !== null) updated.onHandCatchQuantity = 0;
-      updated.status = 'CLOSED';
-      await updated.save({ session });
+        { session, runValidators: true },
+      );
+      if (!updated.matchedCount) throw fail('Stock changed while allocating FIFO lots', 409, 'STOCK_CONFLICT');
+      await applyBalance({
+        companyId,
+        item,
+        warehouseId: input.warehouseId,
+        bin: lot.bin,
+        lot,
+        qualityStatus: lot.qualityStatus,
+        processStatus: lot.processStatus,
+        quantityDelta: -allocated,
+        catchDelta: catchQuantity === null ? null : -catchQuantity,
+        session,
+      });
+      allocations.push({
+        lotId: lot._id,
+        lotNo: lot.lotNo,
+        qualityStatus: lot.qualityStatus,
+        processStatus: lot.processStatus,
+        quantity: allocated,
+        catchQuantity,
+        unitCost: lot.unitCost,
+        value: physicalValue,
+      });
+      remaining = roundQuantity(remaining - allocated);
     }
-    await applyBalance({
-      companyId,
-      item,
-      warehouseId: input.warehouseId,
-      bin: lot.bin,
-      lot,
-      qualityStatus: lot.qualityStatus,
-      processStatus: lot.processStatus,
-      quantityDelta: -allocated,
-      catchDelta: catchQuantity === null ? null : -catchQuantity,
-      session,
-    });
-    allocations.push({
-      lotId: lot._id,
-      lotNo: lot.lotNo,
-      qualityStatus: lot.qualityStatus,
-      processStatus: lot.processStatus,
-      quantity: allocated,
-      catchQuantity,
-      unitCost: lot.unitCost,
-      value: physicalValue,
-    });
-    remaining = roundQuantity(remaining - allocated);
+  } catch (error) {
+    allocationError = error;
+    throw error;
+  } finally {
+    try {
+      await lots.close();
+    } catch (error) {
+      // Cursor cleanup must not hide validation errors or an original
+      // transient DB error the driver can use to retry the transaction.
+      if (!allocationError) throw error;
+    }
   }
   if (remaining > EPSILON) {
     throw fail('Insufficient FIFO lot stock', 409, 'INSUFFICIENT_STOCK', {
@@ -710,17 +745,18 @@ async function issueLine(
   companyId,
   input,
   session,
-  { updateAccounting = true } = {},
+  { updateAccounting = true, checkedContext } = {},
 ) {
-  const item = await loadContext(companyId, input.itemId, input.warehouseId, session);
+  const item = await loadContext(companyId, input.itemId, input.warehouseId, session, checkedContext);
   const quantity = positive(input.quantity, 'quantity');
   enforceWholeUnit(item, quantity);
-  const accountingUnitCost = await currentAverageCost(companyId, item, quantity, session, {
+  const balance = await checkAccountingStock(companyId, item, quantity, session, {
     warehouseId: input.warehouseId,
     operation: normalizeCode(input.referenceType) || 'INVENTORY_ISSUE',
     referenceType: input.referenceType,
     referenceId: input.referenceId,
   });
+  const accountingUnitCost = Number(balance.movingAverageCost || 0);
   const value = roundMoney(quantity * accountingUnitCost);
   const allocations = await allocateIssueLots(companyId, item, input, quantity, session);
   const catchQuantity = allocations.some(allocation => allocation.catchQuantity !== null)
@@ -730,7 +766,8 @@ async function issueLine(
     ))
     : null;
   if (updateAccounting) {
-    await addAccountingValue(companyId, item._id, -quantity, -value, session);
+    // Lot and operational balance updates above don't touch the accounting row.
+    await addAccountingValue(companyId, item._id, -quantity, -value, session, balance);
   }
   const allocatedProcesses = [...new Set(allocations.map(row => row.processStatus))];
   return {
@@ -944,6 +981,37 @@ export const eligibleGatewayPlasticBagItems = (items = []) => items.filter(item 
   && item?.capabilities?.consumable
   && normalizeCode(item?.baseUom) === 'NOS');
 
+async function findGatewayPlasticBags(company, session) {
+  const companyId = new mongoose.Types.ObjectId(String(company));
+  // Start with the indexed company + family code. Only two matching items are
+  // needed: one is usable, while two (or more) are ambiguous.
+  const [family] = await ItemFamily.aggregate([
+    { $match: { companyId, code: 'PLASTIC_BAG' } },
+    { $lookup: {
+      from: ItemMaster.collection.name,
+      localField: '_id',
+      foreignField: 'familyId',
+      pipeline: [
+        { $match: { companyId, status: 'active', baseUom: 'nos',
+          'capabilities.inventory': true, 'capabilities.consumable': true } },
+        { $lookup: {
+          from: ItemClass.collection.name,
+          localField: 'itemClassId',
+          foreignField: '_id',
+          pipeline: [{ $match: { companyId, code: 'PACKAGING' } }, { $project: { _id: 1 } }],
+          as: 'eligibleClass',
+        } },
+        { $match: { 'eligibleClass.0': { $exists: true } } },
+        { $limit: 2 },
+        { $unset: 'eligibleClass' },
+      ],
+      as: 'items',
+    } },
+    { $project: { items: 1 } },
+  ]).session(session);
+  return family?.items ?? [];
+}
+
 export async function postGatewayPackedBlanketReceipt(companyId, actorId, input = {}, timings) {
   const result = await idempotentPost(companyId, input.idempotencyKey, async session => {
     const blanket = await ItemMaster.findOne({
@@ -968,7 +1036,7 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
       status: 'ACTIVE',
     }).populate({
       path: 'components.itemId',
-      select: 'sku name baseUom status capabilities familyId itemClassId',
+      select: 'sku name baseUom catchUom status capabilities familyId itemClassId companyId',
       populate: [
         { path: 'familyId', select: 'code' },
         { path: 'itemClassId', select: 'code' },
@@ -976,6 +1044,7 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
     }).session(session).lean();
     const manufacturedAt = validDateOrNull(input.manufacturedAt, 'manufacturedAt') || new Date();
     let normalizedComponents;
+    const checkedItems = new Map();
     if (recipe) {
       if (
         (recipe.effectiveFrom && manufacturedAt < new Date(recipe.effectiveFrom))
@@ -1024,6 +1093,9 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
       for (const component of plasticComponents) {
         const itemId = String(component.itemId._id);
         const perRoll = Number(component.quantity) / Number(recipe.basisQuantity);
+        if (String(component.itemId.companyId) === String(companyId)) {
+          checkedItems.set(itemId, component.itemId);
+        }
         grouped.set(itemId, {
           quantity: roundQuantity((grouped.get(itemId)?.quantity || 0) + perRoll),
           item: component.itemId,
@@ -1037,18 +1109,7 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
         }))
         .sort((left, right) => String(left.itemId).localeCompare(String(right.itemId)));
     } else {
-      const fallbackItems = await ItemMaster.find({
-        companyId,
-        status: 'active',
-        baseUom: 'nos',
-        'capabilities.inventory': true,
-        'capabilities.consumable': true,
-      })
-        .populate('familyId', 'code')
-        .populate('itemClassId', 'code')
-        .session(session)
-        .lean();
-      const eligibleItems = eligibleGatewayPlasticBagItems(fallbackItems);
+      const eligibleItems = await findGatewayPlasticBags(companyId, session);
       if (!eligibleItems.length) {
         throw fail(
           'Create one active inventory-enabled PLASTIC_BAG Item in nos before gateway stock can post',
@@ -1068,6 +1129,7 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
         quantity: 1,
         uom: eligibleItems[0].baseUom,
       }];
+      checkedItems.set(String(eligibleItems[0]._id), eligibleItems[0]);
     }
     const packingLabel = 'Plastic Bag';
     const packingKey = `PACK-${crypto.createHash('sha256')
@@ -1081,7 +1143,7 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
         warehouseId: input.packagingWarehouseId || input.warehouseId,
         quantity: roundQuantity(component.quantity * quantity),
         qualityStatus: 'AVAILABLE',
-      }, session));
+      }, session, { checkedContext: { item: checkedItems.get(String(component.itemId)) } }));
     }
     const packagingValue = roundMoney(entries.reduce(
       (total, entry) => total + Number(entry.value || 0),
@@ -1573,18 +1635,36 @@ export async function listStock(companyId, query = {}) {
   if (query.warehouseId) filter.warehouseId = query.warehouseId;
   if (query.qualityStatus) filter.qualityStatus = normalizeCode(query.qualityStatus);
   if (query.positiveOnly !== 'false') filter.onHand = { $gt: 0 };
-  const rows = await InventoryBalance.find(filter)
-    .populate({
+  if (query.view === 'packing-options') {
+    const rows = await InventoryBalance.find(filter)
+      .select('itemId warehouseId lotId baseUom available')
+      .populate('itemId warehouseId', '_id')
+      .populate('lotId', 'packingLabel packingKey')
+      .sort({ updatedAt: -1, _id: -1 })
+      .limit(limit)
+      .lean();
+    return rows.map(row => ({ ...row, available: roundQuantity(row.available) }));
+  }
+  const request = InventoryBalance.find(filter).populate('warehouseId', 'code name');
+  if (query.view === 'control') {
+    // The stock dashboard needs specifications and the reject-action lot ID,
+    // but not valuation, packaging-component details, or extra relations.
+    request.select('itemId warehouseId lotId bin qualityStatus processStatus onHand available reserved baseUom catchOnHand catchUom')
+      .populate('itemId', 'sku name attributes')
+      .populate('lotId', 'lotNo packingLabel');
+  } else {
+    request.populate({
       path: 'itemId',
       select: 'sku name attributes baseUom catchUom familyId itemClassId',
       populate: { path: 'familyId', select: 'code name' },
     })
-    .populate('warehouseId', 'code name')
     .populate({
       path: 'lotId',
       select: 'lotNo receivedAt expiresAt unitCost supplierLotNo packingLabel packingKey packagingComponents',
       populate: { path: 'packagingComponents.itemId', select: 'sku name baseUom' },
-    })
+    });
+  }
+  const rows = await request
     .sort({ updatedAt: -1, _id: -1 })
     .limit(limit)
     .lean();
@@ -1739,7 +1819,19 @@ export async function listSerials(companyId, query = {}) {
   ]);
   if (itemId !== undefined) filter.itemId = itemId;
   if (lotId !== undefined) filter.lotId = lotId;
-  return InventorySerial.find(filter)
+  const request = InventorySerial.find(filter)
+    .sort({ createdAt: 1, _id: 1 })
+    .limit(limit)
+    .lean();
+  if (query.view === 'registry') {
+    // Keep everything the registry uses to filter, display, or reprint a
+    // label. The existing full list and serial detail remain unchanged.
+    return request.select('serialNo itemId lotId campaignId qualityStatus catchQuantity catchUom manufacturedAt createdAt traceSnapshot')
+      .populate('itemId', 'sku name')
+      .populate('campaignId', 'name')
+      .populate('lotId', 'lotNo qualityStatus');
+  }
+  return request
     .populate('itemId', 'sku name attributes baseUom catchUom')
     .populate('warehouseId', 'code name')
     .populate('campaignId', 'name startDate endDate status')
@@ -1747,10 +1839,7 @@ export async function listSerials(companyId, query = {}) {
       path: 'lotId',
       select: 'lotNo processStatus qualityStatus packingLabel packingKey packagingComponents manufacturedAt campaignId',
       populate: { path: 'packagingComponents.itemId', select: 'sku name baseUom' },
-    })
-    .sort({ createdAt: 1, _id: 1 })
-    .limit(limit)
-    .lean();
+    });
 }
 
 export async function inventorySerialDetails(companyId, serialNo) {
