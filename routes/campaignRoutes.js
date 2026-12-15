@@ -14,6 +14,9 @@ import {
   campaignProductionReport,
   campaignProductionRecords,
 } from '../controllers/campaignController.js';
+import {
+  getOperations, listOperationItems, putPlan, postOperationEntry, voidOperationEntry, includeOperationEntry,
+} from '../controllers/campaignOperationsController.js';
 import auth, { roleAuth } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -36,6 +39,22 @@ router.get(
   '/:id/production-records',
   roleAuth('campaigns:read', 'production:read'),
   campaignProductionRecords,
+);
+
+const readOperations = ['campaigns:read', 'production:read'];
+router.get('/:id/operations', roleAuth(...readOperations), getOperations);
+router.get('/:id/operations/items', roleAuth(...readOperations), listOperationItems);
+router.put('/:id/operations/plan', roleAuth(...readOperations, 'campaigns:update'), putPlan);
+router.post('/:id/operations/entries', roleAuth(...readOperations, 'production:create'), postOperationEntry);
+router.patch(
+  '/:id/operations/entries/:entryId/void',
+  roleAuth(...readOperations, 'campaigns:update'),
+  voidOperationEntry,
+);
+router.patch(
+  '/:id/operations/entries/:entryId/include',
+  roleAuth(...readOperations, 'campaigns:update'),
+  includeOperationEntry,
 );
 
 // GET /api/campaigns/:id

@@ -7,7 +7,7 @@ const collections = Object.freeze([
   'itemmasters', 'manufacturingrecipes', 'productionorders',
   'inventorybalances', 'inventorycostbalances', 'inventorylots',
   'inventoryserials', 'inventorytransactions', 'productionblanketrolls',
-  'gatewayingestbatches', 'campaigns', 'goodsreceipts', 'purchaseorders',
+  'gatewayingestbatches', 'campaigns', 'campaignoperationentries', 'furnacefeeds', 'goodsreceipts', 'purchaseorders',
   'purchaseinvoices', 'purchasereturns', 'documentsequences',
   'salesorders', 'dispatchorders', 'dispatchserialclaims',
   'mobilepushevents', 'operationsalerts',

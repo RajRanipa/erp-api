@@ -4,6 +4,7 @@ import ItemAttributeDefinition from '../models/ItemAttributeDefinition.js';
 import ItemClass from '../models/ItemClass.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster, { ITEM_MASTER_STATUSES } from '../models/ItemMaster.js';
+import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import InventoryBalance from '../models/InventoryBalance.js';
 import InventoryCostBalance from '../models/InventoryCostBalance.js';
 import InventoryLot from '../models/InventoryLot.js';
@@ -19,6 +20,7 @@ import {
 } from './finishedGoodsSku.js';
 
 const EDITABLE_STATUSES = new Set(['draft', 'returned']);
+const DIMENSION_CODES = new Set(['length', 'width', 'thickness']);
 const STATUS_TRANSITIONS = Object.freeze({
   draft: ['in_review', 'archived'],
   in_review: ['approved', 'returned', 'archived'],
@@ -86,6 +88,47 @@ const valueFromInput = (values, code) => {
   }
   return values?.[code] ?? null;
 };
+
+const isDimensionDefinition = definition => definition.dataType === 'number' && DIMENSION_CODES.has(definition.code);
+
+function attributeValidation(definition) {
+  if (!isDimensionDefinition(definition)) return definition.validation;
+  const validation = definition.validation || {};
+  return { ...validation, min: Math.max(1, Math.ceil(validation.min ?? 1)), precision: 0 };
+}
+
+function dimensionNumber(rawValue) {
+  if (typeof rawValue === 'number') return rawValue;
+  if (typeof rawValue !== 'string') return NaN;
+  const text = rawValue.trim();
+  return /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/i.test(text) ? Number(text) : NaN;
+}
+
+function hasWholeDimension(rawValue, value) {
+  if (!Number.isSafeInteger(value) || value < 1) return false;
+  if (typeof rawValue !== 'string') return true;
+
+  // Check the input digits as well so Number() cannot round a fractional string into a whole value.
+  const [mantissa, exponent = '0'] = rawValue.trim().toLowerCase().split('e');
+  const [whole, fraction = ''] = mantissa.replace(/^[-+]/, '').split('.');
+  const decimalPlaces = fraction.length - Number(exponent);
+  return decimalPlaces <= 0 || !/[1-9]/.test((whole + fraction).slice(-decimalPlaces));
+}
+
+function normalizeDimension(definition, rawValue, structuredSku, saved) {
+  const value = dimensionNumber(rawValue);
+  const previous = saved?.valueNumber ?? dimensionNumber(saved?.normalizedValue);
+  if (value > 0 && Number.isFinite(value) && !Number.isInteger(value) && value === previous) {
+    // Preserve an unchanged legacy dimension and its identity when editing other fields.
+    return { valueNumber: value, normalizedValue: saved.normalizedValue, displayValue: saved.displayValue };
+  }
+  if (!hasWholeDimension(rawValue, value)) {
+    throw fail(`${definition.label} must be a whole millimetre value of 1 or more.`, 400,
+      structuredSku ? 'INVALID_FINISHED_GOOD_SKU_SPEC' : 'INVALID_ATTRIBUTE', { field: definition.code });
+  }
+  if (structuredSku) validateFinishedGoodsSkuNumber(definition.code, value);
+  return normalizeTypedValue({ ...definition, validation: attributeValidation(definition) }, value);
+}
 
 function normalizeTypedValue(definition, rawValue) {
   const { dataType, validation = {} } = definition;
@@ -212,7 +255,7 @@ async function loadFamily(companyId, familyId) {
   return family;
 }
 
-export function normalizeItemAttributes(family, suppliedValues = {}) {
+export function normalizeItemAttributes(family, suppliedValues = {}, savedDimensions = new Map()) {
   const attributes = [];
   const identity = [];
   const structuredSku = usesFinishedGoodsSku(family);
@@ -237,7 +280,9 @@ export function normalizeItemAttributes(family, suppliedValues = {}) {
     const rawValue = valueFromInput(suppliedValues, definition.code) ?? rule.defaultValue;
     const specified = rawValue !== null && rawValue !== undefined && rawValue !== '';
     let typed;
-    if (structuredSku && specified && definition.code === 'classification_temperature' && definition.dataType === 'select') {
+    if (specified && isDimensionDefinition(definition)) {
+      typed = normalizeDimension(definition, rawValue, structuredSku, savedDimensions.get(definition.code));
+    } else if (structuredSku && specified && definition.code === 'classification_temperature' && definition.dataType === 'select') {
       const temperature = String(finishedGoodsTemperature(rawValue));
       typed = { valueString: temperature, normalizedValue: temperature, displayValue: `${temperature} °C` };
     } else {
@@ -367,7 +412,7 @@ function formSchemaFromSetup({ familiesById, attributesById }, familyId) {
           referenceModel: definition.referenceModel,
           referenceFamilyCode: definition.referenceFamilyCode,
           allowedValues: definition.allowedValues,
-          validation: definition.validation,
+          validation: attributeValidation(definition),
           required: rule.required,
           identity: rule.identity,
           searchable: rule.searchable,
@@ -454,7 +499,11 @@ export async function updateItemMaster(companyId, itemId, actorId, input = {}) {
         ?? attribute.valueString,
     ])
   );
-  const { attributes, fingerprint } = normalizeItemAttributes(family, suppliedAttributes);
+  const savedDimensions = String(family._id) === String(item.familyId)
+    ? new Map(item.attributes.filter(attribute => DIMENSION_CODES.has(attribute.code))
+      .map(attribute => [attribute.code, attribute]))
+    : undefined;
+  const { attributes, fingerprint } = normalizeItemAttributes(family, suppliedAttributes, savedDimensions);
   const name = input.name === undefined ? item.name : formatDisplayName(normalizeWhitespace(input.name));
   if (!name) throw fail('Item name is required', 400, 'ITEM_NAME_REQUIRED');
   const sku = itemSku(family, attributes, fingerprint, input.sku, item);
@@ -594,7 +643,7 @@ const deletionDependencyChecks = Object.freeze([
   },
   {
     code: 'MANUFACTURING_RECIPES',
-    label: 'Manufacturing recipes or BOMs',
+    label: 'Bills of Materials (BOMs)',
     count: (companyId, itemId) => ManufacturingRecipe.countDocuments({
       companyId,
       $or: [
@@ -614,6 +663,13 @@ const deletionDependencyChecks = Object.freeze([
         { outputItemId: itemId },
         { 'materials.itemId': itemId },
       ],
+    }),
+  },
+  {
+    code: 'MIXING_BATCHES',
+    label: 'Mixing batches',
+    count: (companyId, itemId) => CampaignOperationEntry.countDocuments({
+      companyId, type: 'MIX', 'materials.itemId': itemId,
     }),
   },
 ]);
@@ -830,11 +886,14 @@ async function itemSetupContext(companyId) {
   }
 
   const promise = (async () => {
-    const [classes, rawFamilies, attributes] = await Promise.all([
+    const [classes, rawFamilies, rawAttributes] = await Promise.all([
       ItemClass.find({ companyId, status: 'active' }).sort({ name: 1 }).lean(),
       ItemFamily.find({ companyId, status: { $ne: 'archived' } }).sort({ name: 1 }).lean(),
       ItemAttributeDefinition.find({ companyId, status: 'active' }).sort({ label: 1 }).lean(),
     ]);
+    const attributes = rawAttributes.map(definition => isDimensionDefinition(definition)
+      ? { ...definition, validation: attributeValidation(definition) }
+      : definition);
     const classesById = new Map(classes.map(itemClass => [String(itemClass._id), itemClass]));
     const families = rawFamilies.map(family => ({
       ...family,

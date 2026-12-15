@@ -1,0 +1,546 @@
+import { createHash } from 'node:crypto';
+import mongoose from 'mongoose';
+import { DateTime } from 'luxon';
+import Campaign from '../models/Campaign.js';
+import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
+import ItemFamily from '../models/ItemFamily.js';
+import ItemMaster from '../models/ItemMaster.js';
+import { AppError } from '../utils/errorHandler.js';
+import { FACTORY_TIME_ZONE, factoryOccurrence, factoryOccurrenceFromDate } from '../utils/factoryDate.js';
+import { stockItemSearchFilter } from './itemMasterService.js';
+import {
+  buildCampaignOperationsSummary, buildCampaignTimelineSummary,
+} from './campaignOperationsSummary.js';
+
+const ENTRY_TYPES = ['MIX', 'METER', 'GRADE', 'PAUSE', 'RESUME', 'OUTPUT'];
+const GRADES = ['1260', 'INTERMEDIATE', '1425'];
+const MIX_FAMILIES = ['ALUMINA', 'SILICA', 'ZIRCONIA', 'SHORTS'];
+const OUTPUT_FAMILIES = ['BLANKET', 'BULK', 'ET', 'MODULE_STRIP'];
+const FINISHED_FAMILIES = ['BLANKET', 'BULK', 'BOARD', 'MODULE'];
+const COUNTED_UNITS = ['roll', 'rolls', 'bag', 'bags', 'nos', 'pieces', 'piece', 'pcs', 'pc', 'box'];
+const NORMAL_PRIORITY = 2;
+const PRIORITIES = [1, NORMAL_PRIORITY, 3];
+
+const fail = (message, code, statusCode = 400) => new AppError(message, { code, statusCode });
+const string = value => typeof value === 'string' ? value.trim() : '';
+const idOf = value => String(value?._id ?? value ?? '');
+const objectId = (value, label) => {
+  if (!mongoose.isObjectIdOrHexString(value)) throw fail(`Invalid ${label}`, 'INVALID_CAMPAIGN_OPERATIONS_ID');
+  return new mongoose.Types.ObjectId(value);
+};
+const round = value => Math.round(value * 1e6) / 1e6;
+
+function number(value, label, { zero = false, whole = false } = {}) {
+  const parsed = typeof value === 'number' ? value : NaN;
+  const scaled = round(parsed);
+  if (!Number.isFinite(scaled) || (zero ? scaled < 0 : scaled <= 0)
+    || (whole && !Number.isSafeInteger(parsed))) {
+    throw fail(`${label} must be ${whole ? 'a whole number' : 'a number'} ${zero ? 'at least zero' : 'greater than zero'}`,
+      'INVALID_CAMPAIGN_OPERATIONS_QUANTITY');
+  }
+  return scaled;
+}
+
+function text(value, label, max, required = false) {
+  const trimmed = string(value);
+  if ((required && !trimmed) || trimmed.length > max) {
+    throw fail(`${label} ${required ? 'is required and ' : ''}must be at most ${max} characters`,
+      'INVALID_CAMPAIGN_OPERATIONS_TEXT');
+  }
+  return trimmed;
+}
+
+function choose(value, choices, label) {
+  if (!choices.includes(value)) throw fail(`Select a valid ${label}`, 'INVALID_CAMPAIGN_OPERATIONS_TYPE');
+  return value;
+}
+
+async function getCampaign(companyId, campaignId) {
+  const campaign = await Campaign.findOne({ _id: campaignId, companyId }).lean();
+  if (!campaign) throw fail('Campaign not found', 'CAMPAIGN_NOT_FOUND', 404);
+  return campaign;
+}
+
+function itemOption(item, withSpecs) {
+  const type = item.familyId?.code ?? '';
+  const grade = item.attributes?.find(attribute => attribute.code === 'classification_temperature')?.normalizedValue ?? null;
+  const option = { _id: item._id, itemId: item._id, sku: item.sku, name: mixingMaterialName(item.name, type), uom: item.baseUom, type, grade };
+  if (withSpecs) {
+    option.baseUom = item.baseUom;
+    option.familyId = type === 'SHORTS' ? { ...item.familyId, name: mixingMaterialName(item.familyId.name, type) } : item.familyId;
+    option.attributes = (item.attributes ?? []).map(row => ({
+      code: row.code,
+      normalizedValue: row.normalizedValue,
+      displayValue: row.displayValue,
+      unit: row.unit,
+      valueString: row.valueString,
+      valueNumber: row.valueNumber,
+      valueBoolean: row.valueBoolean,
+      valueDate: row.valueDate,
+      valueRef: row.valueRef,
+    }));
+  }
+  return option;
+}
+
+export function mixingMaterialName(name, family) {
+  return family === 'SHORTS' ? name?.replace(/\bshorts?\b/gi, 'Shots') : name;
+}
+
+function itemSelection(filter, withSpecs) {
+  return ItemMaster.find(filter).select('sku name baseUom familyId attributes')
+    .populate('familyId', withSpecs ? 'code name' : 'code').lean();
+}
+
+async function findItems(companyId, families, { ids, search, alternateSearch, limit = 50, withSpecs = false, uom } = {}) {
+  const familyRows = await ItemFamily.find({ companyId, code: { $in: families }, status: 'active' })
+    .select('_id').lean();
+  const filter = {
+    companyId,
+    status: 'active',
+    familyId: { $in: familyRows.map(row => row._id) },
+    'capabilities.inventory': true,
+  };
+  if (ids) filter._id = { $in: ids };
+  if (uom) filter.baseUom = uom;
+  if (search) {
+    const match = stockItemSearchFilter(search);
+    Object.assign(filter, alternateSearch && alternateSearch !== search
+      ? { $or: [match, stockItemSearchFilter(alternateSearch)] }
+      : match);
+  }
+  const query = itemSelection(filter, withSpecs).sort({ name: 1, sku: 1 });
+  if (!ids) query.limit(limit);
+  return (await query).map(item => itemOption(item, withSpecs));
+}
+
+function targetSnapshot(item, quantity, priority) {
+  const { itemId, sku, name, uom, type, familyId, attributes } = item;
+  return { itemId, sku, name, uom, type, quantity, priority, familyId, attributes };
+}
+
+function targetPriority(value) {
+  if (value === undefined) return NORMAL_PRIORITY;
+  if (!PRIORITIES.includes(value)) {
+    throw fail('Choose priority 1 (First), 2 (Normal) or 3 (Later)', 'INVALID_CAMPAIGN_TARGET_PRIORITY');
+  }
+  return value;
+}
+
+function comparePriorities(left, right) {
+  return left.priority - right.priority;
+}
+
+async function planHistoryWithItemSpecs(companyId, history) {
+  // Plans created before specifications were saved can still use the picker.
+  // Use current item data only for fields that the revision never recorded.
+  const ids = new Set(history.flatMap(revision => (revision.targets ?? [])
+    .filter(target => !Array.isArray(target.attributes) || !target.familyId)
+    .map(target => idOf(target.itemId))
+    .filter(id => mongoose.isObjectIdOrHexString(id))));
+  const items = ids.size
+    ? await itemSelection({ companyId, _id: { $in: [...ids] } }, true)
+    : [];
+  const byId = new Map(items.map(item => [idOf(item), itemOption(item, true)]));
+  return history.map(revision => ({
+    ...revision,
+    targets: (revision.targets ?? []).map(target => {
+      const item = byId.get(idOf(target.itemId));
+      return {
+        ...target,
+        baseUom: target.uom,
+        type: target.type || item?.type,
+        attributes: target.attributes ?? item?.attributes ?? [],
+        familyId: target.familyId ?? item?.familyId ?? null,
+        priority: target.priority ?? NORMAL_PRIORITY,
+      };
+    }).sort(comparePriorities),
+  }));
+}
+
+export async function getCampaignOperationItems(companyId, id, query = {}) {
+  const campaignId = objectId(id, 'Campaign identifier');
+  await getCampaign(companyId, campaignId);
+  const kind = choose(query.kind ?? 'OUTPUT', ['OUTPUT', 'MIX', 'OPERATOR_OUTPUT'], 'item group');
+  if (kind === 'MIX') return findMixingMaterialItems(companyId, query);
+  const families = kind === 'OUTPUT' ? FINISHED_FAMILIES : OUTPUT_FAMILIES;
+  const search = text(query.search, 'Search', 100);
+  return findItems(companyId, families, { search, withSpecs: kind === 'OUTPUT' });
+}
+
+export function findMixingMaterialItems(company, query = {}) {
+  const companyId = objectId(company, 'company identifier');
+  const search = text(query.search, 'Search', 100);
+  const alternateSearch = search.replace(/\b(shots?|shorts?)\b/gi, match => /^shot/i.test(match) ? 'shorts' : 'shots');
+  return findItems(companyId, MIX_FAMILIES, { search, alternateSearch, limit: search ? 50 : 100, uom: 'kg', withSpecs: true });
+}
+
+export async function getCampaignOperations(company, id, { view } = {}) {
+  const companyId = objectId(company, 'company identifier');
+  const campaignId = objectId(id, 'Campaign identifier');
+  const source = await getCampaign(companyId, campaignId);
+  const { operationsPlan, operationsEntryVersion, ...campaign } = source;
+  const revision = operationsPlan?.revision ?? 0;
+  const operatorView = view === 'log';
+  const entriesQuery = CampaignOperationEntry.find({ companyId, campaignId }).sort({ at: -1, _id: -1 }).lean();
+  if (operatorView) entriesQuery.limit(60);
+  const [history, entries, mixItems, outputGroups, timeline] = await Promise.all([
+    planHistoryWithItemSpecs(companyId, operationsPlan?.history ?? []),
+    entriesQuery,
+    operatorView && source.status === 'RUNNING' ? findItems(companyId, MIX_FAMILIES, { limit: 100 }) : [],
+    operatorView && source.status === 'RUNNING'
+      ? Promise.all(OUTPUT_FAMILIES.map(family => findItems(companyId, [family], { limit: 240 }))) : [],
+    operatorView ? CampaignOperationEntry.find({
+      companyId, campaignId, active: true, type: { $in: ['METER', 'PAUSE', 'RESUME'] },
+    }).sort({ at: 1, _id: 1 }).lean() : [],
+  ]);
+  const targets = history.at(-1)?.targets ?? [];
+  const presentedEntries = entries.map(entry => entry.type !== 'MIX' ? entry : {
+    ...entry,
+    materials: entry.materials?.map(row => ({ ...row, name: mixingMaterialName(row.name, row.family) })),
+  });
+  const summary = operatorView ? buildCampaignTimelineSummary(campaign, timeline)
+    : await buildCampaignOperationsSummary({
+      companyId, campaign, targets, entries: presentedEntries.filter(row => row.active).reverse(),
+    });
+  return {
+    campaign,
+    plan: { revision, targets, history: [...history].reverse() },
+    entries: presentedEntries,
+    summary,
+    options: { mixItems: mixItems.filter(item => item.uom === 'kg'), outputItems: outputGroups.flat() },
+  };
+}
+
+export async function saveCampaignPlan(company, id, actorId, input = {}) {
+  const companyId = objectId(company, 'company identifier');
+  const campaignId = objectId(id, 'Campaign identifier');
+  const campaign = await getCampaign(companyId, campaignId);
+  if (campaign.status === 'COMPLETED') throw fail('Completed Campaign plans are closed', 'CAMPAIGN_PLAN_CLOSED', 409);
+  if (!Number.isSafeInteger(input.revision) || input.revision < 0) {
+    throw fail('A plan revision is required', 'CAMPAIGN_PLAN_REVISION_REQUIRED');
+  }
+  const version = input.revision;
+  if ((campaign.operationsPlan?.revision ?? 0) !== version) {
+    throw fail('The plan changed. Reload it before saving.', 'CAMPAIGN_PLAN_STALE', 409);
+  }
+  const note = text(input.note, 'Reason for revising the plan', 500, version > 0);
+  if (!Array.isArray(input.targets) || input.targets.length > 200 || (!version && !input.targets.length)) {
+    throw fail('Provide up to 200 targets, with at least one for the first plan', 'INVALID_CAMPAIGN_TARGETS');
+  }
+  const targetIds = input.targets.map(row => objectId(row?.itemId, 'target item'));
+  if (new Set(targetIds.map(String)).size !== targetIds.length) {
+    throw fail('Each finished item can appear once in the plan', 'DUPLICATE_CAMPAIGN_TARGET');
+  }
+  const [items, previousPlan] = await Promise.all([
+    findItems(companyId, FINISHED_FAMILIES, { ids: targetIds, withSpecs: true }),
+    planHistoryWithItemSpecs(companyId, (campaign.operationsPlan?.history ?? []).slice(-1)),
+  ]);
+  const itemsById = new Map(items.map(item => [idOf(item.itemId), item]));
+  const previousTargets = new Map((previousPlan[0]?.targets ?? []).map(row => [idOf(row.itemId), row]));
+  const targets = input.targets.map((row, index) => {
+    const key = String(targetIds[index]);
+    const previous = previousTargets.get(key);
+    const item = itemsById.get(key) ?? previous;
+    if (!item) throw fail('Select an active finished item for each new target', 'INVALID_CAMPAIGN_TARGET_ITEM');
+    const quantity = number(row.quantity, 'Target quantity', { whole: COUNTED_UNITS.includes(item.uom) });
+    const priority = targetPriority(row.priority === undefined ? previous?.priority : row.priority);
+    return targetSnapshot(item, quantity, priority);
+  }).sort(comparePriorities);
+  const revision = { revision: version + 1, at: new Date(), by: actorId, note, targets };
+  const result = await Campaign.updateOne({
+    _id: campaignId,
+    companyId,
+    status: { $in: ['PLANNED', 'RUNNING'] },
+    ...(version === 0 ? {
+      $or: [{ 'operationsPlan.revision': 0 }, { 'operationsPlan.revision': { $exists: false } }],
+    } : { 'operationsPlan.revision': version }),
+  }, {
+    $set: { 'operationsPlan.revision': revision.revision },
+    $push: { 'operationsPlan.history': revision },
+  }, { runValidators: true });
+  if (result.modifiedCount !== 1) throw fail('The plan changed. Reload it before saving.', 'CAMPAIGN_PLAN_STALE', 409);
+  return getCampaignOperations(companyId, campaignId);
+}
+
+function entryTime(value, campaign, { mixing = false } = {}) {
+  let at;
+  if (mixing) {
+    if (value == null || (typeof value === 'string' && !value.trim())) {
+      throw fail('Enter the batch date (IST)', 'MIX_BATCH_TIME_REQUIRED');
+    }
+    const timestamp = string(value);
+    if (!/T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp)) {
+      throw fail('Enter a valid batch date and time (IST)', 'INVALID_CAMPAIGN_ENTRY_TIME');
+    }
+    const parsed = DateTime.fromISO(timestamp, { setZone: true });
+    if (!parsed.isValid) throw fail('Enter a valid batch date and time (IST)', 'INVALID_CAMPAIGN_ENTRY_TIME');
+    if (parsed.toMillis() > Date.now()) {
+      throw fail('Batch date and time cannot be in the future', 'INVALID_CAMPAIGN_ENTRY_TIME');
+    }
+    at = parsed.toJSDate();
+  } else {
+    at = value == null ? new Date() : new Date(value);
+    if (!Number.isFinite(at.getTime()) || (value != null && typeof value !== 'string')
+      || at.getTime() > Date.now() + 120_000) {
+      throw fail('Enter a valid event time that has already occurred', 'INVALID_CAMPAIGN_ENTRY_TIME');
+    }
+  }
+  // Campaign dates are stored as calendar dates. Interpret them on the factory clock.
+  const startDay = DateTime.fromJSDate(campaign.startDate, { zone: 'utc' }).toISODate();
+  if (at < DateTime.fromISO(startDay, { zone: FACTORY_TIME_ZONE }).toJSDate()) {
+    throw fail('This event is before the Campaign start date', 'CAMPAIGN_ENTRY_BEFORE_START');
+  }
+  return at;
+}
+
+async function mixFields(companyId, input) {
+  const grade = choose(input.grade, ['1260', '1425'], 'mix grade');
+  if (!Array.isArray(input.materials) || !input.materials.length || input.materials.length > 24) {
+    throw fail('Record the actual weight of one to 24 materials', 'INVALID_CAMPAIGN_MIX_MATERIALS');
+  }
+  const ids = input.materials.map(row => objectId(row?.itemId, 'mix material'));
+  const keys = ids.map(String);
+  if (new Set(keys).size !== keys.length) throw fail('Combine repeated rows for the same material', 'DUPLICATE_MIX_MATERIAL');
+  const items = new Map((await findItems(companyId, MIX_FAMILIES, { ids, withSpecs: true })).map(item => [idOf(item.itemId), item]));
+  const materials = input.materials.map((row, index) => {
+    const item = items.get(keys[index]);
+    if (item?.uom !== 'kg') throw fail('Select an active mixing material stocked in kg', 'INVALID_MIX_MATERIAL');
+    if (item.grade && item.grade !== grade) {
+      throw fail('Mix and recovered material must have the same classification temperature', 'MIX_GRADE_MISMATCH');
+    }
+    const chemicalGrade = item.attributes.find(attribute => attribute.code === 'chemical_grade');
+    return {
+      itemId: item.itemId, name: item.name, sku: item.sku, family: item.type,
+      chemicalGrade: chemicalGrade?.displayValue || chemicalGrade?.normalizedValue,
+      weightKg: number(row.weightKg, 'Material weight'),
+    };
+  });
+  const approvedShortsKg = input.approvedShortsKg == null ? undefined
+    : number(input.approvedShortsKg, 'Shots quantity decided by the manager', { zero: true });
+  if (approvedShortsKg === undefined && materials.some(item => item.family === 'SHORTS')) {
+    throw fail('Record the Shots quantity decided by the production manager', 'MIX_SHORTS_DECISION_REQUIRED');
+  }
+  return { grade, materials, approvedShortsKg, batchNo: text(input.batchNo, 'Mix batch number', 80).toUpperCase() };
+}
+
+async function outputFields(companyId, input) {
+  const outputType = choose(input.outputType, ['BLANKET', 'BULK', 'ET', 'NC', 'MODULE_STRIP'], 'output type');
+  const grade = choose(input.grade, GRADES, 'output grade');
+  const family = outputType === 'NC' ? 'BLANKET' : outputType;
+  const isIntermediateBulk = grade === 'INTERMEDIATE' && outputType === 'BULK';
+  const canUseUnmappedItem = ['NC', 'ET'].includes(outputType) || (grade === 'INTERMEDIATE' && outputType !== 'BULK');
+  let item;
+  if (input.itemId) {
+    const itemId = objectId(input.itemId, 'output item');
+    [item] = await findItems(companyId, [family], { ids: [itemId] });
+    if (!item || (item.grade !== (isIntermediateBulk ? '1425' : grade))) {
+      throw fail('Select an output item that matches the type and temperature', 'OUTPUT_ITEM_MISMATCH');
+    }
+  } else if (!canUseUnmappedItem) {
+    throw fail('Select an item for this output', 'OUTPUT_ITEM_REQUIRED');
+  }
+  const weightKg = number(input.weightKg, 'Output weight');
+  const uom = item?.uom ?? { BLANKET: 'roll', BULK: 'bag', ET: 'kg', NC: 'roll', MODULE_STRIP: 'nos' }[outputType];
+  return {
+    outputType, grade, uom, weightKg,
+    quantity: outputType === 'ET' ? weightKg : number(input.quantity, 'Output quantity', { whole: true }),
+    itemId: item?.itemId, name: item?.name, sku: item?.sku,
+    reference: text(input.reference, 'Output reference', 120, true).toUpperCase(),
+    gatewayRef: text(input.gatewayRef, 'Gateway record reference', 160) || undefined,
+  };
+}
+
+async function entryFields(companyId, campaign, input) {
+  const type = choose(input.type, ENTRY_TYPES, 'entry type');
+  const occurrence = type === 'MIX' && (input.date !== undefined || input.time !== undefined)
+    ? factoryOccurrence(input, 'Batch') : null;
+  // Keep the existing chronological field for Campaign queries. When only a date
+  // is known, its day boundary is used for ordering and the displayed time is null.
+  const at = entryTime(occurrence?.at.toISOString() ?? input.at, campaign, { mixing: type === 'MIX' });
+  const common = { type, at, note: text(input.note, 'Note', 500) };
+  switch (type) {
+    case 'MIX': return {
+      ...common,
+      ...factoryOccurrenceFromDate(at),
+      ...(occurrence && { date: occurrence.date, time: occurrence.time }),
+      ...await mixFields(companyId, input),
+    };
+    case 'OUTPUT': return { ...common, ...await outputFields(companyId, input) };
+    case 'GRADE': return { ...common, grade: choose(input.grade, GRADES, 'production grade') };
+    case 'PAUSE': return { ...common, reason: text(input.reason, 'Downtime reason', 240, true) };
+    case 'RESUME': return common;
+    case 'METER': return {
+      ...common,
+      meterRole: choose(input.meterRole, ['START', 'READING', 'END'], 'meter reading type'),
+      kwh: number(input.kwh, 'Cumulative meter reading', { zero: true }),
+    };
+    default: throw fail('Select a valid entry type', 'INVALID_CAMPAIGN_OPERATIONS_TYPE');
+  }
+}
+
+function validateTimeline(entries) {
+  let paused = false;
+  let lastReading;
+  let ended = false;
+  for (const entry of entries) {
+    if (entry.type === 'PAUSE') {
+      if (paused) throw fail('Record the restart before adding another line pause', 'CAMPAIGN_ALREADY_PAUSED', 409);
+      paused = true;
+    }
+    if (entry.type === 'RESUME') {
+      if (!paused) throw fail('Record a line pause before its restart', 'CAMPAIGN_NOT_PAUSED', 409);
+      paused = false;
+    }
+    if (entry.type !== 'METER') continue;
+    if (lastReading === undefined && entry.meterRole !== 'START') {
+      throw fail('Record the opening furnace meter reading first', 'FURNACE_METER_START_REQUIRED', 409);
+    }
+    if (lastReading !== undefined && (entry.meterRole === 'START' || ended)) {
+      throw fail('Only one opening and closing reading are allowed, with other readings in between', 'FURNACE_METER_SEQUENCE', 409);
+    }
+    if (lastReading !== undefined && entry.kwh < lastReading) {
+      throw fail('Cumulative readings must stay the same or increase', 'FURNACE_METER_DECREASED', 409);
+    }
+    lastReading = entry.kwh;
+    ended = entry.meterRole === 'END';
+  }
+}
+
+const timelineType = type => ['PAUSE', 'RESUME'].includes(type) ? { $in: ['PAUSE', 'RESUME'] } : type;
+const isTimeline = type => ['PAUSE', 'RESUME', 'METER'].includes(type);
+
+async function withCampaignLock(companyId, campaignId, allowCompleted, callback) {
+  const session = await mongoose.startSession();
+  try {
+    return await session.withTransaction(async () => {
+      const campaign = await Campaign.findOneAndUpdate({
+        companyId, _id: campaignId, status: { $in: allowCompleted ? ['RUNNING', 'COMPLETED'] : ['RUNNING'] },
+      }, { $inc: { operationsEntryVersion: 1 } }, { session, new: true }).lean();
+      if (!campaign) throw fail('Entries require a running Campaign', 'CAMPAIGN_NOT_RUNNING', 409);
+      return callback(campaign, session);
+    });
+  } finally {
+    await session.endSession();
+  }
+}
+
+function sameRequest(existing, requestHash) {
+  if (existing.requestHash !== requestHash) {
+    throw fail('This request was already used for a different entry', 'CAMPAIGN_ENTRY_REQUEST_REUSED', 409);
+  }
+}
+
+export async function recordCampaignOperation(company, id, actor, key, input = {}) {
+  const companyId = objectId(company, 'company identifier');
+  const campaignId = objectId(id, 'Campaign identifier');
+  const by = objectId(actor, 'operator identifier');
+  const idempotencyKey = text(key, 'Entry request key', 120, true);
+  const campaign = await getCampaign(companyId, campaignId);
+  const identity = { companyId, campaignId, idempotencyKey };
+  const requestHash = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+  const existing = await CampaignOperationEntry.findOne(identity).select('+requestHash').lean();
+  if (existing) {
+    sameRequest(existing, requestHash);
+    return { companyId, campaignId, entryId: existing._id };
+  }
+  const fields = await entryFields(companyId, campaign, input);
+  const _id = new mongoose.Types.ObjectId();
+  let entryId;
+  try {
+    entryId = await withCampaignLock(companyId, campaignId, false, async (locked, session) => {
+      const previous = await CampaignOperationEntry.findOne(identity).select('+requestHash').session(session).lean();
+      if (previous) {
+        sameRequest(previous, requestHash);
+        return previous._id;
+      }
+      entryTime(fields.at.toISOString(), locked, { mixing: fields.type === 'MIX' });
+      const campaignEntries = { companyId, campaignId, active: true };
+      const closing = await CampaignOperationEntry.findOne({
+        ...campaignEntries, type: 'METER', meterRole: 'END',
+      }).select('at').session(session).lean();
+      if (closing && fields.at > closing.at) {
+        throw fail('This event is after the recorded furnace shutdown', 'CAMPAIGN_ENTRY_AFTER_SHUTDOWN', 409);
+      }
+      if (fields.meterRole === 'END' && await CampaignOperationEntry.exists({
+        ...campaignEntries, at: { $gt: fields.at },
+      }).session(session)) {
+        throw fail('The closing reading is before a recorded production event', 'FURNACE_END_BEFORE_EVENT', 409);
+      }
+      const entry = { _id, ...identity, by, requestHash, ...fields };
+      if (entry.type === 'MIX' && !entry.batchNo) entry.batchNo = `MIX-${_id.toString().toUpperCase()}`;
+      if (isTimeline(fields.type)) {
+        const timeline = await CampaignOperationEntry.find({
+          companyId, campaignId, active: true, type: timelineType(fields.type),
+        }).session(session).sort({ at: 1, _id: 1 }).lean();
+        timeline.push(entry);
+        timeline.sort((left, right) => left.at - right.at || String(left._id).localeCompare(String(right._id)));
+        validateTimeline(timeline);
+      }
+      await CampaignOperationEntry.create([entry], { session });
+      return _id;
+    });
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    const previous = await CampaignOperationEntry.findOne(identity).select('+requestHash').lean();
+    if (!previous) throw fail('This mix batch or output reference is already recorded', 'DUPLICATE_CAMPAIGN_ENTRY', 409);
+    sameRequest(previous, requestHash);
+    entryId = previous._id;
+  }
+  return { companyId, campaignId, entryId };
+}
+
+export async function addCampaignOperation(company, id, actor, key, input = {}, options) {
+  const { companyId, campaignId } = await recordCampaignOperation(company, id, actor, key, input);
+  return getCampaignOperations(companyId, campaignId, options);
+}
+
+export async function voidCampaignOperation(company, id, entryId, actor, input = {}) {
+  const companyId = objectId(company, 'company identifier');
+  const campaignId = objectId(id, 'Campaign identifier');
+  const _id = objectId(entryId, 'entry identifier');
+  const voidedBy = objectId(actor, 'operator identifier');
+  const voidReason = text(input.reason, 'Reason for voiding the entry', 500, true);
+  await getCampaign(companyId, campaignId);
+  await withCampaignLock(companyId, campaignId, true, async (_campaign, session) => {
+    const entry = await CampaignOperationEntry.findOne({ companyId, campaignId, _id }).session(session).lean();
+    if (!entry) throw fail('Production entry not found', 'CAMPAIGN_ENTRY_NOT_FOUND', 404);
+    if (!entry.active) return;
+    if (entry.type === 'MIX' && entry.feed) {
+      throw fail('This batch is linked to a recorded furnace feed and cannot be voided here', 'FED_BATCH_CANNOT_BE_VOIDED', 409);
+    }
+    if (isTimeline(entry.type)) {
+      const timeline = await CampaignOperationEntry.find({
+        companyId, campaignId, _id: { $ne: _id }, active: true, type: timelineType(entry.type),
+      }).session(session).sort({ at: 1, _id: 1 }).lean();
+      validateTimeline(timeline);
+    }
+    await CampaignOperationEntry.updateOne({ companyId, campaignId, _id }, {
+      $set: { active: false, voidedAt: new Date(), voidedBy, voidReason },
+    }, { session });
+  });
+  return getCampaignOperations(companyId, campaignId);
+}
+
+export async function includeCampaignOperation(company, id, entryId, actor, input = {}) {
+  const companyId = objectId(company, 'company identifier');
+  const campaignId = objectId(id, 'Campaign identifier');
+  const _id = objectId(entryId, 'entry identifier');
+  const reconciledBy = objectId(actor, 'manager identifier');
+  const reconcileReason = text(input.reason, 'Reason this output is separate from machine output', 500, true);
+  const state = await getCampaignOperations(companyId, campaignId);
+  if (!['RUNNING', 'COMPLETED'].includes(state.campaign.status)) {
+    throw fail('Review is available once the Campaign starts', 'CAMPAIGN_NOT_RUNNING', 409);
+  }
+  const candidate = state.summary.withheldManualOutputs.find(row => idOf(row.entryId) === String(_id));
+  const existing = state.entries.find(row => idOf(row) === String(_id));
+  if (existing?.active && existing.reconciledAt && !candidate) return state;
+  if (candidate?.reason !== 'POSSIBLE_DUPLICATE') {
+    throw fail('Only an active output awaiting manual review can be included', 'OUTPUT_REVIEW_NOT_AVAILABLE', 409);
+  }
+  const result = await CampaignOperationEntry.updateOne({
+    companyId, campaignId, _id, active: true, type: 'OUTPUT', reconciledAt: { $exists: false },
+  }, { $set: { reconciledAt: new Date(), reconciledBy, reconcileReason } });
+  if (!result.modifiedCount) throw fail('This entry changed. Reload before reviewing it.', 'OUTPUT_REVIEW_STALE', 409);
+  return getCampaignOperations(companyId, campaignId);
+}

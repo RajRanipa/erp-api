@@ -6,6 +6,8 @@ import {
   ITEM_FAMILY_CATALOG,
 } from '../config/itemMasterCatalog.js';
 import InventoryBalance from '../models/InventoryBalance.js';
+import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
+import FurnaceFeed from '../models/FurnaceFeed.js';
 import InventoryCostBalance from '../models/InventoryCostBalance.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
@@ -57,6 +59,8 @@ const retiredCollections = Object.freeze([
 ]);
 
 const managedModels = Object.freeze([
+  CampaignOperationEntry,
+  FurnaceFeed,
   ItemClass,
   ItemAttributeDefinition,
   ItemFamily,

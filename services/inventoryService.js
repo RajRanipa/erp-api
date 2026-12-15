@@ -1053,7 +1053,7 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
         || (recipe.effectiveTo && manufacturedAt > new Date(recipe.effectiveTo))
       ) {
         throw fail(
-          'The active Blanket recipe is not effective at the PLC manufacture time',
+          'The active Blanket BOM is not effective at the PLC manufacture time',
           409,
           'GATEWAY_BLANKET_RECIPE_NOT_EFFECTIVE',
         );
@@ -1063,7 +1063,7 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
         && component.itemId?.familyId?.code === 'PLASTIC_BAG');
       if (!plasticComponents.length) {
         throw fail(
-          'The active Blanket recipe must contain a PLASTIC_BAG component at the PACKING stage',
+          'The active Blanket BOM must contain a PLASTIC_BAG component at the PACKING stage',
           409,
           'GATEWAY_PLASTIC_BAG_COMPONENT_REQUIRED',
         );
@@ -1085,7 +1085,7 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
       ));
       if (Math.abs(plasticPerRoll - 1) > EPSILON) {
         throw fail(
-          'The active Blanket recipe must consume exactly one Plastic Bag per roll',
+          'The active Blanket BOM must consume exactly one Plastic Bag per roll',
           409,
           'GATEWAY_PLASTIC_BAG_QUANTITY_INVALID',
           { configuredPerRoll: plasticPerRoll },
@@ -1121,7 +1121,7 @@ export async function postGatewayPackedBlanketReceipt(companyId, actorId, input 
       }
       if (eligibleItems.length > 1) {
         throw fail(
-          'Multiple active PLASTIC_BAG Items are available; configure an active Blanket recipe to select one',
+          'Multiple active PLASTIC_BAG Items are available. Configure an active Blanket BOM to select one',
           409,
           'GATEWAY_PLASTIC_BAG_ITEM_AMBIGUOUS',
         );

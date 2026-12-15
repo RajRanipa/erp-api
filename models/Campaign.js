@@ -3,6 +3,44 @@
 
 import mongoose from 'mongoose';
 
+const targetAttributeSchema = new mongoose.Schema({
+  code: String,
+  normalizedValue: String,
+  displayValue: String,
+  unit: String,
+  valueString: String,
+  valueNumber: Number,
+  valueBoolean: Boolean,
+  valueDate: Date,
+  valueRef: { type: mongoose.Schema.Types.ObjectId, ref: 'ItemMaster' },
+}, { _id: false });
+
+const targetFamilySchema = new mongoose.Schema({
+  _id: { type: mongoose.Schema.Types.ObjectId, required: true },
+  code: String,
+  name: String,
+}, { _id: false });
+
+const targetSchema = new mongoose.Schema({
+  itemId: { type: mongoose.Schema.Types.ObjectId, ref: 'ItemMaster', required: true },
+  sku: String,
+  name: String,
+  uom: String,
+  type: String,
+  quantity: { type: Number, required: true, min: 0 },
+  priority: { type: Number, enum: [1, 2, 3], default: 2 },
+  familyId: { type: targetFamilySchema, default: undefined },
+  attributes: { type: [targetAttributeSchema], default: undefined },
+}, { _id: false });
+
+const planRevisionSchema = new mongoose.Schema({
+  revision: { type: Number, required: true },
+  at: { type: Date, required: true },
+  by: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  note: { type: String, default: '' },
+  targets: [targetSchema],
+}, { _id: false });
+
 const campaignSchema = mongoose.Schema(
   {
     companyId: {
@@ -27,6 +65,12 @@ const campaignSchema = mongoose.Schema(
     totalGoodFiberProduced: { type: Number, default: 0 }, // bulk + blanket in kg
     totalRejectedFiber: { type: Number, default: 0 }, // in kg
     meltReturns: { type: Number, default: 0 }, // kg of melt returned
+    // Each revision is a complete target snapshot, including removed lines.
+    operationsPlan: {
+      revision: { type: Number, default: 0 },
+      history: [planRevisionSchema],
+    },
+    operationsEntryVersion: { type: Number, default: 0 },
     remarks: { type: String },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }
   }, {

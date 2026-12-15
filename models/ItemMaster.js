@@ -102,6 +102,7 @@ const itemMasterSchema = new Schema({
   },
   capabilities: { type: capabilitySchema, default: () => ({}) },
   minimumStock: { type: Number, min: 0, default: 0 },
+  bomWriteVersion: { type: Number, select: false },
   status: {
     type: String,
     enum: ITEM_MASTER_STATUSES,

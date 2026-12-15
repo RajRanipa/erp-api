@@ -29,8 +29,8 @@ const operationSchema = new Schema({
 const manufacturingRecipeSchema = new Schema({
   companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
   outputItemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster', required: true, index: true },
-  code: { type: String, required: true, trim: true, uppercase: true, maxlength: 80 },
-  name: { type: String, required: true, trim: true, maxlength: 180 },
+  // Compatibility for databases that still have the retired code index.
+  code: { type: String, trim: true, maxlength: 80 },
   revision: { type: Number, required: true, min: 1, default: 1 },
   status: {
     type: String,
@@ -57,10 +57,7 @@ const manufacturingRecipeSchema = new Schema({
   updatedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, optimisticConcurrency: true });
 
-manufacturingRecipeSchema.index(
-  { companyId: 1, code: 1, revision: 1 },
-  { unique: true, name: 'uniq_company_recipe_revision' },
-);
+manufacturingRecipeSchema.index({ companyId: 1, outputItemId: 1, revision: -1, _id: -1 });
 manufacturingRecipeSchema.index(
   { companyId: 1, outputItemId: 1, status: 1 },
   {

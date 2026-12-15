@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { DateTime } from 'luxon';
 import Campaign from '../models/Campaign.js';
+import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import GatewayIngestBatch from '../models/GatewayIngestBatch.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
@@ -375,7 +376,7 @@ export const deleteCampaign = async (req, res) => {
     const campaign = await Campaign.findOne({
       _id: id,
       companyId,
-    }).select('_id name status').lean();
+    }).select('_id name status operationsPlan.revision').lean();
     if (!campaign) return res.status(404).json({ success: false, message: 'Campaign not found' });
     if (campaign.status === 'RUNNING') {
       throw new AppError(
@@ -383,20 +384,34 @@ export const deleteCampaign = async (req, res) => {
         { statusCode: 409, code: 'RUNNING_CAMPAIGN_DELETE_FORBIDDEN' },
       );
     }
-    const [productionRecords, ingestBatches, inventoryLots, inventorySerials] = await Promise.all([
+    const [productionRecords, ingestBatches, inventoryLots, inventorySerials, operationEntries] = await Promise.all([
       ProductionBlanketRoll.countDocuments({ companyId, campaign: campaign._id }),
       GatewayIngestBatch.countDocuments({ companyId, campaign: campaign._id }),
       InventoryLot.countDocuments({ companyId, campaignId: campaign._id }),
       InventorySerial.countDocuments({ companyId, campaignId: campaign._id }),
+      CampaignOperationEntry.countDocuments({ companyId, campaignId: campaign._id }),
     ]);
-    const references = { productionRecords, ingestBatches, inventoryLots, inventorySerials };
+    const references = {
+      productionRecords, ingestBatches, inventoryLots, inventorySerials, operationEntries,
+      planRevisions: campaign.operationsPlan?.revision ?? 0,
+    };
     if (Object.values(references).some(Boolean)) {
       throw new AppError(
         'This Campaign has manufacturing or inventory history and cannot be deleted. Keep it as Completed for traceability.',
         { statusCode: 409, code: 'CAMPAIGN_IN_USE', details: references },
       );
     }
-    await Campaign.deleteOne({ _id: campaign._id, companyId });
+    const removed = await Campaign.deleteOne({
+      _id: campaign._id,
+      companyId,
+      status: { $ne: 'RUNNING' },
+      $or: [{ 'operationsPlan.revision': 0 }, { 'operationsPlan.revision': { $exists: false } }],
+    });
+    if (!removed.deletedCount) {
+      throw new AppError('The Campaign changed. Refresh before deleting it.', {
+        statusCode: 409, code: 'STALE_CAMPAIGN',
+      });
+    }
     return res.status(200).json({ success: true, message: 'Campaign deleted' });
   } catch (err) {
     return handleError(res, err, req);

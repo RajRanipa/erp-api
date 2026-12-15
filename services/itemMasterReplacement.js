@@ -9,6 +9,7 @@ const { EJSON } = mongoose.mongo.BSON;
 const operationalCollections = Object.freeze([
   'inventorybalances', 'inventorycostbalances', 'inventorylots', 'inventoryserials', 'inventorytransactions',
   'manufacturingrecipes', 'productionorders', 'productionblanketrolls', 'gatewayingestbatches',
+  'campaignoperationentries', 'furnacefeeds',
   'purchaseorders', 'purchaseinvoices', 'purchasereturns', 'goodsreceipts',
   'salesorders', 'dispatchorders', 'dispatchserialclaims',
   'inventorybalancev2', 'inventorylotv2', 'inventoryserialv2', 'inventorytransactionv2',

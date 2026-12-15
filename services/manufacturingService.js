@@ -31,24 +31,45 @@ const makeOrderNo = () => {
 };
 const populatedOrder = query => query
   .populate('outputItemId', 'sku name baseUom familyId')
-  .populate('recipeId', 'code name revision status')
+  .populate('recipeId', 'revision status')
   .populate('materials.itemId', 'sku name baseUom')
   .populate('sourceWarehouseId', 'code name')
   .populate('outputWarehouseId', 'code name')
   .populate('outputLotIds', 'lotNo processStatus qualityStatus onHandQuantity');
+const bomItemFields = 'sku name baseUom familyId attributes';
+const newestRevision = { revision: -1, _id: -1 };
+const withBomComponents = query => query.populate('components.itemId', bomItemFields);
 
 const existingInventoryAction = (companyId, idempotencyKey) =>
   InventoryTransaction.findOne({ companyId, idempotencyKey }).lean();
 
+const outputItemFilter = (companyId, itemId) => ({
+  _id: itemId,
+  companyId,
+  status: 'active',
+  'capabilities.manufacturable': true,
+});
+
 async function activeOutputItem(companyId, itemId) {
-  const item = await ItemMaster.findOne({
-    _id: itemId,
-    companyId,
-    status: 'active',
-    'capabilities.manufacturable': true,
-  }).populate('familyId', 'code name').lean();
+  const item = await ItemMaster.findOne(outputItemFilter(companyId, itemId))
+    .populate('familyId', 'code name').lean();
   if (!item) throw fail('Active manufacturable output Item was not found', 404, 'OUTPUT_ITEM_NOT_FOUND');
   return item;
+}
+
+async function withBomWrite(companyId, itemId, write) {
+  return ManufacturingRecipe.db.transaction(async session => {
+    // Serialize changes for an Item even when it has no BOM revisions yet.
+    const output = await ItemMaster.findOneAndUpdate(
+      outputItemFilter(companyId, itemId),
+      { $inc: { bomWriteVersion: 1 } },
+      { new: true, session, timestamps: false },
+    ).populate('familyId', 'code name').lean();
+    if (!output) {
+      throw fail('Active manufacturable output Item was not found', 404, 'OUTPUT_ITEM_NOT_FOUND');
+    }
+    return write(output, session);
+  });
 }
 
 async function validateBlanketPlasticPacking(
@@ -57,16 +78,17 @@ async function validateBlanketPlasticPacking(
   componentItems,
   recipeComponents,
   basisQuantity,
+  session,
 ) {
   if (output.familyId?.code !== 'BLANKET') return;
   const plasticBagFamily = await ItemFamily.findOne({
     companyId,
     code: 'PLASTIC_BAG',
     status: 'active',
-  }).select('_id').lean();
+  }).select('_id').session(session).lean();
   if (!plasticBagFamily) {
     throw fail(
-      'Create an active PLASTIC_BAG Item Family before configuring a Blanket recipe',
+      'Create an active PLASTIC_BAG Item Family before configuring a Blanket BOM',
       409,
       'PLASTIC_BAG_FAMILY_REQUIRED',
     );
@@ -82,7 +104,7 @@ async function validateBlanketPlasticPacking(
   }, 0);
   if (Math.abs(plasticPerRoll - 1) > 1e-9) {
     throw fail(
-      'A Blanket recipe must consume exactly one PLASTIC_BAG at PACKING for every output roll',
+      'A Blanket BOM must consume exactly one PLASTIC_BAG at PACKING for every output roll',
       409,
       'BLANKET_PLASTIC_BAG_REQUIRED',
       { configuredPerRoll: Number(plasticPerRoll.toFixed(6)) },
@@ -90,124 +112,296 @@ async function validateBlanketPlasticPacking(
   }
 }
 
-export async function createRecipe(companyId, actorId, input = {}) {
-  const output = await activeOutputItem(companyId, input.outputItemId);
-  const basisQuantity = positive(input.basisQuantity || 1, 'basisQuantity');
+async function validateBomComponents(companyId, output, input, basisQuantity, session) {
   if (!Array.isArray(input.components) || !input.components.length) {
-    throw fail('Recipe requires at least one material component', 400, 'RECIPE_COMPONENT_REQUIRED');
+    throw fail('A BOM requires at least one material component', 400, 'RECIPE_COMPONENT_REQUIRED');
   }
-  const componentIds = input.components.map(component => component.itemId);
+  const componentIds = input.components.map(component => component?.itemId);
+  if (componentIds.some(itemId => !mongoose.isObjectIdOrHexString(itemId))) {
+    throw fail('Select an Item for every BOM component', 400, 'INVALID_RECIPE_COMPONENT');
+  }
   const components = await ItemMaster.find({
     _id: { $in: componentIds },
     companyId,
     status: 'active',
     'capabilities.consumable': true,
-  }).lean();
+  }).session(session).lean();
   if (components.length !== new Set(componentIds.map(String)).size) {
     throw fail('Every component must be an active consumable Item', 409, 'INVALID_RECIPE_COMPONENT');
   }
+  const componentById = new Map(components.map(item => [String(item._id), item]));
+  const preparedComponents = input.components.map(component => ({
+    itemId: component.itemId,
+    uom: componentById.get(String(component.itemId)).baseUom,
+    quantity: positive(component.quantity, 'component.quantity'),
+    scrapPercent: Number(component.scrapPercent ?? 0),
+    issueMethod: normalizeCode(component.issueMethod || 'FIFO'),
+    stage: normalizeCode(component.stage || 'RELEASE'),
+  }));
   await validateBlanketPlasticPacking(
     companyId,
     output,
     components,
-    input.components,
+    preparedComponents,
     basisQuantity,
+    session,
   );
-  const stages = new Set(input.components.map(component => normalizeCode(component.stage || 'RELEASE')));
+  const stages = new Set(preparedComponents.map(component => component.stage));
   if (output.familyId?.code === 'BOARD' && !stages.has('RELEASE')) {
     throw fail(
-      'A Board recipe requires at least one raw-material component consumed at batch release',
+      'A Board BOM requires at least one raw material component consumed at batch release',
       409,
       'BOARD_RAW_MATERIAL_REQUIRED',
     );
   }
   if (output.familyId?.code === 'BOARD' && !stages.has('PACKING')) {
     throw fail(
-      'A Board recipe requires packing material; configure its quantity in the recipe',
+      'A Board BOM requires at least one packing material and its quantity',
       409,
       'BOARD_PACKING_MATERIAL_REQUIRED',
     );
   }
-  const componentById = new Map(components.map(item => [String(item._id), item]));
-  const recipe = await ManufacturingRecipe.create({
-    companyId,
-    outputItemId: output._id,
-    code: normalizeCode(input.code),
-    name: String(input.name || '').trim(),
-    revision: Number(input.revision || 1),
+  return preparedComponents;
+}
+
+async function bomDraftFields(companyId, output, input, session, previous) {
+  const basisQuantity = positive(input.basisQuantity ?? previous?.basisQuantity ?? 1, 'basisQuantity');
+  const components = await validateBomComponents(companyId, output, {
+    components: input.components ?? previous?.components,
+  }, basisQuantity, session);
+  return {
     basisQuantity,
-    outputUom: output.baseUom,
-    expectedYieldPercent: Number(input.expectedYieldPercent || 100),
-    components: input.components.map(component => ({
-      itemId: component.itemId,
-      quantity: positive(component.quantity, 'component.quantity'),
-      uom: componentById.get(String(component.itemId)).baseUom,
-      scrapPercent: Number(component.scrapPercent || 0),
-      issueMethod: component.issueMethod || 'FIFO',
-      stage: component.stage || 'RELEASE',
-    })),
-    byProducts: input.byProducts || [],
-    operations: (input.operations || []).map((operation, index) => ({
-      code: normalizeCode(operation.code),
-      name: String(operation.name || '').trim(),
-      sequence: Number(operation.sequence || index + 1),
-      inventoryProcessStatus: normalizeCode(operation.inventoryProcessStatus),
-      quantityCapture: Boolean(operation.quantityCapture),
-      qualityGate: Boolean(operation.qualityGate),
-    })),
-    packingRule: input.packingRule || {},
-    notes: String(input.notes || '').trim(),
-    createdBy: actorId,
-    updatedBy: actorId,
+    outputUom: previous?.outputUom ?? output.baseUom,
+    expectedYieldPercent: Number(input.expectedYieldPercent ?? previous?.expectedYieldPercent ?? 100),
+    components: input.components !== undefined || !previous ? components : previous.components,
+    byProducts: input.byProducts ?? previous?.byProducts ?? [],
+    operations: input.operations === undefined && previous ? previous.operations
+      : (input.operations || []).map((operation, index) => ({
+        code: normalizeCode(operation.code),
+        name: String(operation.name || '').trim(),
+        sequence: Number(operation.sequence || index + 1),
+        inventoryProcessStatus: normalizeCode(operation.inventoryProcessStatus),
+        quantityCapture: Boolean(operation.quantityCapture),
+        qualityGate: Boolean(operation.qualityGate),
+      })),
+    packingRule: { ...previous?.packingRule, ...input.packingRule },
+    notes: String(input.notes ?? previous?.notes ?? '').trim(),
+  };
+}
+
+async function hasLegacyBomCodeIndex() {
+  try {
+    const indexes = await ManufacturingRecipe.listIndexes();
+    return indexes.some(index => index.name === 'uniq_company_recipe_revision' && index.unique);
+  } catch (error) {
+    if (error.code === 26) return false; // A fresh database has no BOM collection yet.
+    throw error;
+  }
+}
+
+export async function createRecipe(companyId, actorId, input = {}) {
+  if (!mongoose.isObjectIdOrHexString(input.outputItemId)) {
+    throw fail('Select an output Item for the BOM', 400, 'OUTPUT_ITEM_REQUIRED');
+  }
+  if (input.bomId != null && !mongoose.isObjectIdOrHexString(input.bomId)) {
+    throw fail('Select an existing BOM to create a revision', 400, 'INVALID_BOM_ID');
+  }
+  const legacyCodeIndex = await hasLegacyBomCodeIndex();
+  return withBomWrite(companyId, input.outputItemId, async (output, session) => {
+    const itemRevisions = { companyId, outputItemId: output._id };
+    const last = await ManufacturingRecipe.findOne(itemRevisions)
+      .sort(newestRevision).select('revision').session(session).lean();
+    if (last && !input.bomId) {
+      throw fail('This Item already has a BOM. Open it to edit the draft or create a revision', 409, 'BOM_ALREADY_EXISTS');
+    }
+    let previousSettings;
+    if (input.bomId) {
+      const first = await ManufacturingRecipe.findOne(itemRevisions)
+        .sort({ _id: 1 }).select('_id').session(session).lean();
+      if (!first?._id.equals(input.bomId)) {
+        throw fail('BOM was not found for this Item', 404, 'BOM_NOT_FOUND');
+      }
+      const draft = await ManufacturingRecipe.exists({ ...itemRevisions, status: 'DRAFT' }).session(session);
+      if (draft) {
+        throw fail('This Item already has a draft BOM revision', 409, 'BOM_DRAFT_EXISTS');
+      }
+      previousSettings = await ManufacturingRecipe.findOne({ ...itemRevisions, status: 'ACTIVE' })
+        .select('byProducts operations packingRule notes').session(session).lean();
+    }
+    const fields = await bomDraftFields(companyId, output, input, session, previousSettings);
+    const recipe = new ManufacturingRecipe({
+      companyId,
+      outputItemId: output._id,
+      revision: Math.floor(last?.revision ?? 0) + 1,
+      ...fields,
+      createdBy: actorId,
+      updatedBy: actorId,
+    });
+    if (legacyCodeIndex) recipe.code = String(recipe._id);
+    await recipe.save({ session });
+    return recipe._id;
   });
-  return recipe;
+}
+
+async function withCurrentBomDraft(companyId, recipeId, write) {
+  const revision = await ManufacturingRecipe.findOne({ _id: recipeId, companyId })
+    .select('outputItemId').lean();
+  if (!revision) throw fail('BOM revision was not found', 404, 'RECIPE_NOT_FOUND');
+  return withBomWrite(companyId, revision.outputItemId, async (output, session) => {
+    const draft = await ManufacturingRecipe.findOne({
+      companyId,
+      outputItemId: output._id,
+      status: 'DRAFT',
+    }).sort(newestRevision).session(session);
+    if (!draft?._id.equals(revision._id)) {
+      throw fail('Only the current draft BOM revision can be changed', 409, 'RECIPE_NOT_DRAFT');
+    }
+    await write(draft, output, session);
+    await draft.save({ session });
+    return draft._id;
+  });
+}
+
+export async function updateRecipe(companyId, recipeId, actorId, input = {}) {
+  return withCurrentBomDraft(companyId, recipeId, async (draft, output, session) => {
+    if (input.outputItemId !== undefined && !output._id.equals(input.outputItemId)) {
+      throw fail('The output Item of an existing BOM cannot be changed', 400, 'BOM_OUTPUT_ITEM_FIXED');
+    }
+    const fields = await bomDraftFields(companyId, output, input, session, draft.toObject());
+    draft.set({ ...fields, updatedBy: actorId });
+  });
 }
 
 export async function activateRecipe(companyId, recipeId, actorId) {
-  const recipe = await ManufacturingRecipe.findOne({ _id: recipeId, companyId });
-  if (!recipe) throw fail('Recipe was not found', 404, 'RECIPE_NOT_FOUND');
-  if (recipe.status !== 'DRAFT') {
-    throw fail('Only a Draft recipe can be activated', 409, 'RECIPE_NOT_DRAFT');
-  }
-  const output = await activeOutputItem(companyId, recipe.outputItemId);
-  const componentItems = await ItemMaster.find({
-    _id: { $in: recipe.components.map(component => component.itemId) },
-    companyId,
-    status: 'active',
-    'capabilities.consumable': true,
-  }).lean();
-  await validateBlanketPlasticPacking(
-    companyId,
-    output,
-    componentItems,
-    recipe.components,
-    recipe.basisQuantity,
-  );
-  await ManufacturingRecipe.updateMany(
-    {
-      companyId,
-      outputItemId: recipe.outputItemId,
-      status: 'ACTIVE',
-      _id: { $ne: recipe._id },
-    },
-    { $set: { status: 'OBSOLETE', updatedBy: actorId } },
-  );
-  recipe.status = 'ACTIVE';
-  recipe.updatedBy = actorId;
-  await recipe.save();
-  return recipe;
+  return withCurrentBomDraft(companyId, recipeId, async (draft, output, session) => {
+    await validateBomComponents(companyId, output, draft, draft.basisQuantity, session);
+    await ManufacturingRecipe.updateMany(
+      {
+        companyId,
+        outputItemId: draft.outputItemId,
+        status: { $in: ['ACTIVE', 'DRAFT'] },
+        _id: { $ne: draft._id },
+      },
+      { $set: { status: 'OBSOLETE', updatedBy: actorId } },
+      { session },
+    );
+    draft.status = 'ACTIVE';
+    draft.updatedBy = actorId;
+  });
 }
 
-export async function listRecipes(companyId, query = {}) {
+async function recipeFilter(companyId, query) {
   const filter = { companyId };
   if (query.status) filter.status = normalizeCode(query.status);
   if (query.outputItemId) filter.outputItemId = query.outputItemId;
-  return ManufacturingRecipe.find(filter)
-    .populate('outputItemId', 'sku name baseUom familyId')
-    .populate('components.itemId', 'sku name baseUom')
+  if (query.outputFamilyCode) {
+    const family = await ItemFamily.findOne({ companyId, code: normalizeCode(query.outputFamilyCode) })
+      .select('_id').lean();
+    if (!family) return null;
+    const outputs = {
+      companyId,
+      familyId: family._id,
+      ...(query.outputItemId ? { _id: query.outputItemId } : {}),
+      ...(filter.status === 'ACTIVE' ? { status: 'active', 'capabilities.manufacturable': true } : {}),
+    };
+    const outputIds = await ItemMaster.distinct('_id', outputs);
+    if (!outputIds.length) return null;
+    filter.outputItemId = { $in: outputIds };
+  }
+  return filter;
+}
+
+async function outputFamilyCodes(companyId, items) {
+  const familyIds = [...new Set(items.map(item => item?.familyId).filter(Boolean).map(String))];
+  const families = familyIds.length
+    ? await ItemFamily.find({ companyId, _id: { $in: familyIds } }).select('code').lean()
+    : [];
+  return new Map(families.map(family => [String(family._id), family.code]));
+}
+
+export async function listRecipes(companyId, query = {}, { legacy = false } = {}) {
+  const filter = await recipeFilter(companyId, query);
+  if (!filter) return [];
+  const recipesQuery = withBomComponents(ManufacturingRecipe.find(filter))
+    .populate('outputItemId', bomItemFields)
     .sort({ updatedAt: -1 })
-    .limit(200)
-    .lean();
+    .limit(200);
+  if (!legacy) recipesQuery.select('-code -name');
+  const recipes = await recipesQuery.lean();
+  const codeById = await outputFamilyCodes(companyId, recipes.map(row => row.outputItemId));
+  return recipes.map(recipe => ({
+    ...recipe,
+    outputFamilyCode: codeById.get(String(recipe.outputItemId?.familyId)) ?? null,
+  }));
+}
+
+export async function getRecipe(companyId, recipeId, { legacy = false } = {}) {
+  const recipeQuery = withBomComponents(ManufacturingRecipe.findOne({ companyId, _id: recipeId }))
+    .populate('outputItemId', bomItemFields);
+  if (!legacy) recipeQuery.select('-code -name');
+  const recipe = await recipeQuery.lean();
+  if (!recipe) throw fail('BOM revision was not found', 404, 'RECIPE_NOT_FOUND');
+  const codes = await outputFamilyCodes(companyId, [recipe.outputItemId]);
+  return { ...recipe, outputFamilyCode: codes.get(String(recipe.outputItemId?.familyId)) ?? null };
+}
+
+export async function listBomGroups(companyId, query = {}) {
+  if (query.status) return listRecipes(companyId, query);
+  const filter = await recipeFilter(companyId, query);
+  if (!filter) return [];
+  const match = ManufacturingRecipe.find(filter).cast();
+  const grouped = await ManufacturingRecipe.aggregate([
+    { $match: match },
+    { $sort: { outputItemId: 1, ...newestRevision } },
+    {
+      $group: {
+        _id: '$outputItemId',
+        firstRevisionId: { $min: '$_id' },
+        updatedAt: { $max: '$updatedAt' },
+        revisions: {
+          $push: {
+            _id: '$_id',
+            revision: '$revision',
+            status: '$status',
+            createdAt: '$createdAt',
+            updatedAt: '$updatedAt',
+          },
+        },
+      },
+    },
+    { $sort: { updatedAt: -1, _id: 1 } },
+  ]);
+  const groups = grouped.map(row => ({
+    ...row,
+    active: row.revisions.find(revision => revision.status === 'ACTIVE'),
+    draft: row.revisions.find(revision => revision.status === 'DRAFT'),
+  }));
+  const revisionIds = groups.flatMap(({ active, draft }) => [active?._id, draft?._id].filter(Boolean));
+  const [revisions, items] = await Promise.all([
+    withBomComponents(ManufacturingRecipe.find({ companyId, _id: { $in: revisionIds } }))
+      .select('-code -name').lean(),
+    ItemMaster.find({ companyId, _id: { $in: groups.map(row => row._id) } })
+      .select(bomItemFields).lean(),
+  ]);
+  const itemById = new Map(items.map(item => [String(item._id), item]));
+  const revisionById = new Map(revisions.map(revision => [String(revision._id), revision]));
+  const codes = await outputFamilyCodes(companyId, items);
+  return groups.map(row => {
+    const outputItemId = itemById.get(String(row._id)) ?? null;
+    const outputFamilyCode = codes.get(String(outputItemId?.familyId)) ?? null;
+    const fullRevision = metadata => {
+      const revision = revisionById.get(String(metadata?._id));
+      return revision ? { ...revision, outputItemId, outputFamilyCode } : null;
+    };
+    return {
+      _id: row.firstRevisionId,
+      outputItemId,
+      outputFamilyCode,
+      active: fullRevision(row.active),
+      draft: fullRevision(row.draft),
+      revisions: row.revisions,
+    };
+  });
 }
 
 export async function createProductionOrder(companyId, actorId, input = {}) {
@@ -219,7 +413,7 @@ export async function createProductionOrder(companyId, actorId, input = {}) {
     outputItemId: output._id,
     status: 'ACTIVE',
   }).lean();
-  if (!recipe) throw fail('Active recipe was not found for this Item', 404, 'ACTIVE_RECIPE_NOT_FOUND');
+  if (!recipe) throw fail('An active BOM was not found for this item', 404, 'ACTIVE_RECIPE_NOT_FOUND');
   const warehouseCount = await Warehouse.countDocuments({
     _id: { $in: [input.sourceWarehouseId, input.outputWarehouseId] },
     companyId,
