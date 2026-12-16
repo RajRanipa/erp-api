@@ -11,3 +11,8 @@ export function formatDisplayName(value) {
 export const formatUserForDisplay = user => user && typeof user.fullName === 'string'
   ? { ...user, fullName: formatDisplayName(user.fullName) }
   : user;
+
+export function formatShotName(name, familyCode) {
+  if (familyCode !== 'SHORTS' || typeof name !== 'string') return name;
+  return name.replace(/\b(?:shorts?|shots?)\b(?:\s+recoverable by-product\b)?/gi, 'Shot');
+}

@@ -13,7 +13,7 @@ import InventoryTransaction from '../models/InventoryTransaction.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import ProductionOrder from '../models/ProductionOrder.js';
 import { AppError } from '../utils/errorHandler.js';
-import { formatDisplayName, formatUserForDisplay } from '../utils/displayName.js';
+import { formatDisplayName, formatShotName, formatUserForDisplay } from '../utils/displayName.js';
 import {
   buildFinishedGoodsSku, finishedGoodsSpecWidths, finishedGoodsTemperature,
   usesFinishedGoodsSku, validateFinishedGoodsSkuNumber,
@@ -372,7 +372,10 @@ async function populatedItemQuery(query) {
   if (!item) return item;
   return {
     ...item,
-    name: formatDisplayName(item.name),
+    name: formatShotName(formatDisplayName(item.name), item.familyId?.code),
+    familyId: item.familyId?.code === 'SHORTS'
+      ? { ...item.familyId, name: formatShotName(item.familyId.name, item.familyId.code) }
+      : item.familyId,
     createdBy: formatUserForDisplay(item.createdBy),
     updatedBy: formatUserForDisplay(item.updatedBy),
   };
@@ -866,7 +869,7 @@ export async function listItemMasterOptions(companyId, query = {}) {
     .lean();
   return rows.map(item => ({
     value: item._id,
-    label: `${item.sku} — ${formatDisplayName(item.name)}`,
+    label: `${item.sku} — ${formatShotName(formatDisplayName(item.name), familyCode)}`,
   }));
 }
 
@@ -897,6 +900,7 @@ async function itemSetupContext(companyId) {
     const classesById = new Map(classes.map(itemClass => [String(itemClass._id), itemClass]));
     const families = rawFamilies.map(family => ({
       ...family,
+      name: formatShotName(family.name, family.code),
       itemClassId: classesById.get(String(family.itemClassId)) || family.itemClassId,
     }));
     return {
@@ -927,7 +931,7 @@ function hydrateItemRelations(item, { classesById, familiesById }) {
   const family = familiesById.get(String(item.familyId?._id || item.familyId));
   return {
     ...item,
-    name: formatDisplayName(item.name),
+    name: formatShotName(formatDisplayName(item.name), family?.code),
     itemClassId: itemClass
       ? {
           _id: itemClass._id,

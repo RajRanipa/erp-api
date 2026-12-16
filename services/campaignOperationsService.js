@@ -9,6 +9,7 @@ import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import Warehouse from '../models/Warehouse.js';
+import { formatShotName } from '../utils/displayName.js';
 import { AppError } from '../utils/errorHandler.js';
 import { FACTORY_TIME_ZONE, factoryOccurrence, factoryOccurrenceFromDate } from '../utils/factoryDate.js';
 import { stockItemSearchFilter } from './itemMasterService.js';
@@ -19,7 +20,9 @@ import {
 
 const ENTRY_TYPES = ['MIX', 'METER', 'GRADE', 'PAUSE', 'RESUME', 'OUTPUT'];
 const GRADES = ['1260', 'INTERMEDIATE', '1425'];
+const MIX_GRADES = ['1260', '1425'];
 const MIX_FAMILIES = ['ALUMINA', 'SILICA', 'ZIRCONIA', 'SHORTS'];
+const MIX_UNIT = /^kg$/i;
 const OUTPUT_FAMILIES = ['BLANKET', 'BULK', 'ET', 'MODULE_STRIP'];
 const STOCK_OUTPUT_TYPES = ['BULK', 'ET', 'NC', 'MODULE_STRIP'];
 const FINISHED_FAMILIES = ['BLANKET', 'BULK', 'BOARD', 'MODULE'];
@@ -69,11 +72,13 @@ async function getCampaign(companyId, campaignId) {
 
 function itemOption(item, withSpecs) {
   const type = item.familyId?.code ?? '';
-  const grade = item.attributes?.find(attribute => attribute.code === 'classification_temperature')?.normalizedValue ?? null;
-  const option = { _id: item._id, itemId: item._id, sku: item.sku, name: mixingMaterialName(item.name, type), uom: item.baseUom, type, grade };
+  const classification = item.attributes?.find(attribute => attribute.code === 'classification_temperature');
+  const grade = string(classification?.normalizedValue) || null;
+  const uom = string(item.baseUom).toLowerCase();
+  const option = { _id: item._id, itemId: item._id, sku: item.sku, name: formatShotName(item.name, type), uom, type, grade };
   if (withSpecs) {
-    option.baseUom = item.baseUom;
-    option.familyId = type === 'SHORTS' ? { ...item.familyId, name: mixingMaterialName(item.familyId.name, type) } : item.familyId;
+    option.baseUom = uom;
+    option.familyId = type === 'SHORTS' ? { ...item.familyId, name: formatShotName(item.familyId.name, type) } : item.familyId;
     option.attributes = (item.attributes ?? []).map(row => ({
       code: row.code,
       normalizedValue: row.normalizedValue,
@@ -89,18 +94,16 @@ function itemOption(item, withSpecs) {
   return option;
 }
 
-export function mixingMaterialName(name, family) {
-  return family === 'SHORTS' ? name?.replace(/\bshorts?\b/gi, 'Shots') : name;
-}
-
 function itemSelection(filter, withSpecs) {
   return ItemMaster.find(filter).select('sku name baseUom familyId attributes')
     .populate('familyId', withSpecs ? 'code name' : 'code').lean();
 }
 
-async function findItems(companyId, families, { ids, search, alternateSearch, limit = 50, withSpecs = false, uom, grade } = {}) {
+async function findItems(companyId, families, {
+  ids, search, alternateSearch, limit = 50, withSpecs = false, uom, grade, mixGrade,
+} = {}) {
   const familyRows = await ItemFamily.find({ companyId, code: { $in: families }, status: 'active' })
-    .select('_id').lean();
+    .select('_id code').lean();
   const filter = {
     companyId,
     status: 'active',
@@ -110,11 +113,18 @@ async function findItems(companyId, families, { ids, search, alternateSearch, li
   if (ids) filter._id = { $in: ids };
   if (uom) filter.baseUom = uom;
   if (grade) filter.attributes = { $elemMatch: { code: 'classification_temperature', normalizedValue: grade } };
+  if (mixGrade) {
+    const shotFamilyIds = familyRows.filter(family => family.code === 'SHORTS').map(family => family._id);
+    filter.$or = [
+      { familyId: { $nin: shotFamilyIds } },
+      { attributes: { $elemMatch: { code: 'classification_temperature', normalizedValue: mixGrade } } },
+    ];
+  }
   if (search) {
     const match = stockItemSearchFilter(search);
-    Object.assign(filter, alternateSearch && alternateSearch !== search
+    filter.$and = [alternateSearch && alternateSearch !== search
       ? { $or: [match, stockItemSearchFilter(alternateSearch)] }
-      : match);
+      : match];
   }
   const query = itemSelection(filter, withSpecs).sort({ name: 1, sku: 1 });
   if (!ids) query.limit(limit);
@@ -173,15 +183,16 @@ export async function getCampaignOperationItems(companyId, id, query = {}) {
   const families = kind === 'OUTPUT' ? FINISHED_FAMILIES : OUTPUT_FAMILIES;
   const search = text(query.search, 'Search', 100);
   const selectedFamilies = query.familyCode == null ? families : [choose(query.familyCode, families, 'item family')];
-  const grade = query.grade == null ? undefined : choose(query.grade, ['1260', '1425'], 'item grade');
+  const grade = query.grade == null ? undefined : choose(query.grade, MIX_GRADES, 'item grade');
   return findItems(companyId, selectedFamilies, { search, grade, withSpecs: true });
 }
 
 export function findMixingMaterialItems(company, query = {}) {
   const companyId = objectId(company, 'company identifier');
-  const search = text(query.search, 'Search', 100);
-  const alternateSearch = search.replace(/\b(shots?|shorts?)\b/gi, match => /^shot/i.test(match) ? 'shorts' : 'shots');
-  return findItems(companyId, MIX_FAMILIES, { search, alternateSearch, limit: search ? 50 : 100, uom: 'kg', withSpecs: true });
+  const search = text(query.search, 'Search', 100).replace(/\b(?:shots?|shorts?)\b/gi, 'shot');
+  const alternateSearch = search.replace(/\bshot\b/gi, 'short');
+  const mixGrade = query.grade == null ? undefined : choose(query.grade, MIX_GRADES, 'mix grade');
+  return findItems(companyId, MIX_FAMILIES, { search, alternateSearch, limit: search ? 50 : 100, uom: MIX_UNIT, mixGrade, withSpecs: true });
 }
 
 function activeWarehouseOptions(companyId) {
@@ -219,7 +230,7 @@ export async function getCampaignOperations(company, id, { view } = {}) {
   const [history, entries, mixItems, outputGroups, timeline, outputWarehouses] = await Promise.all([
     planHistoryWithItemSpecs(companyId, operationsPlan?.history ?? []),
     entriesQuery,
-    operatorView && source.status === 'RUNNING' ? findItems(companyId, MIX_FAMILIES, { limit: 100 }) : [],
+    operatorView && source.status === 'RUNNING' ? findMixingMaterialItems(companyId) : [],
     operatorView && source.status === 'RUNNING'
       ? Promise.all(OUTPUT_FAMILIES.map(family => findItems(companyId, [family], { limit: 240 }))) : [],
     operatorView ? CampaignOperationEntry.find({
@@ -230,7 +241,7 @@ export async function getCampaignOperations(company, id, { view } = {}) {
   const targets = history.at(-1)?.targets ?? [];
   const presentedEntries = entries.map(entry => entry.type !== 'MIX' ? entry : {
     ...entry,
-    materials: entry.materials?.map(row => ({ ...row, name: mixingMaterialName(row.name, row.family) })),
+    materials: entry.materials?.map(row => ({ ...row, name: formatShotName(row.name, row.family) })),
   });
   const summary = operatorView ? buildCampaignTimelineSummary(campaign, timeline)
     : await buildCampaignOperationsSummary({
@@ -241,7 +252,7 @@ export async function getCampaignOperations(company, id, { view } = {}) {
     plan: { revision, targets, history: [...history].reverse() },
     entries: presentedEntries,
     summary,
-    options: { mixItems: mixItems.filter(item => item.uom === 'kg'), outputItems: outputGroups.flat(), outputWarehouses },
+    options: { mixItems, outputItems: outputGroups.flat(), outputWarehouses },
   };
 }
 
@@ -328,7 +339,7 @@ function entryTime(value, campaign, { mixing = false } = {}) {
 }
 
 async function mixFields(companyId, input) {
-  const grade = choose(input.grade, ['1260', '1425'], 'mix grade');
+  const grade = choose(input.grade, MIX_GRADES, 'mix grade');
   if (!Array.isArray(input.materials) || !input.materials.length || input.materials.length > 24) {
     throw fail('Record the actual weight of one to 24 materials', 'INVALID_CAMPAIGN_MIX_MATERIALS');
   }
@@ -339,8 +350,8 @@ async function mixFields(companyId, input) {
   const materials = input.materials.map((row, index) => {
     const item = items.get(keys[index]);
     if (item?.uom !== 'kg') throw fail('Select an active mixing material stocked in kg', 'INVALID_MIX_MATERIAL');
-    if (item.grade && item.grade !== grade) {
-      throw fail('Mix and recovered material must have the same classification temperature', 'MIX_GRADE_MISMATCH');
+    if ((item.type === 'SHORTS' || item.grade) && item.grade !== grade) {
+      throw fail('The material must have the same classification temperature as the mix', 'MIX_GRADE_MISMATCH');
     }
     const chemicalGrade = item.attributes.find(attribute => attribute.code === 'chemical_grade');
     return {
@@ -350,10 +361,7 @@ async function mixFields(companyId, input) {
     };
   });
   const approvedShortsKg = input.approvedShortsKg == null ? undefined
-    : number(input.approvedShortsKg, 'Shots quantity decided by the manager', { zero: true });
-  if (approvedShortsKg === undefined && materials.some(item => item.family === 'SHORTS')) {
-    throw fail('Record the Shots quantity decided by the production manager', 'MIX_SHORTS_DECISION_REQUIRED');
-  }
+    : number(input.approvedShortsKg, 'Shot quantity decided by the manager', { zero: true });
   return { grade, materials, approvedShortsKg, batchNo: text(input.batchNo, 'Mix batch number', 80).toUpperCase() };
 }
 

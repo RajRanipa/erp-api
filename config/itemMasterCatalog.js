@@ -246,10 +246,10 @@ export const ITEM_FAMILY_CATALOG = Object.freeze([
   },
   {
     code: 'SHORTS',
-    name: 'Shorts',
+    name: 'Shot',
     classCode: 'BY_PRODUCT',
     skuPrefix: 'BYP-SHORT',
-    // Factory segregation rule: Shorts are separated by temperature only.
+    // Factory segregation rule: Shot stock is separated by temperature only.
     attributes: [requiredIdentity('classification_temperature')],
     uomPolicy: { baseUom: 'kg' },
     trackingPolicy: { lotTracked: true },

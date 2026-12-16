@@ -3,9 +3,10 @@ import mongoose from 'mongoose';
 import Campaign from '../models/Campaign.js';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import FurnaceFeed from '../models/FurnaceFeed.js';
+import { formatShotName } from '../utils/displayName.js';
 import { AppError } from '../utils/errorHandler.js';
 import { factoryDay, factoryOccurrence, factoryOccurrenceFromDate } from '../utils/factoryDate.js';
-import { mixingMaterialName, recordCampaignOperation } from './campaignOperationsService.js';
+import { recordCampaignOperation } from './campaignOperationsService.js';
 
 const CAMPAIGN_FIELDS = 'name status startDate endDate';
 const BATCH_FIELDS = 'campaignId at date time feed batchNo grade materials approvedShortsKg note active voidedAt voidReason '
@@ -25,7 +26,7 @@ const allMixes = companyId => ({ companyId, type: 'MIX' });
 const mixedWhen = row => row.date ? { date: row.date, time: row.time ?? null } : factoryOccurrenceFromDate(row.at);
 const totalWeight = materials => (materials ?? []).reduce((sum, row) => sum + row.weightKg, 0);
 const presentedMaterials = (materials = []) => materials.map(row => ({
-  ...row, name: mixingMaterialName(row.name, row.family),
+  ...row, name: formatShotName(row.name, row.family),
 }));
 
 function pageNumber(value, name, fallback) {
