@@ -19,7 +19,7 @@ import '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
 import {
   inventorySerialDetails, inventorySummary, listBlanketStockByPacking,
-  listSerials, listStock, postIssue, postManualProductionReceipt, postReceiptInSession,
+  listSerials, listStock, postConversion, postIssue, postManualProductionReceipt, postReceipt, postReceiptInSession,
   rejectScannedRoll, runTransaction, scannedRollDetails, stockFilterOptions,
 } from '../services/inventoryService.js';
 import {
@@ -410,6 +410,53 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       assert.ok(closed.every(lot => lot.onHandQuantity === 0 && lot.remainingValue === 0 && lot.__v === 1));
       assert.equal((await InventoryCostBalance.findOne({ companyId, itemId })).inventoryValue, 14);
       assert.equal((await postIssue(tenant, null, input)).duplicate, true);
+    });
+    await t.test('NC chopping consumes exact scanned weights while preserving the legacy remainder', async () => {
+      const rejectedItem = await insert(ItemMaster, {
+        companyId, itemClassId, familyId, status: 'active', sku: 'NC-FIXTURE', name: 'NC Blanket',
+        attributeFingerprint: 'nc-fixture', baseUom: 'roll', catchUom: 'kg', catchMode: 'MEASURED',
+        trackingPolicy: { serialTracked: true }, capabilities: { inventory: true },
+      });
+      const outputItemId = await insert(ItemMaster, {
+        companyId, itemClassId, familyId, status: 'active', sku: 'CHOP-FIXTURE', name: 'Chopped Fibre',
+        attributeFingerprint: 'chop-fixture', baseUom: 'kg', capabilities: { inventory: true },
+      });
+      const lotNo = 'NC-MIXED';
+      const base = {
+        itemId: rejectedItem, warehouseId, lotNo,
+        qualityStatus: 'REJECTED', processStatus: 'REJECTED',
+      };
+      const recorded = await postReceipt(companyId, null, {
+        ...base, idempotencyKey: 'measured-nc-rolls', sourceType: 'MANUAL_RECEIPT',
+        quantity: 3, unitCost: 1, manualReason: 'Test measurement', manufacturedAt: updatedAt,
+        units: [5, 9, 16].map(catchQuantity => ({ catchQuantity })),
+      });
+      await postReceipt(companyId, null, {
+        ...base, idempotencyKey: 'lot-only-nc-rolls', sourceType: 'CAMPAIGN_OUTPUT',
+        quantity: 2, unitCost: 1, catchQuantity: 14,
+      });
+      const chop = (idempotencyKey, quantity, serialNos) => postConversion(companyId, null, {
+        idempotencyKey, referenceType: 'CHOPPING_BATCH', captureWeightYield: true,
+        inputs: [{ ...base, quantity, serialNos }],
+        outputs: [{ itemId: outputItemId, warehouseId, quantity: 1 }],
+      }, { chopping: true });
+
+      await assert.rejects(chop('too-many-legacy', 3), { code: 'NC_SERIAL_SCAN_REQUIRED' });
+      const middleRoll = recorded.serials.find(row => row.catchQuantity === 9);
+      const exact = await chop('exact-nc-roll', 1, [middleRoll.serialNo]);
+      assert.equal(exact.transaction.processMetrics.inputWeightKg, 9);
+      assert.deepEqual(exact.transaction.entries[0].serialIds, [middleRoll._id]);
+      assert.equal((await InventorySerial.findById(middleRoll._id)).state, 'CONSUMED');
+      assert.equal((await chop('exact-nc-roll', 1, [middleRoll.serialNo])).duplicate, true);
+      await assert.rejects(chop('second-use-of-same-roll', 1, [middleRoll.serialNo]), { code: 'NC_SERIAL_UNAVAILABLE' });
+
+      assert.equal((await chop('only-legacy-remainder', 2)).transaction.processMetrics.inputWeightKg, 14);
+      const remaining = await InventoryLot.findById(middleRoll.lotId).lean();
+      assert.deepEqual([remaining.onHandQuantity, remaining.onHandCatchQuantity], [2, 21]);
+      const lastSerials = recorded.serials.filter(row => row.catchQuantity !== 9).map(row => row.serialNo);
+      assert.equal((await chop('last-two-measured-rolls', 2, lastSerials)).transaction.processMetrics.inputWeightKg, 21);
+      const closed = await InventoryLot.findById(middleRoll.lotId).lean();
+      assert.deepEqual([closed.status, closed.onHandQuantity, closed.onHandCatchQuantity], ['CLOSED', 0, 0]);
     });
   } finally {
     invalidateItemSetupCache();

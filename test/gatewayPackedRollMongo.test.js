@@ -13,7 +13,7 @@ import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import OperationsAlert from '../models/OperationsAlert.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import Warehouse from '../models/Warehouse.js';
-import { gatewayIdentityForRecord } from '../services/gatewayInventoryService.js';
+import { gatewayIdentityForRecord, postAndLinkGatewayInventory } from '../services/gatewayInventoryService.js';
 import { ingestBlanketBatch, reconcilePendingGatewayInventory } from '../services/gatewayProductionService.js';
 import { queuePendingGatewayAlerts } from '../services/operationsAlertService.js';
 import { postReceipt } from '../services/inventoryService.js';
@@ -164,6 +164,62 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.match(ambiguousBag.message, /Multiple active PLASTIC_BAG/);
     assert.equal(ambiguousBag.printJob, null);
     assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 3);
+
+    await ManufacturingRecipe.create({
+      companyId, outputItemId: roll, status: 'ACTIVE', outputUom: 'roll',
+      components: [{ itemId: bag, quantity: 1, uom: 'nos', stage: 'PACKING' }],
+    });
+    const packedWithBom = await send('bag-from-bom', 1, 'BOM-PACK');
+    assert.equal(packedWithBom.printStatus, 'READY', packedWithBom.message);
+    const packingTransaction = await InventoryTransaction.findOne({ companyId, type: 'CONVERSION',
+      'entries.lotId': (await InventoryLot.findOne({ companyId, itemId: roll, lotNo: 'BOM-PACK-OK-PB' }))._id,
+    }).lean();
+    const bagIssue = packingTransaction.entries.find(entry => entry.direction === 'OUT');
+    assert.equal(String(bagIssue.itemId), String(bag));
+    assert.equal(bagIssue.quantity, 1);
+
+    const stripSpec = { productCode: 4, temperatureValue: 1425, densityValue: 128, sizeCode: 2 };
+    const strip = (await ItemMaster.collection.insertOne({
+      ...common, sku: 'STRIP', name: 'Module Strip', familyId: await family('MODULE_STRIP'),
+      baseUom: 'nos', catchUom: 'kg', catchMode: 'MEASURED', trackingPolicy: { lotTracked: true },
+      capabilities: { inventory: true, manufacturable: true, consumable: true },
+      attributes: gatewayIdentityForRecord({ ...stripSpec, moduleStripCount: 2 }).attributes,
+    })).insertedId;
+    const module = (await ItemMaster.collection.insertOne({
+      ...common, sku: 'MODULE', name: 'Finished Module', familyId: await family('MODULE'),
+      baseUom: 'nos', catchMode: 'NONE', trackingPolicy: { lotTracked: true },
+      capabilities: { inventory: true, manufacturable: true },
+      attributes: gatewayIdentityForRecord(stripSpec).attributes,
+    })).insertedId;
+    const legacy = await ProductionBlanketRoll.create({
+      ...stripSpec, companyId, campaign: campaign._id, gatewayId: 'test-pi',
+      at, recordId: 'legacy-module', scaleNo: 1, weightKg: 13, statusOk: true,
+    });
+    const legacyPosting = await postAndLinkGatewayInventory({ document: legacy, warehouseId: warehouse._id });
+    assert.equal(legacyPosting.familyCode, 'MODULE', legacyPosting.message);
+    assert.equal(String(legacyPosting.itemId), String(module));
+    assert.equal((await InventoryLot.findOne({ companyId, itemId: module }).lean()).onHandQuantity, 1);
+
+    const sendStrip = () => ingestBlanketBatch({
+      companyId,
+      payload: {
+        gatewayId: 'test-pi',
+        records: [{ recordId: 'strip-bundle', scaleNo: 1, productCode: 4, temperature: 1425,
+          density: 128, sizeCode: 2, weight: 15.25, status: 1, at }],
+      },
+    }).then(response => response.recordResults[0]);
+    const stripPosting = await sendStrip();
+    assert.equal(stripPosting.inventoryStatus, 'POSTED', stripPosting.message);
+    assert.equal(stripPosting.printStatus, 'NOT_APPLICABLE');
+    assert.equal((await sendStrip()).storageStatus, 'DUPLICATE');
+    const stripCapture = await ProductionBlanketRoll.findOne({ companyId, recordId: 'strip-bundle' }).lean();
+    assert.equal(stripCapture.moduleStripCount, 2);
+    const stripLot = await InventoryLot.findOne({ companyId, itemId: strip }).lean();
+    assert.equal(stripLot.onHandQuantity, 2);
+    assert.equal(stripLot.onHandCatchQuantity, 15.25);
+    assert.equal(stripLot.processStatus, 'AVAILABLE');
+    assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 4);
+    assert.equal(await InventorySerial.countDocuments({ companyId, itemId: strip }), 0);
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

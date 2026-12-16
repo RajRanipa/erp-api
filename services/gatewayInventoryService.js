@@ -127,12 +127,14 @@ const normalizedNumber = (value, field) => String(finiteNumber(value, field));
 
 export function gatewayIdentityForRecord({
   productCode,
+  moduleStripCount,
   temperatureValue,
   densityValue,
   sizeCode,
 }) {
   const numericProductCode = Number(productCode);
-  const familyCode = GATEWAY_PRODUCT_FAMILY[numericProductCode];
+  const familyCode = numericProductCode === 4 && moduleStripCount != null
+    ? 'MODULE_STRIP' : GATEWAY_PRODUCT_FAMILY[numericProductCode];
   if (!familyCode) {
     throw new AppError(`Unsupported gateway productCode: ${productCode}`, {
       statusCode: 400,
@@ -144,7 +146,7 @@ export function gatewayIdentityForRecord({
     code: 'classification_temperature',
     normalizedValue: normalizedNumber(temperatureValue, 'temperature'),
   }];
-  if (['BLANKET', 'MODULE'].includes(familyCode)) {
+  if (['BLANKET', 'MODULE', 'MODULE_STRIP'].includes(familyCode)) {
     attributes.push({
       code: 'density',
       normalizedValue: normalizedNumber(densityValue, 'density'),
@@ -165,7 +167,7 @@ export function gatewayIdentityForRecord({
   return { familyCode, attributes };
 }
 
-export function gatewayQuantityForItem(weightKg, item) {
+export function gatewayQuantityForItem(weightKg, item, moduleStripCount) {
   const weight = finiteNumber(weightKg, 'weight');
   if (weight <= 0) {
     throw new AppError('weight must be greater than zero', {
@@ -174,6 +176,15 @@ export function gatewayQuantityForItem(weightKg, item) {
     });
   }
   const baseUom = String(item?.baseUom || '').trim().toLowerCase();
+  if (moduleStripCount != null) {
+    if (baseUom !== 'nos') {
+      throw new AppError('Gateway Module Strip items must be counted in nos', {
+        statusCode: 409,
+        code: 'GATEWAY_UOM_MISMATCH',
+      });
+    }
+    return moduleStripCount;
+  }
   if (baseUom === 'kg') return weight;
   if (['g', 'gram', 'grams'].includes(baseUom)) return weight * 1000;
   if (['ton', 'tonne', 't'].includes(baseUom)) return weight / 1000;
@@ -194,6 +205,7 @@ export function buildGatewayInventoryReceiptInput({
   weightKg,
   statusOk,
   productCode,
+  moduleStripCount,
   batchNo,
   productionId,
   campaignId,
@@ -208,7 +220,7 @@ export function buildGatewayInventoryReceiptInput({
     });
   }
   const weight = finiteNumber(weightKg, 'weight');
-  const quantity = gatewayQuantityForItem(weight, item);
+  const quantity = gatewayQuantityForItem(weight, item, moduleStripCount);
   const accepted = Boolean(statusOk) || Number(productCode) === 5;
   const qualitySuffix = accepted ? 'OK' : 'REJ';
   const productionDate = manufacturedAt.toISOString().slice(0, 10).replaceAll('-', '');
@@ -216,6 +228,13 @@ export function buildGatewayInventoryReceiptInput({
   const hasKgCatch = String(item.catchUom || '').toLowerCase() === 'kg'
     && String(item.baseUom || '').toLowerCase() !== 'kg';
   const createsUnitTrace = Boolean(item.trackingPolicy?.serialTracked);
+  if (moduleStripCount != null && (!hasKgCatch || item.catchMode !== 'MEASURED'
+    || !item.trackingPolicy?.lotTracked || createsUnitTrace)) {
+    throw new AppError('Gateway Module Strip items require measured kg and lot tracking without serials', {
+      statusCode: 409,
+      code: 'GATEWAY_UOM_MISMATCH',
+    });
+  }
 
   return {
     idempotencyKey: `PROD_GATEWAY:${companyId}:${gatewayId}:${recordId}:${scaleNo}`,
@@ -285,12 +304,14 @@ export async function resolveGatewayWarehouseId(companyId) {
 export async function resolveGatewayItem({
   companyId,
   productCode,
+  moduleStripCount,
   temperatureValue,
   densityValue,
   sizeCode,
 }) {
   const { familyCode, attributes } = gatewayIdentityForRecord({
     productCode,
+    moduleStripCount,
     temperatureValue,
     densityValue,
     sizeCode,
@@ -441,6 +462,7 @@ export async function postAndLinkGatewayInventory({ document, warehouseId, lease
         recordId: document.recordId,
         scaleNo: document.scaleNo,
         productCode: document.productCode,
+        moduleStripCount: document.moduleStripCount,
         weightKg: document.weightKg,
         statusOk: document.statusOk,
         batchNo: document.batchNo,

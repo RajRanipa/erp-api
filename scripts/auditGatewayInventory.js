@@ -27,7 +27,7 @@ try {
     Campaign.findOne({ companyId, status: 'RUNNING' }).select('_id name').lean(),
     ItemFamily.find({
       companyId,
-      code: { $in: [...Object.values(GATEWAY_PRODUCT_FAMILY), 'PLASTIC_BAG'] },
+      code: { $in: [...Object.values(GATEWAY_PRODUCT_FAMILY), 'MODULE_STRIP', 'PLASTIC_BAG'] },
       status: 'active',
     }).select('_id code').lean(),
     ItemMaster.find({
@@ -42,7 +42,7 @@ try {
     ProductionBlanketRoll.find({ companyId })
       .sort({ at: -1, _id: -1 })
       .limit(200)
-      .select('productCode temperatureValue densityValue sizeCode itemId')
+      .select('productCode moduleStripCount temperatureValue densityValue sizeCode')
       .lean(),
   ]);
   const familyCodeById = new Map(families.map(family => [String(family._id), family.code]));
@@ -70,6 +70,7 @@ try {
   for (const record of recentRecords) {
     const key = [
       record.productCode,
+      record.moduleStripCount,
       record.temperatureValue,
       record.densityValue,
       record.sizeCode,
@@ -78,16 +79,11 @@ try {
   }
   const mappings = [];
   for (const record of uniqueRecords.values()) {
-    const resolved = await resolveGatewayItem({
-      companyId,
-      productCode: record.productCode,
-      temperatureValue: record.temperatureValue,
-      densityValue: record.densityValue,
-      sizeCode: record.sizeCode,
-    });
+    const resolved = await resolveGatewayItem({ companyId, ...record });
     mappings.push({
       plc: {
         productCode: record.productCode,
+        moduleStripCount: record.moduleStripCount,
         temperature: record.temperatureValue,
         density: record.densityValue,
         sizeCode: record.sizeCode,

@@ -24,9 +24,10 @@ const PRODUCT_NAMES = Object.freeze({
   4: 'Module',
   5: 'ET',
 });
+const MODULE_STRIP_FALLBACK_FAMILY_ID = 'MODULE_STRIP';
 const PRODUCTION_ROW_FIELDS = (
   'companyId campaign gatewayId recordId ingestBatchId at weightKg statusOk '
-  + 'productCode temperatureValue densityValue sizeCode batchNo scaleNo '
+  + 'productCode moduleStripCount temperatureValue densityValue sizeCode batchNo scaleNo '
   + 'itemId inventoryStatus inventoryLastError inventorySerialNo createdAt updatedAt'
 );
 const PRODUCTION_ITEM_FIELDS = 'sku name familyId attributes baseUom catchUom';
@@ -172,7 +173,11 @@ async function* productionReportCursor(query) {
 }
 
 function productionFamily(row) {
-  return row.itemId?.familyId || {
+  if (row.itemId?.familyId) return row.itemId.familyId;
+  if (row.moduleStripCount > 0) {
+    return { _id: MODULE_STRIP_FALLBACK_FAMILY_ID, name: 'Module Strip' };
+  }
+  return {
     _id: String(row.productCode || ''),
     name: PRODUCT_NAMES[row.productCode] || `Product ${row.productCode}`,
   };
@@ -180,14 +185,15 @@ function productionFamily(row) {
 
 function shapeProduction(row) {
   const item = row.itemId || null;
+  const family = productionFamily(row);
   return {
     ...row,
     item: item || {
       _id: null,
       sku: 'UNMAPPED',
-      name: `${PRODUCT_NAMES[row.productCode] || `Product ${row.productCode}`} (unmapped)`,
+      name: `${family.name} (unmapped)`,
     },
-    family: productionFamily(row),
+    family,
     temperature: Number.isFinite(Number(row.temperatureValue))
       ? { value: Number(row.temperatureValue), unit: '°C' }
       : null,
@@ -207,7 +213,10 @@ function accumulateRoll(grouped, key, row, shape) {
 }
 
 function shiftGroupKey(row) {
-  return [row.itemId?._id, row.statusOk, row.temperatureValue, row.densityValue, row.sizeCode].join(':');
+  return [
+    row.itemId?._id, row.moduleStripCount > 0, row.statusOk,
+    row.temperatureValue, row.densityValue, row.sizeCode,
+  ].join(':');
 }
 
 export async function fetchproduction(start, end, companyId) {
@@ -314,7 +323,7 @@ export async function getCampaignProductionReport(options) {
     if (familyId && familyKey !== familyId) continue;
     countProductionRow(summary, row);
     const key = [
-      row.itemId?._id || 'unmapped', row.productCode, row.statusOk,
+      row.itemId?._id || 'unmapped', row.productCode, row.moduleStripCount > 0, row.statusOk,
       row.temperatureValue, row.densityValue, row.sizeCode,
     ].join(':');
     accumulateRoll(groups, key, row, shapeProduction);
@@ -331,8 +340,7 @@ export async function getCampaignProductionReport(options) {
 }
 
 function productionFamilyLookups(itemPath = 'itemId') {
-  // Filter on the populated family where it still exists, otherwise on the
-  // legacy PLC product code as shapeProduction() does. Only IDs are joined here.
+  // Only IDs are joined when filtering by the populated family.
   return [
     { $lookup: {
       from: ItemMaster.collection.name,
@@ -353,7 +361,11 @@ function productionFamilyFilter(familyId) {
     { $match: { $expr: { $eq: [
       { $ifNull: [
         { $toString: { $arrayElemAt: ['$_reportFamily._id', 0] } },
-        { $cond: [{ $ifNull: ['$productCode', 0] }, { $toString: '$productCode' }, ''] },
+        { $cond: [
+          { $gt: ['$moduleStripCount', 0] },
+          MODULE_STRIP_FALLBACK_FAMILY_ID,
+          { $ifNull: [{ $toString: '$productCode' }, ''] },
+        ] },
       ] },
       { $literal: familyId },
     ] } } },
@@ -363,11 +375,16 @@ function productionFamilyFilter(familyId) {
 async function resolveProductionRecordFamily(query, familyId) {
   if (!familyId) return { query };
   const isMappedFamily = /^[0-9a-f]{24}$/.test(familyId);
-  const productCode = Number(familyId);
-  if (!isMappedFamily && (!Number.isFinite(productCode) || !productCode || String(productCode) !== familyId)) {
+  const isUnmappedStrip = familyId === MODULE_STRIP_FALLBACK_FAMILY_ID;
+  const productCode = isUnmappedStrip ? 4 : Number(familyId);
+  const isLegacyCode = Number.isFinite(productCode) && productCode && String(productCode) === familyId;
+  if (!isMappedFamily && !isUnmappedStrip && !isLegacyCode) {
     return { empty: true };
   }
   const familyQuery = isMappedFamily ? query : { ...query, productCode };
+  if (!isMappedFamily && productCode === 4) {
+    familyQuery.moduleStripCount = isUnmappedStrip ? { $gt: 0 } : { $not: { $gt: 0 } };
+  }
   // Usually only a few distinct items exist per shift. Resolve their families
   // once before counting/paging so the page can use the normal indexed query.
   // For unusually diverse shifts fall back to the server-side join to avoid

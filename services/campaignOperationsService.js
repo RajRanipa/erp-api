@@ -8,12 +8,15 @@ import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
+import ProductionOrder from '../models/ProductionOrder.js';
 import Warehouse from '../models/Warehouse.js';
 import { formatShotName } from '../utils/displayName.js';
 import { AppError } from '../utils/errorHandler.js';
 import { FACTORY_TIME_ZONE, factoryOccurrence, factoryOccurrenceFromDate } from '../utils/factoryDate.js';
 import { stockItemSearchFilter } from './itemMasterService.js';
-import { postMaterialIssueInSession, postReceiptInSession, reverseMixingMaterialIssueInSession, runTransaction } from './inventoryService.js';
+import {
+  postIssueInSession, postMaterialIssueInSession, postReceiptInSession, reverseMixingMaterialIssueInSession, runTransaction,
+} from './inventoryService.js';
 import {
   buildCampaignOperationsSummary, buildCampaignTimelineSummary,
 } from './campaignOperationsSummary.js';
@@ -199,6 +202,19 @@ function activeWarehouseOptions(companyId) {
   return Warehouse.find({ companyId, status: 'active' }).select('code name').sort({ name: 1, code: 1 });
 }
 
+async function activeStripPackagingItems(companyId, { itemId, session } = {}) {
+  const family = await ItemFamily.findOne({ companyId, code: 'PLASTIC_BAG', status: 'active' })
+    .select('itemClassId').session(session ?? null).lean();
+  if (!family) return [];
+  const query = ItemMaster.find({
+    companyId, familyId: family._id, itemClassId: family.itemClassId, status: 'active',
+    'capabilities.inventory': true, 'capabilities.consumable': true,
+    ...(itemId ? { _id: itemId } : {}),
+  }).select('name sku baseUom').session(session ?? null).lean();
+  if (!itemId) query.sort({ name: 1, sku: 1 }).limit(240);
+  return query;
+}
+
 export function listMixingWarehouses(company) {
   return activeWarehouseOptions(objectId(company, 'company identifier')).lean();
 }
@@ -227,7 +243,7 @@ export async function getCampaignOperations(company, id, { view } = {}) {
   const operatorView = view === 'log';
   const entriesQuery = CampaignOperationEntry.find({ companyId, campaignId }).sort({ at: -1, _id: -1 }).lean();
   if (operatorView) entriesQuery.limit(60);
-  const [history, entries, mixItems, outputGroups, timeline, outputWarehouses] = await Promise.all([
+  const [history, entries, mixItems, outputGroups, timeline, outputWarehouses, stripPackagingItems] = await Promise.all([
     planHistoryWithItemSpecs(companyId, operationsPlan?.history ?? []),
     entriesQuery,
     operatorView && source.status === 'RUNNING' ? findMixingMaterialItems(companyId) : [],
@@ -237,6 +253,7 @@ export async function getCampaignOperations(company, id, { view } = {}) {
       companyId, campaignId, active: true, type: { $in: ['METER', 'PAUSE', 'RESUME'] },
     }).sort({ at: 1, _id: 1 }).lean() : [],
     source.status === 'RUNNING' ? activeWarehouseOptions(companyId).lean() : [],
+    source.status === 'RUNNING' ? activeStripPackagingItems(companyId) : [],
   ]);
   const targets = history.at(-1)?.targets ?? [];
   const presentedEntries = entries.map(entry => entry.type !== 'MIX' ? entry : {
@@ -252,7 +269,10 @@ export async function getCampaignOperations(company, id, { view } = {}) {
     plan: { revision, targets, history: [...history].reverse() },
     entries: presentedEntries,
     summary,
-    options: { mixItems, outputItems: outputGroups.flat(), outputWarehouses },
+    options: {
+      mixItems, outputItems: outputGroups.flat(), outputWarehouses,
+      stripPackagingItems: stripPackagingItems.map(item => ({ ...item, uom: item.baseUom })),
+    },
   };
 }
 
@@ -365,6 +385,32 @@ async function mixFields(companyId, input) {
   return { grade, materials, approvedShortsKg, batchNo: text(input.batchNo, 'Mix batch number', 80).toUpperCase() };
 }
 
+function moduleStripFields(input, outputType, outputWarehouseId) {
+  const { stripDisposition, productionOrderId, packagingItemId, packagingWarehouseId, packagingQuantity } = input;
+  if ([stripDisposition, productionOrderId, packagingItemId, packagingWarehouseId, packagingQuantity]
+    .every(value => value === undefined)) return {};
+  if (outputType !== 'MODULE_STRIP' || !outputWarehouseId) {
+    throw fail('Choose a warehouse and Module Strip item for a handoff or stocked strip receipt', 'INVALID_MODULE_STRIP_ROUTE');
+  }
+  const route = choose(stripDisposition, ['DIRECT_WIP', 'STOCK'], 'Module Strip disposition');
+  if (route === 'DIRECT_WIP') {
+    if ([packagingItemId, packagingWarehouseId, packagingQuantity].some(value => value !== undefined)) {
+      throw fail('Packaging applies only to stocked Module Strip', 'INVALID_MODULE_STRIP_PACKAGING');
+    }
+    return { stripDisposition: route, productionOrderId: objectId(productionOrderId, 'Module order') };
+  }
+  if (productionOrderId !== undefined) {
+    throw fail('A Module order applies only to a direct handoff', 'INVALID_MODULE_STRIP_ROUTE');
+  }
+  return {
+    stripDisposition: route,
+    packagingItemId: objectId(packagingItemId, 'plastic bag item'),
+    packagingWarehouseId: packagingWarehouseId === undefined
+      ? outputWarehouseId : objectId(packagingWarehouseId, 'packaging warehouse'),
+    packagingQuantity: number(packagingQuantity, 'Actual plastic bag quantity'),
+  };
+}
+
 async function outputFields(companyId, input) {
   const outputType = choose(input.outputType, ['BLANKET', 'BULK', 'ET', 'NC', 'MODULE_STRIP'], 'output type');
   const grade = choose(input.grade, GRADES, 'output grade');
@@ -395,6 +441,66 @@ async function outputFields(companyId, input) {
     itemId: item?.itemId, name: item?.name, sku: item?.sku,
     reference: text(input.reference, 'Output reference', 120, true).toUpperCase(),
     gatewayRef, outputWarehouseId,
+    ...moduleStripFields(input, outputType, outputWarehouseId),
+  };
+}
+
+async function validateDirectStripHandoff(entry, session) {
+  const { companyId, productionOrderId, itemId, outputWarehouseId, grade, quantity } = entry;
+  // Touch the Draft order inside the same transaction that reserves its strip quantity.
+  const order = await ProductionOrder.findOneAndUpdate({
+    companyId, _id: productionOrderId, status: 'DRAFT', sourceWarehouseId: outputWarehouseId,
+    materials: { $elemMatch: { itemId, stage: 'RELEASE' } },
+  }, { $inc: { __v: 1 } }, { session }).select('outputItemId materials').lean();
+  const moduleFamily = await ItemFamily.findOne({ companyId, code: 'MODULE', status: 'active' })
+    .select('_id').session(session).lean();
+  if (!order || !moduleFamily || !await ItemMaster.exists({
+    companyId, _id: order.outputItemId, familyId: moduleFamily._id, status: 'active',
+    attributes: { $elemMatch: { code: 'classification_temperature', normalizedValue: grade } },
+  }).session(session)) {
+    throw fail('Choose a draft Module order in this warehouse with the matching temperature and strip in its BOM',
+      'INVALID_MODULE_STRIP_ORDER', 409);
+  }
+  const planned = round(order.materials.reduce((total, row) => row.stage === 'RELEASE' && idOf(row.itemId) === idOf(itemId)
+    ? total + row.plannedQuantity : total, 0));
+  const [existing] = await CampaignOperationEntry.aggregate([
+    { $match: { companyId, productionOrderId, itemId, active: true, stripDisposition: 'DIRECT_WIP' } },
+    { $group: { _id: null, quantity: { $sum: '$quantity' } } },
+  ]).session(session);
+  if (round((existing?.quantity ?? 0) + quantity) > planned) {
+    throw fail('This handoff exceeds the remaining strip quantity on the Module order', 'MODULE_STRIP_ORDER_QUANTITY_EXCEEDED', 409);
+  }
+}
+
+async function issueStripPackaging(entry, session) {
+  const { companyId, campaignId, by, reference, packagingItemId, packagingWarehouseId, packagingQuantity } = entry;
+  const [bag] = await activeStripPackagingItems(companyId, { itemId: packagingItemId, session });
+  if (!bag) throw fail('Choose an active inventory Plastic Bag item', 'INVALID_MODULE_STRIP_PACKAGING', 409);
+  const { transaction } = await postIssueInSession(companyId, by, {
+    idempotencyKey: `campaign-strip-packing:${campaignId}:${reference}`,
+    itemId: packagingItemId,
+    warehouseId: packagingWarehouseId,
+    quantity: packagingQuantity,
+    referenceType: 'CAMPAIGN_STRIP_PACKING',
+    referenceId: String(entry._id),
+    effectiveAt: entry.at,
+    note: `Plastic bags used for Module Strip ${reference}`,
+  }, session);
+  if (transaction.type !== 'ISSUE' || transaction.referenceType !== 'CAMPAIGN_STRIP_PACKING'
+    || transaction.referenceId !== String(entry._id)) {
+    throw fail('This strip packaging reference is already used by another transaction', 'MODULE_STRIP_PACKAGING_REFERENCE_CONFLICT', 409);
+  }
+  entry.outputPackagingInventoryTransactionId = transaction._id;
+  entry.outputPackagingInventoryTransactionNo = transaction.transactionNo;
+  const quantityPerStrip = packagingQuantity / entry.quantity;
+  const packingLabel = 'Plastic Bag';
+  return {
+    unitCost: transaction.totalValueOut / entry.quantity,
+    packing: {
+      packingLabel,
+      packingKey: `PACK-${createHash('sha256').update(`plastic bag|${packagingItemId}:${quantityPerStrip}`).digest('hex').slice(0, 20).toUpperCase()}`,
+      packagingComponents: [{ itemId: packagingItemId, quantity: quantityPerStrip, uom: bag.baseUom }],
+    },
   };
 }
 
@@ -422,9 +528,15 @@ async function receiveCampaignOutput(entry, session) {
   }
   const item = await ItemMaster.findOne({
     companyId, _id: itemId, status: 'active', 'capabilities.manufacturable': true,
-  }).select('catchUom baseUom').session(session).lean();
+  }).select('catchUom baseUom catchMode').session(session).lean();
   if (!item) throw fail('Choose an active manufacturable output item', 'INVALID_CAMPAIGN_OUTPUT_RECEIPT');
-  const status = outputType === 'NC' ? 'REJECTED' : 'AVAILABLE';
+  if (entry.stripDisposition && (item.baseUom !== 'nos' || item.catchUom !== 'kg' || item.catchMode !== 'MEASURED')) {
+    throw fail('Module Strip must be counted in nos and carry its measured weight in kg', 'INVALID_MODULE_STRIP_UOM');
+  }
+  const directStrip = entry.stripDisposition === 'DIRECT_WIP';
+  if (directStrip) await validateDirectStripHandoff(entry, session);
+  const packed = entry.stripDisposition === 'STOCK' ? await issueStripPackaging(entry, session) : null;
+  const qualityStatus = outputType === 'NC' ? 'REJECTED' : (directStrip ? 'HOLD' : 'AVAILABLE');
   const { transaction } = await postReceiptInSession(companyId, by, {
     idempotencyKey: `campaign-output:${campaignId}:${outputType}:${reference}`,
     itemId,
@@ -436,14 +548,21 @@ async function receiveCampaignOutput(entry, session) {
     sourceId: String(entry._id),
     referenceType: 'CAMPAIGN_OUTPUT',
     referenceId: reference,
+    ...(entry.stripDisposition && { lotNo: `MSTRIP-${entry._id}` }),
+    ...(packed && { unitCost: packed.unitCost }),
     manufacturedAt: entry.at,
     effectiveAt: entry.at,
-    qualityStatus: status,
-    processStatus: status,
+    qualityStatus,
+    processStatus: outputType === 'NC' ? 'REJECTED' : (packed ? 'PACKED' : 'AVAILABLE'),
     note: entry.note,
-  }, session);
+  }, session, packed ? { packing: packed.packing } : undefined);
+  if (transaction.type !== 'RECEIPT' || transaction.referenceType !== 'CAMPAIGN_OUTPUT'
+    || transaction.referenceId !== reference || !transaction.entries?.[0]?.lotId) {
+    throw fail('This campaign output reference is already used by another transaction', 'CAMPAIGN_OUTPUT_REFERENCE_CONFLICT', 409);
+  }
   entry.outputInventoryTransactionId = transaction._id;
   entry.outputInventoryTransactionNo = transaction.transactionNo;
+  entry.outputInventoryLotId = transaction.entries[0].lotId;
 }
 
 async function entryFields(companyId, campaign, input) {

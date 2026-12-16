@@ -193,6 +193,7 @@ async function applyBalance({
   quantityDelta,
   catchDelta,
   session,
+  verifyCatchStock = false,
 }) {
   const filter = {
     companyId,
@@ -208,6 +209,7 @@ async function applyBalance({
   if (quantityDelta < 0) {
     filter.onHand = { $gte: Math.abs(quantityDelta) };
     if (availableMovement) filter.available = { $gte: Math.abs(quantityDelta) };
+    if (verifyCatchStock && catchDelta < 0) filter.catchOnHand = { $gte: Math.abs(catchDelta) };
   }
   const update = {
     $inc: {
@@ -639,7 +641,7 @@ async function receiptLine(
   };
 }
 
-async function allocateIssueLots(companyId, item, input, quantity, session) {
+function issueLotFilter(companyId, item, input) {
   const filter = {
     companyId,
     itemId: item._id,
@@ -658,69 +660,105 @@ async function allocateIssueLots(companyId, item, input, quantity, session) {
       ? null
       : normalizeCode(input.packingKey);
   }
-  const lots = InventoryLot.find(filter)
+  return filter;
+}
+
+const issueLotFields = 'onHandQuantity onHandCatchQuantity remainingValue bin qualityStatus processStatus lotNo unitCost';
+const liveRollStates = ['AVAILABLE', 'RESERVED'];
+
+async function debitIssueLot(companyId, item, input, lot, quantity, catchQuantity, session, exactWeight = false) {
+  const physicalValue = roundMoney(lot.remainingValue * (quantity / lot.onHandQuantity));
+  const closesLot = lot.onHandQuantity - quantity <= EPSILON;
+  const updated = await InventoryLot.updateOne(
+    { _id: lot._id, onHandQuantity: closesLot ? lot.onHandQuantity : { $gte: quantity } },
+    closesLot ? {
+      $set: {
+        onHandQuantity: 0,
+        remainingValue: 0,
+        status: 'CLOSED',
+        ...(catchQuantity === null ? {} : { onHandCatchQuantity: 0 }),
+      },
+      $inc: { __v: 1 },
+    } : {
+      $inc: {
+        onHandQuantity: -quantity,
+        remainingValue: -physicalValue,
+        ...(catchQuantity === null ? {} : { onHandCatchQuantity: -catchQuantity }),
+      },
+    },
+    { session, runValidators: true },
+  );
+  if (!updated.matchedCount) throw fail('Stock changed while allocating lots', 409, 'STOCK_CONFLICT');
+  await applyBalance({
+    companyId,
+    item,
+    warehouseId: input.warehouseId,
+    bin: lot.bin,
+    lot,
+    qualityStatus: lot.qualityStatus,
+    processStatus: lot.processStatus,
+    quantityDelta: -quantity,
+    catchDelta: catchQuantity === null ? null : -catchQuantity,
+    session,
+    verifyCatchStock: exactWeight,
+  });
+  return {
+    lotId: lot._id,
+    lotNo: lot.lotNo,
+    qualityStatus: lot.qualityStatus,
+    processStatus: lot.processStatus,
+    quantity,
+    catchQuantity,
+    unitCost: lot.unitCost,
+    value: physicalValue,
+  };
+}
+
+function untrackedRollStock(lot, liveSerials) {
+  if (!liveSerials.length) {
+    return { quantity: lot.onHandQuantity, catchQuantity: lot.onHandCatchQuantity, valid: true };
+  }
+  const quantity = roundQuantity(lot.onHandQuantity - liveSerials.length);
+  const catchQuantity = roundQuantity(lot.onHandCatchQuantity - liveSerials.reduce(
+    (total, serial) => total + Number(serial.catchQuantity || 0), 0,
+  ));
+  const valid = quantity >= 0 && catchQuantity >= 0
+    && (quantity === 0 ? catchQuantity === 0 : catchQuantity > 0)
+    && liveSerials.every(serial => serial.baseQuantity === 1
+      && serial.catchUom === 'kg' && Number(serial.catchQuantity) > 0);
+  return { quantity, catchQuantity, valid };
+}
+
+async function readLiveRolls(companyId, lotId, session) {
+  return InventorySerial.find({ companyId, lotId, state: { $in: liveRollStates } })
+    .select('baseQuantity catchQuantity catchUom').session(session).lean();
+}
+
+async function allocateIssueLots(companyId, item, input, quantity, session, protectChoppingSerials = false) {
+  const lots = InventoryLot.find(issueLotFilter(companyId, item, input))
     .sort({ receivedAt: 1, _id: 1 })
-    .select('onHandQuantity onHandCatchQuantity remainingValue bin qualityStatus processStatus lotNo unitCost')
+    .select(issueLotFields)
     .session(session)
     .cursor({ batchSize: 32 });
   let remaining = quantity;
   const allocations = [];
   let allocationError;
+  let heldSerializedStock = false;
   try {
     while (remaining > EPSILON) {
       const lot = await lots.next();
       if (!lot) break;
-      const allocated = roundQuantity(Math.min(lot.onHandQuantity, remaining));
-      const ratio = lot.onHandQuantity > 0 ? allocated / lot.onHandQuantity : 0;
-      const catchQuantity = lot.onHandCatchQuantity === null
+      const liveSerials = protectChoppingSerials ? await readLiveRolls(companyId, lot._id, session) : [];
+      if (liveSerials.length) heldSerializedStock = true;
+      const untracked = untrackedRollStock(lot, liveSerials);
+      if (!untracked.valid || untracked.quantity <= EPSILON) continue;
+      const allocated = roundQuantity(Math.min(untracked.quantity, remaining));
+      const catchQuantity = untracked.catchQuantity === null
         ? null
-        : roundQuantity(lot.onHandCatchQuantity * ratio);
-      const physicalValue = roundMoney(lot.remainingValue * ratio);
-      const closesLot = lot.onHandQuantity - allocated <= EPSILON;
-      const updated = await InventoryLot.updateOne(
-        { _id: lot._id, onHandQuantity: closesLot ? lot.onHandQuantity : { $gte: allocated } },
-        closesLot ? {
-          $set: {
-            onHandQuantity: 0,
-            remainingValue: 0,
-            status: 'CLOSED',
-            ...(catchQuantity === null ? {} : { onHandCatchQuantity: 0 }),
-          },
-          // A completed lot previously incremented the optimistic version in
-          // save(). Keep it for other workflows that update a loaded lot.
-          $inc: { __v: 1 },
-        } : {
-          $inc: {
-            onHandQuantity: -allocated,
-            remainingValue: -physicalValue,
-            ...(catchQuantity === null ? {} : { onHandCatchQuantity: -catchQuantity }),
-          },
-        },
-        { session, runValidators: true },
-      );
-      if (!updated.matchedCount) throw fail('Stock changed while allocating FIFO lots', 409, 'STOCK_CONFLICT');
-      await applyBalance({
-        companyId,
-        item,
-        warehouseId: input.warehouseId,
-        bin: lot.bin,
-        lot,
-        qualityStatus: lot.qualityStatus,
-        processStatus: lot.processStatus,
-        quantityDelta: -allocated,
-        catchDelta: catchQuantity === null ? null : -catchQuantity,
-        session,
-      });
-      allocations.push({
-        lotId: lot._id,
-        lotNo: lot.lotNo,
-        qualityStatus: lot.qualityStatus,
-        processStatus: lot.processStatus,
-        quantity: allocated,
-        catchQuantity,
-        unitCost: lot.unitCost,
-        value: physicalValue,
-      });
+        : roundQuantity(untracked.catchQuantity * (allocated / untracked.quantity));
+      allocations.push(await debitIssueLot(
+        companyId, item, input, lot, allocated, catchQuantity, session, liveSerials.length > 0,
+      ));
       remaining = roundQuantity(remaining - allocated);
     }
   } catch (error) {
@@ -736,6 +774,9 @@ async function allocateIssueLots(companyId, item, input, quantity, session) {
     }
   }
   if (remaining > EPSILON) {
+    if (heldSerializedStock) {
+      throw fail('Scan the individually tracked NC rolls or reduce the lot-only quantity', 409, 'NC_SERIAL_SCAN_REQUIRED');
+    }
     throw fail(`Insufficient available stock for ${item.name}`, 409, 'INSUFFICIENT_STOCK', {
       itemId: item._id,
       sku: item.sku,
@@ -747,11 +788,68 @@ async function allocateIssueLots(companyId, item, input, quantity, session) {
   return allocations;
 }
 
+async function allocateScannedChoppingRolls(companyId, item, input, quantity, session) {
+  const { serialNos } = input;
+  if (!Array.isArray(serialNos) || serialNos.length !== quantity || serialNos.length > 1000
+    || new Set(serialNos).size !== serialNos.length
+    || serialNos.some(serialNo => typeof serialNo !== 'string' || !isValidInventorySerial(serialNo))) {
+    throw fail('Provide one valid, unique serial number for each scanned NC roll', 400, 'INVALID_NC_SERIALS');
+  }
+  if (!serialTracked(item) || item.baseUom !== 'roll' || item.catchUom !== 'kg'
+    || normalizeCode(input.qualityStatus) !== 'REJECTED' || normalizeCode(input.processStatus) !== 'REJECTED') {
+    throw fail('Scan individually weighed rejected Blanket rolls for chopping', 400, 'INVALID_NC_SERIAL_ITEM');
+  }
+  const serials = await InventorySerial.find({
+    companyId, itemId: item._id, warehouseId: input.warehouseId, serialNo: { $in: serialNos },
+    state: 'AVAILABLE', qualityStatus: 'REJECTED', baseQuantity: 1, catchUom: 'kg',
+    catchSource: { $in: ['PLC_PI', 'MANUAL'] }, catchQuantity: { $gt: 0 },
+  }).select('lotId catchQuantity').session(session).lean();
+  if (serials.length !== serialNos.length) {
+    throw fail('Each scanned NC roll must be available and have a recorded individual weight', 409, 'NC_SERIAL_UNAVAILABLE');
+  }
+  const serialIds = serials.map(serial => serial._id);
+  if (await DispatchSerialClaim.exists({ companyId, _id: { $in: serialIds } }).session(session)
+    || await DispatchOrder.exists({ companyId, status: 'ASSIGNED', 'scans.serialId': { $in: serialIds } }).session(session)) {
+    throw fail('Remove the scanned rolls from dispatch before chopping them', 409, 'NC_SERIAL_DISPATCH_RESERVED');
+  }
+  const serialsByLot = new Map();
+  for (const serial of serials) {
+    const lotId = String(serial.lotId);
+    if (!serialsByLot.has(lotId)) serialsByLot.set(lotId, []);
+    serialsByLot.get(lotId).push(serial);
+  }
+
+  const lotIds = [...serialsByLot.keys()];
+  const lots = await InventoryLot.find({ ...issueLotFilter(companyId, item, input), _id: { $in: lotIds } })
+    .sort({ receivedAt: 1, _id: 1 })
+    .select(`${issueLotFields} reservedQuantity`).session(session).lean();
+  if (lots.length !== lotIds.length) {
+    throw fail('A scanned NC roll is outside the selected rejected stock lot or location', 409, 'NC_SERIAL_LOT_UNAVAILABLE');
+  }
+  const allocations = [];
+  for (const lot of lots) {
+    const selected = serialsByLot.get(String(lot._id));
+    const live = await readLiveRolls(companyId, lot._id, session);
+    if (!untrackedRollStock(lot, live).valid || Number(lot.reservedQuantity || 0) > 0) {
+      throw fail('Reconcile this rejected lot and its available roll weights before chopping', 409, 'NC_SERIAL_LOT_MISMATCH');
+    }
+    const weightKg = roundQuantity(selected.reduce((total, serial) => total + serial.catchQuantity, 0));
+    allocations.push(await debitIssueLot(companyId, item, input, lot, selected.length, weightKg, session, true));
+  }
+  const consumed = await InventorySerial.updateMany(
+    { companyId, _id: { $in: serialIds }, state: 'AVAILABLE', qualityStatus: 'REJECTED' },
+    { $set: { state: 'CONSUMED' }, $inc: { __v: 1 } },
+    { session, runValidators: true },
+  );
+  if (consumed.matchedCount !== serialIds.length) throw fail('A scanned NC roll changed while posting', 409, 'NC_SERIAL_UNAVAILABLE');
+  return { allocations, serialIds };
+}
+
 async function issueLine(
   companyId,
   input,
   session,
-  { updateAccounting = true, checkedContext } = {},
+  { updateAccounting = true, checkedContext, chopping = false } = {},
 ) {
   const item = await loadContext(companyId, input.itemId, input.warehouseId, session, checkedContext);
   const quantity = positive(input.quantity, 'quantity');
@@ -764,7 +862,10 @@ async function issueLine(
   });
   const accountingUnitCost = Number(balance.movingAverageCost || 0);
   const value = roundMoney(quantity * accountingUnitCost);
-  const allocations = await allocateIssueLots(companyId, item, input, quantity, session);
+  const { allocations, serialIds } = chopping && input.serialNos !== undefined
+    ? await allocateScannedChoppingRolls(companyId, item, input, quantity, session)
+    : { allocations: await allocateIssueLots(companyId, item, input, quantity, session,
+      chopping && serialTracked(item) && normalizeCode(input.qualityStatus) === 'REJECTED') };
   const catchQuantity = allocations.some(allocation => allocation.catchQuantity !== null)
     ? roundQuantity(allocations.reduce(
       (total, allocation) => total + Number(allocation.catchQuantity || 0),
@@ -794,6 +895,7 @@ async function issueLine(
     lotId: allocations.length === 1 ? allocations[0].lotId : null,
     lotNo: allocations.length === 1 ? allocations[0].lotNo : null,
     allocations,
+    ...(serialIds ? { serialIds } : {}),
   };
 }
 
@@ -1197,11 +1299,12 @@ export async function postReceiptInSession(
   actorId,
   input = {},
   session,
+  { packing } = {},
 ) {
   if (!session) throw fail('A MongoDB session is required', 500, 'SESSION_REQUIRED');
   const existing = await findExisting(companyId, input.idempotencyKey, session);
   if (existing) return { transaction: existing, duplicate: true };
-  const entry = await receiptLine(companyId, input, session);
+  const entry = await receiptLine(companyId, input, session, { gatewayPacking: packing });
   const transaction = await createPostedTransaction(companyId, actorId, {
     ...input,
     type: 'RECEIPT',
@@ -1378,7 +1481,7 @@ export async function postTransfer(companyId, actorId, input = {}) {
   });
 }
 
-export async function postConversion(companyId, actorId, input = {}) {
+export async function postConversion(companyId, actorId, input = {}, { chopping = false } = {}) {
   const result = await idempotentPost(companyId, input.idempotencyKey, async session => {
     if (!Array.isArray(input.inputs) || !input.inputs.length) {
       throw fail('Conversion requires at least one input', 400, 'CONVERSION_INPUT_REQUIRED');
@@ -1388,7 +1491,7 @@ export async function postConversion(companyId, actorId, input = {}) {
     }
     const entries = [];
     for (const row of input.inputs) {
-      entries.push(await issueLine(companyId, row, session));
+      entries.push(await issueLine(companyId, row, session, { chopping }));
     }
     const inputValue = roundMoney(entries.reduce((total, entry) => total + entry.value, 0));
     const outputQuantities = input.outputs.map(output => positive(output.quantity, 'output.quantity'));
@@ -2086,7 +2189,7 @@ export async function scannedRollDetails(companyId, serialNo, { canAdjust = fals
       measuredAt: serial.measuredAt || null, sourceType: serial.sourceType || null,
       manualReason: serial.manualReason || null, createdAt: serial.createdAt,
     },
-    actions: { canReject: !rejectionUnavailableReason, rejectionUnavailableReason },
+    actions: { canReject: !rejectionUnavailableReason, rejectionUnavailableReason, choppingSerialSupported: true },
   };
 }
 

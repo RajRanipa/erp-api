@@ -61,6 +61,14 @@ const entrySchema = new Schema({
   outputWarehouseId: ref('Warehouse'),
   outputInventoryTransactionId: ref('InventoryTransaction'),
   outputInventoryTransactionNo: String,
+  outputInventoryLotId: ref('InventoryLot'),
+  stripDisposition: { type: String, enum: ['DIRECT_WIP', 'STOCK'] },
+  productionOrderId: ref('ProductionOrder'),
+  packagingItemId: ref('ItemMaster'),
+  packagingWarehouseId: ref('Warehouse'),
+  packagingQuantity: Number,
+  outputPackagingInventoryTransactionId: ref('InventoryTransaction'),
+  outputPackagingInventoryTransactionNo: String,
   reference: String,
   gatewayRef: String,
   idempotencyKey: { type: String, required: true, select: false },
@@ -86,6 +94,9 @@ entrySchema.index({ companyId: 1, campaignId: 1, batchNo: 1 }, {
 entrySchema.index({ companyId: 1, campaignId: 1, outputType: 1, reference: 1 }, {
   unique: true,
   partialFilterExpression: { type: 'OUTPUT', active: true },
+});
+entrySchema.index({ companyId: 1, productionOrderId: 1, itemId: 1 }, {
+  partialFilterExpression: { stripDisposition: 'DIRECT_WIP', active: true },
 });
 
 export default mongoose.models.CampaignOperationEntry

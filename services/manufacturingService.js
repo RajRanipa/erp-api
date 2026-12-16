@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
+import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemFamily from '../models/ItemFamily.js';
@@ -9,8 +10,9 @@ import ProductionOrder from '../models/ProductionOrder.js';
 import Warehouse from '../models/Warehouse.js';
 import {
   postConversion,
-  postMaterialIssue,
+  postMaterialIssueInSession,
   postReceipt,
+  runTransaction,
   transitionLotProcess,
 } from './inventoryService.js';
 import { AppError } from '../utils/errorHandler.js';
@@ -30,7 +32,7 @@ const makeOrderNo = () => {
   return `MO-${date}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 };
 const populatedOrder = query => query
-  .populate('outputItemId', 'sku name baseUom familyId')
+  .populate({ path: 'outputItemId', select: 'sku name baseUom familyId', populate: { path: 'familyId', select: 'code' } })
   .populate('recipeId', 'revision status')
   .populate('materials.itemId', 'sku name baseUom')
   .populate('sourceWarehouseId', 'code name')
@@ -463,38 +465,81 @@ export async function createProductionOrder(companyId, actorId, input = {}) {
   return populatedOrder(ProductionOrder.findById(order._id));
 }
 
-export async function releaseProductionOrder(companyId, orderId, actorId, input = {}) {
-  const order = await ProductionOrder.findOne({ _id: orderId, companyId });
-  if (!order) throw fail('Production Order was not found', 404, 'PRODUCTION_ORDER_NOT_FOUND');
-  if (order.status !== 'DRAFT') {
-    if (order.status === 'RELEASED' || order.status === 'IN_PROGRESS') {
-      return populatedOrder(ProductionOrder.findById(order._id));
+function directStripReceipts(companyId, orderId) {
+  return CampaignOperationEntry.find({
+    companyId, productionOrderId: orderId, type: 'OUTPUT', outputType: 'MODULE_STRIP',
+    stripDisposition: 'DIRECT_WIP', active: true, outputInventoryLotId: { $exists: true },
+  }).select('itemId name sku quantity weightKg reference outputInventoryLotId').sort({ at: 1, _id: 1 });
+}
+
+async function releaseMaterialLines(companyId, order, materials, lotSelections, session) {
+  const receipts = await directStripReceipts(companyId, order._id).session(session).lean();
+  const planned = new Map();
+  for (const material of materials) {
+    const itemId = String(material.itemId);
+    planned.set(itemId, (planned.get(itemId) || 0) + material.plannedQuantity);
+  }
+  const reserved = new Map();
+  const lots = receipts.length ? await InventoryLot.find({
+    _id: { $in: receipts.map(receipt => receipt.outputInventoryLotId) },
+    companyId, warehouseId: order.sourceWarehouseId, status: 'OPEN', qualityStatus: 'HOLD', processStatus: 'AVAILABLE',
+  }).select('itemId lotNo bin onHandQuantity').session(session).lean() : [];
+  const lotById = new Map(lots.map(lot => [String(lot._id), lot]));
+  const lines = receipts.map(receipt => {
+    const lot = lotById.get(String(receipt.outputInventoryLotId));
+    const itemId = String(receipt.itemId);
+    const quantity = (reserved.get(itemId) || 0) + receipt.quantity;
+    if (!lot || String(lot.itemId) !== itemId || lot.onHandQuantity !== receipt.quantity
+      || !planned.has(itemId) || quantity > planned.get(itemId)) {
+      throw fail('The Module Strip WIP assigned to this order no longer matches its BOM or stock.', 409, 'MODULE_STRIP_WIP_MISMATCH');
     }
-    throw fail('Only a Draft Production Order can be released', 409, 'ORDER_NOT_DRAFT');
-  }
-  const releaseMaterials = order.materials.filter(material => material.stage === 'RELEASE');
-  const result = await postMaterialIssue(companyId, actorId, {
-    idempotencyKey: `mo-release:${order._id}`,
-    referenceType: 'PRODUCTION_ORDER',
-    referenceId: String(order._id),
-    note: `Materials issued when ${order.orderNo} was released`,
-    lines: releaseMaterials.map(material => ({
-      itemId: material.itemId,
-      warehouseId: order.sourceWarehouseId,
-      quantity: material.plannedQuantity,
-      ...(input.lotSelections?.[String(material.itemId)] || {}),
-    })),
+    reserved.set(itemId, quantity);
+    return {
+      itemId: receipt.itemId, warehouseId: order.sourceWarehouseId, quantity: receipt.quantity,
+      qualityStatus: 'HOLD', processStatus: 'AVAILABLE', lotNo: lot.lotNo, bin: lot.bin,
+    };
   });
-  order.materialIssueTransactionId = result.transaction._id;
-  order.materialValue = result.transaction.totalValueOut;
-  for (const material of order.materials) {
-    if (material.stage === 'RELEASE') material.issuedQuantity = material.plannedQuantity;
+  for (const material of materials) {
+    const itemId = String(material.itemId);
+    const fromWip = Math.min(reserved.get(itemId) || 0, material.plannedQuantity);
+    reserved.set(itemId, (reserved.get(itemId) || 0) - fromWip);
+    const quantity = Number((material.plannedQuantity - fromWip).toFixed(6));
+    if (!quantity) continue;
+    const selection = lotSelections?.[itemId] || {};
+    lines.push({
+      itemId: material.itemId, warehouseId: order.sourceWarehouseId, quantity,
+      lotNo: selection.lotNo, bin: selection.bin,
+      ...(selection.packingKey !== undefined ? { packingKey: selection.packingKey } : {}),
+    });
   }
-  order.status = 'RELEASED';
-  order.startedAt = new Date();
-  order.updatedBy = actorId;
-  await order.save();
-  return populatedOrder(ProductionOrder.findById(order._id));
+  return lines;
+}
+
+export async function releaseProductionOrder(companyId, orderId, actorId, input = {}) {
+  await runTransaction(async session => {
+    const order = await ProductionOrder.findOne({ _id: orderId, companyId }).session(session);
+    if (!order) throw fail('Production Order was not found', 404, 'PRODUCTION_ORDER_NOT_FOUND');
+    if (['RELEASED', 'IN_PROGRESS'].includes(order.status)) return;
+    if (order.status !== 'DRAFT') throw fail('Only a Draft Production Order can be released', 409, 'ORDER_NOT_DRAFT');
+
+    const materials = order.materials.filter(material => material.stage === 'RELEASE');
+    const lines = await releaseMaterialLines(companyId, order, materials, input.lotSelections, session);
+    const result = await postMaterialIssueInSession(companyId, actorId, {
+      idempotencyKey: `mo-release:${order._id}`,
+      referenceType: 'PRODUCTION_ORDER',
+      referenceId: String(order._id),
+      note: `Materials issued when ${order.orderNo} was released`,
+      lines,
+    }, session);
+    order.materialIssueTransactionId = result.transaction._id;
+    order.materialValue = result.transaction.totalValueOut;
+    for (const material of materials) material.issuedQuantity = material.plannedQuantity;
+    order.status = 'RELEASED';
+    order.startedAt = new Date();
+    order.updatedBy = actorId;
+    await order.save({ session });
+  });
+  return getProductionOrder(companyId, orderId);
 }
 
 async function boardOrder(companyId, orderId) {
@@ -770,6 +815,9 @@ export async function processChopping(companyId, actorId, input = {}) {
   if (!Array.isArray(input.inputs) || !input.inputs.length) {
     throw fail('Chopping requires ET, rejected Blanket or Chopped Fibre inputs', 400, 'CHOPPING_INPUT_REQUIRED');
   }
+  if (input.inputs.some(row => !mongoose.isObjectIdOrHexString(row?.itemId))) {
+    throw fail('Choose a stock Item for every chopping input.', 400, 'INVALID_CHOPPING_INPUT');
+  }
   const output = await ItemMaster.findOne({
     _id: input.outputItemId,
     companyId,
@@ -804,6 +852,10 @@ export async function processChopping(companyId, actorId, input = {}) {
   for (const row of input.inputs) {
     const item = itemById.get(String(row.itemId));
     if (!item) throw fail('A chopping input Item was not found', 404, 'CHOPPING_ITEM_NOT_FOUND');
+    if (row.serialNos != null && (!Array.isArray(row.serialNos)
+      || (row.serialNos.length > 0 && item.familyId?.code !== 'BLANKET'))) {
+      throw fail('Scanned roll serials require a rejected Blanket input.', 400, 'INVALID_NC_SERIAL_INPUT');
+    }
     if (
       attributeValue(item, 'classification_temperature') !== temperature
     ) {
@@ -862,13 +914,19 @@ export async function processChopping(companyId, actorId, input = {}) {
       processStatus: 'AVAILABLE',
       costAllocationWeight: 1,
     }],
-  });
+  }, { chopping: true });
 }
 
 export async function listProductionOrders(companyId, query = {}) {
   const filter = { companyId };
   if (query.status) filter.status = normalizeCode(query.status);
   if (query.outputItemId) filter.outputItemId = query.outputItemId;
+  if (query.outputFamilyCode) {
+    const family = await ItemFamily.findOne({ companyId, code: normalizeCode(query.outputFamilyCode) }).select('_id').lean();
+    if (!family) return [];
+    const matchingItems = await ItemMaster.distinct('_id', { companyId, familyId: family._id, ...(query.outputItemId ? { _id: query.outputItemId } : {}) });
+    filter.outputItemId = { $in: matchingItems };
+  }
   const rows = ProductionOrder.find(filter).sort({ createdAt: -1 }).limit(200);
   if (query.view === 'summary') {
     return rows.select('orderNo outputItemId plannedQuantity actualOutputQuantity outputUom status outputWarehouseId')
@@ -880,9 +938,11 @@ export async function listProductionOrders(companyId, query = {}) {
 }
 
 export async function getProductionOrder(companyId, orderId) {
-  const order = await populatedOrder(ProductionOrder.findOne({ _id: orderId, companyId }))
-    .populate({ path: 'outputItemId', select: 'sku name baseUom familyId', populate: { path: 'familyId', select: 'code' } })
-    .lean();
+  const order = await populatedOrder(ProductionOrder.findOne({ _id: orderId, companyId })).lean();
   if (!order) throw fail('Production Order was not found', 404, 'PRODUCTION_ORDER_NOT_FOUND');
+  if (order.outputItemId?.familyId?.code === 'MODULE') {
+    order.directStripLots = await directStripReceipts(companyId, order._id)
+      .populate('outputInventoryLotId', 'lotNo onHandQuantity').lean();
+  }
   return order;
 }

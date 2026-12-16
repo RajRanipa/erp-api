@@ -225,14 +225,15 @@ export const campaignOverview = async (req, res) => {
         .lean(),
       ProductionBlanketRoll.aggregate([
         { $match: { companyId: new mongoose.Types.ObjectId(String(companyId)) } },
+        { $set: { unitCount: { $ifNull: ['$moduleStripCount', 1] } } },
         {
           $group: {
             _id: '$campaign',
-            totalUnits: { $sum: 1 },
+            totalUnits: { $sum: '$unitCount' },
             totalWeightKg: { $sum: '$weightKg' },
-            acceptedUnits: { $sum: { $cond: ['$statusOk', 1, 0] } },
+            acceptedUnits: { $sum: { $cond: ['$statusOk', '$unitCount', 0] } },
             acceptedWeightKg: { $sum: { $cond: ['$statusOk', '$weightKg', 0] } },
-            rejectedUnits: { $sum: { $cond: ['$statusOk', 0, 1] } },
+            rejectedUnits: { $sum: { $cond: ['$statusOk', 0, '$unitCount'] } },
             rejectedWeightKg: { $sum: { $cond: ['$statusOk', 0, '$weightKg'] } },
             lastProductionAt: { $max: '$at' },
           },

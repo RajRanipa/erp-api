@@ -21,6 +21,9 @@ const ProductionBlanketRollSchema = new Schema(
     scaleNo: { type: Number, required: true },
     weightKg: { type: Number, required: true },
 
+    // Captured at ingestion. Older code 4 records represent finished Modules.
+    moduleStripCount: { type: Number, min: 1, validate: Number.isInteger },
+
     // normalized bool
     statusOk: { type: Boolean, required: true, index: true },
 

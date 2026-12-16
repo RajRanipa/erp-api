@@ -45,7 +45,7 @@ function classifyGatewayOutput(row) {
   switch (Number(row.productCode)) {
     case 1: return row.statusOk === true ? 'BLANKET' : row.statusOk === false ? 'NC' : null;
     case 2: return row.statusOk === true ? 'BULK' : null;
-    case 4: return row.statusOk === true ? 'MODULE' : null;
+    case 4: return row.statusOk === true ? (row.moduleStripCount > 0 ? 'MODULE_STRIP' : 'MODULE') : null;
     case 5: return 'ET';
     default: return null; // Board and unrelated observations use a different workflow.
   }
@@ -82,17 +82,18 @@ function shapeGatewayOutput(row, type, grade) {
   const defaultUom = OUTPUT_UNITS[type] || 'nos';
   let uom = type === 'NC' ? 'roll' : unit(item?.baseUom) || defaultUom;
   const weightKg = finite(row.weightKg);
-  let quantity = uom === 'kg' ? weightKg : 1;
+  const fallbackQuantity = type === 'MODULE_STRIP' ? row.moduleStripCount : 1;
+  let quantity = uom === 'kg' ? weightKg : fallbackQuantity;
   let itemId = idOf(item);
   if (weightKg > 0 && item && type !== 'NC') {
     try {
-      quantity = gatewayQuantityForItem(weightKg, item);
+      quantity = gatewayQuantityForItem(weightKg, item, row.moduleStripCount);
     } catch (error) {
       if (error.code !== 'GATEWAY_UOM_MISMATCH') throw error;
       // Keep physical output visible if an old mapping uses a unit the gateway cannot post.
       itemId = null;
       uom = defaultUom;
-      quantity = uom === 'kg' ? weightKg : 1;
+      quantity = uom === 'kg' ? weightKg : fallbackQuantity;
     }
   }
   return {
@@ -144,7 +145,7 @@ async function summariseOutput({ companyId, campaign, entries }) {
     gradeChanges: grades.length, gradeMismatches: 0,
   };
   const rows = ProductionBlanketRoll.find({ companyId, campaign: campaign._id })
-    .select('gatewayId recordId at productCode temperatureValue scaleNo weightKg statusOk itemId inventorySerialNo')
+    .select('gatewayId recordId at productCode moduleStripCount temperatureValue scaleNo weightKg statusOk itemId inventorySerialNo')
     .sort({ at: 1, _id: 1 })
     .populate({ path: 'itemId', match: { companyId }, select: 'name sku baseUom' })
     .lean().cursor({ batchSize: 256 });

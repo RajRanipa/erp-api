@@ -13,6 +13,8 @@ import mongoose from 'mongoose';
 
 const SUPPORTED_PRODUCT_CODES = new Set([1, 2, 3, 4, 5]);
 const SUPPORTED_SCALES = new Set([1, 2, 3]);
+const MODULE_STRIP_PRODUCT_CODE = 4;
+const MODULE_STRIPS_PER_WEIGH = 2;
 
 export function buildGatewayBatchResponse({
   gatewayId,
@@ -91,6 +93,7 @@ function validateRecord(record) {
     recordId,
     scaleNo,
     productCode,
+    ...(productCode === MODULE_STRIP_PRODUCT_CODE ? { moduleStripCount: MODULE_STRIPS_PER_WEIGH } : {}),
     temperatureValue,
     densityValue,
     sizeCode,
@@ -115,6 +118,11 @@ function updateCampaignSummary(summary, record) {
         summary.bulkKg += record.weightKg;
         summary.goodFiberKg += record.weightKg;
       } else summary.rejectedFiberKg += record.weightKg;
+      break;
+    case MODULE_STRIP_PRODUCT_CODE:
+      summary.fiberKg += record.weightKg;
+      if (record.statusOk) summary.goodFiberKg += record.weightKg;
+      else summary.rejectedFiberKg += record.weightKg;
       break;
     case 5:
       summary.fiberKg += record.weightKg;

@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
+import { buildCampaignOperationsSummary } from '../services/campaignOperationsSummary.js';
 import {
   fetchproduction,
   fetchproductionALL,
@@ -164,6 +165,37 @@ test('campaign roll pages and streamed reports preserve legacy outcomes on Mongo
     });
     assert.equal(largeLegacyPage.pagination.total, 2001);
     assert.equal(largeLegacyPage.records[0].item.sku, 'UNMAPPED');
+
+    const stripCampaign = id();
+    const stripFamily = id();
+    const stripItem = id();
+    await ItemFamily.collection.insertOne({ _id: stripFamily, code: 'MODULE_STRIP', name: 'Module Strip' });
+    await ItemMaster.collection.insertOne({
+      _id: stripItem, companyId, familyId: stripFamily, sku: 'STRIP-1', name: 'Module Strip 1260', baseUom: 'nos',
+    });
+    const codeFour = { ...first, campaign: stripCampaign, productCode: 4 };
+    await ProductionBlanketRoll.collection.insertMany([
+      { ...codeFour, recordId: 'legacy-module', inventoryStatus: 'PENDING_MAPPING' },
+      { ...codeFour, recordId: 'pending-strip', moduleStripCount: 2, inventoryStatus: 'PENDING_MAPPING' },
+      { ...codeFour, recordId: 'posted-strip', moduleStripCount: 2, itemId: stripItem, weightKg: 18.5 },
+    ]);
+    const stripFilters = { ...filters, campaignId: stripCampaign };
+    const stripReport = await getCampaignProductionReport(stripFilters);
+    assert.deepEqual(stripReport.grouped.map(row => [row.item.name, row.totalRolls]), [
+      ['Module Strip 1260', 1], ['Module (unmapped)', 1], ['Module Strip (unmapped)', 1],
+    ]);
+    for (const [filter, recordId] of [
+      ['4', 'legacy-module'], ['MODULE_STRIP', 'pending-strip'], [String(stripFamily), 'posted-strip'],
+    ]) {
+      const page = await getCampaignProductionRecords({ ...stripFilters, familyId: filter });
+      assert.deepEqual(page.records.map(row => row.recordId), [recordId]);
+    }
+    const operations = await buildCampaignOperationsSummary({
+      companyId, campaign: { _id: stripCampaign, startDate: start, status: 'RUNNING' },
+    });
+    assert.deepEqual(operations.outputs.map(row => [row.type, row.uom, row.quantity, row.weightKg]), [
+      ['MODULE_STRIP', 'nos', 2, 14.25], ['MODULE_STRIP', 'nos', 2, 18.5], ['MODULE', 'nos', 1, 14.25],
+    ]);
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

@@ -77,6 +77,40 @@ test('gateway rejects an unknown Blanket size before inventory posting', () => {
   );
 });
 
+test('a new code 4 receipt records two Module Strip pieces with one measured bundle weight', () => {
+  assert.deepEqual(gatewayIdentityForRecord({
+    productCode: 4,
+    moduleStripCount: 2,
+    temperatureValue: 1425,
+    densityValue: 128,
+    sizeCode: 2,
+  }), {
+    familyCode: 'MODULE_STRIP',
+    attributes: [
+      { code: 'classification_temperature', normalizedValue: '1425' },
+      { code: 'density', normalizedValue: '128' },
+      { code: 'length', normalizedValue: '3650' },
+      { code: 'width', normalizedValue: '610' },
+      { code: 'thickness', normalizedValue: '50' },
+    ],
+  });
+
+  const strip = {
+    _id: 'strip-item', baseUom: 'nos', catchUom: 'kg', catchMode: 'MEASURED',
+    trackingPolicy: { lotTracked: true, serialTracked: false },
+  };
+  const input = { ...baseRecord, productCode: 4, moduleStripCount: 2, item: strip };
+  const receipt = buildGatewayInventoryReceiptInput(input);
+  assert.equal(receipt.quantity, 2);
+  assert.equal(receipt.catchQuantity, baseRecord.weightKg);
+  assert.equal(receipt.units, undefined);
+  assert.equal(receipt.processStatus, 'AVAILABLE');
+  assert.equal(shouldAutoPackGatewayReceipt('MODULE_STRIP', receipt), false);
+  assert.equal(buildGatewayInventoryReceiptInput({ ...input, statusOk: false }).qualityStatus, 'REJECTED');
+  assert.throws(() => buildGatewayInventoryReceiptInput({ ...input, item: { ...strip, catchUom: null } }),
+    { code: 'GATEWAY_UOM_MISMATCH' });
+});
+
 test('gateway builds one traceable Blanket receipt with authoritative PLC weight', () => {
   const input = buildGatewayInventoryReceiptInput({
     ...baseRecord,
