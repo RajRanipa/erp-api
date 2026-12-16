@@ -6,6 +6,7 @@ import DocumentSequence from '../models/DocumentSequence.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Party from '../models/Party.js';
 import SalesOrder from '../models/SalesOrder.js';
+import { formatShotName } from '../utils/displayName.js';
 import { AppError } from '../utils/errorHandler.js';
 import { createDispatch, validOrderQuantity, validateOrderLineQuantities } from './dispatchService.js';
 import { groupStockPacking, stockItemFilters } from './inventoryService.js';
@@ -61,11 +62,15 @@ export async function findSalesItems(actor, search, { includeUnserialized = true
   const candidates = await ItemMaster.distinct('_id', { ...query, ...stockFilter });
   const groups = await groupStockPacking(companyId, candidates, { limit: 40 });
   if (!groups.length) return [];
-  const items = await ItemMaster.find({ ...query, _id: { $in: groups.map(row => row._id) } }).select(itemDetails).lean();
+  const items = await ItemMaster.find({ ...query, _id: { $in: groups.map(row => row._id) } })
+    .select(`${itemDetails} familyId`)
+    .populate({ path: 'familyId', select: 'code name', match: { companyId } })
+    .lean();
   const byId = new Map(items.map(item => [String(item._id), item]));
   return groups.flatMap(({ _id, available, packingStock }) => {
     const item = byId.get(String(_id));
-    return item ? [{ ...item, serialTracked: item.trackingPolicy?.serialTracked === true, available, packingStock,
+    return item ? [{ ...item, name: formatShotName(item.name, item.familyId?.code),
+      serialTracked: item.trackingPolicy?.serialTracked === true, available, packingStock,
       packingLabels: [...new Set(packingStock.map(row => row.packing))] }] : [];
   });
 }

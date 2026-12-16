@@ -232,7 +232,7 @@ export async function getCampaignOperations(company, id, { view } = {}) {
     entriesQuery,
     operatorView && source.status === 'RUNNING' ? findMixingMaterialItems(companyId) : [],
     operatorView && source.status === 'RUNNING'
-      ? Promise.all(OUTPUT_FAMILIES.map(family => findItems(companyId, [family], { limit: 240 }))) : [],
+      ? Promise.all(OUTPUT_FAMILIES.map(family => findItems(companyId, [family], { limit: 240, withSpecs: true }))) : [],
     operatorView ? CampaignOperationEntry.find({
       companyId, campaignId, active: true, type: { $in: ['METER', 'PAUSE', 'RESUME'] },
     }).sort({ at: 1, _id: 1 }).lean() : [],

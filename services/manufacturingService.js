@@ -311,12 +311,12 @@ async function recipeFilter(companyId, query) {
   return filter;
 }
 
-async function outputFamilyCodes(companyId, items) {
+async function outputFamilies(companyId, items) {
   const familyIds = [...new Set(items.map(item => item?.familyId).filter(Boolean).map(String))];
   const families = familyIds.length
-    ? await ItemFamily.find({ companyId, _id: { $in: familyIds } }).select('code').lean()
+    ? await ItemFamily.find({ companyId, _id: { $in: familyIds } }).select('code name').lean()
     : [];
-  return new Map(families.map(family => [String(family._id), family.code]));
+  return new Map(families.map(family => [String(family._id), family]));
 }
 
 export async function listRecipes(companyId, query = {}, { legacy = false } = {}) {
@@ -328,11 +328,11 @@ export async function listRecipes(companyId, query = {}, { legacy = false } = {}
     .limit(200);
   if (!legacy) recipesQuery.select('-code -name');
   const recipes = await recipesQuery.lean();
-  const codeById = await outputFamilyCodes(companyId, recipes.map(row => row.outputItemId));
-  return recipes.map(recipe => ({
-    ...recipe,
-    outputFamilyCode: codeById.get(String(recipe.outputItemId?.familyId)) ?? null,
-  }));
+  const families = await outputFamilies(companyId, recipes.map(row => row.outputItemId));
+  return recipes.map(recipe => {
+    const family = families.get(String(recipe.outputItemId?.familyId));
+    return { ...recipe, outputFamilyCode: family?.code ?? null, outputFamilyName: family?.name ?? null };
+  });
 }
 
 export async function getRecipe(companyId, recipeId, { legacy = false } = {}) {
@@ -341,8 +341,9 @@ export async function getRecipe(companyId, recipeId, { legacy = false } = {}) {
   if (!legacy) recipeQuery.select('-code -name');
   const recipe = await recipeQuery.lean();
   if (!recipe) throw fail('BOM revision was not found', 404, 'RECIPE_NOT_FOUND');
-  const codes = await outputFamilyCodes(companyId, [recipe.outputItemId]);
-  return { ...recipe, outputFamilyCode: codes.get(String(recipe.outputItemId?.familyId)) ?? null };
+  const families = await outputFamilies(companyId, [recipe.outputItemId]);
+  const family = families.get(String(recipe.outputItemId?.familyId));
+  return { ...recipe, outputFamilyCode: family?.code ?? null, outputFamilyName: family?.name ?? null };
 }
 
 export async function listBomGroups(companyId, query = {}) {
@@ -385,18 +386,21 @@ export async function listBomGroups(companyId, query = {}) {
   ]);
   const itemById = new Map(items.map(item => [String(item._id), item]));
   const revisionById = new Map(revisions.map(revision => [String(revision._id), revision]));
-  const codes = await outputFamilyCodes(companyId, items);
+  const families = await outputFamilies(companyId, items);
   return groups.map(row => {
     const outputItemId = itemById.get(String(row._id)) ?? null;
-    const outputFamilyCode = codes.get(String(outputItemId?.familyId)) ?? null;
+    const family = families.get(String(outputItemId?.familyId));
+    const outputFamilyCode = family?.code ?? null;
+    const outputFamilyName = family?.name ?? null;
     const fullRevision = metadata => {
       const revision = revisionById.get(String(metadata?._id));
-      return revision ? { ...revision, outputItemId, outputFamilyCode } : null;
+      return revision ? { ...revision, outputItemId, outputFamilyCode, outputFamilyName } : null;
     };
     return {
       _id: row.firstRevisionId,
       outputItemId,
       outputFamilyCode,
+      outputFamilyName,
       active: fullRevision(row.active),
       draft: fullRevision(row.draft),
       revisions: row.revisions,

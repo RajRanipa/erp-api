@@ -6,6 +6,7 @@ import PurchaseInvoice from '../models/PurchaseInvoice.js';
 import PurchaseOrder, { PURCHASE_ORDER_STATUS } from '../models/PurchaseOrder.js';
 import PurchaseReturn from '../models/PurchaseReturn.js';
 import Warehouse from '../models/Warehouse.js';
+import { stockItemSearchFilter } from '../services/itemMasterService.js';
 import {
   cancelGoodsReceipt,
   cancelPurchaseReturn,
@@ -25,6 +26,7 @@ import {
   verifyPurchaseInvoice,
   resolveGoodsReceiptInspection,
 } from '../services/procurementService.js';
+import { formatShotName } from '../utils/displayName.js';
 import { AppError } from '../utils/errorHandler.js';
 import { sendCreated, sendSuccess } from '../utils/apiResponse.js';
 
@@ -186,6 +188,8 @@ const actorPopulate = [
   { path: 'createdBy', select: 'fullName email' },
   { path: 'updatedBy', select: 'fullName email' },
 ];
+const pickerItemFields = 'sku name description baseUom attributes familyId';
+const pickerFamilyPopulation = companyId => ({ path: 'familyId', select: 'code name', match: { companyId } });
 
 export async function getProcurementLookups(req, res) {
   const companyId = companyIdFrom(req);
@@ -218,15 +222,24 @@ export async function getProcurementLookups(req, res) {
       'capabilities.purchasable': true,
       'capabilities.inventory': true,
     };
-    if (regex) filter.$or = [{ sku: regex }, { name: regex }, { description: regex }];
+    if (regex) {
+      const specSearch = stockItemSearchFilter(search);
+      filter.$or = [{ sku: regex }, { name: regex }, { description: regex }];
+      if (specSearch.$and) filter.$or.push(specSearch);
+    }
     const items = await ItemMaster.find(filter)
-      .select('sku name description baseUom itemClassId')
+      .select(`${pickerItemFields} itemClassId`)
+      .populate(pickerFamilyPopulation(companyId))
       .populate('itemClassId', 'code name')
       .sort({ name: 1, _id: 1 })
       .limit(limit)
       .lean();
     rows = items.map(item => ({
       ...item,
+      name: formatShotName(item.name, item.familyId?.code),
+      familyId: item.familyId?.code === 'SHORTS'
+        ? { ...item.familyId, name: formatShotName(item.familyId.name, item.familyId.code) }
+        : item.familyId,
       categoryKey: item.itemClassId?.code === 'PACKAGING'
         ? 'PACKING'
         : item.itemClassId?.code === 'FINISHED_GOOD' ? 'FG' : 'RAW',
@@ -357,16 +370,24 @@ export async function listPurchaseOrders(req, res) {
 }
 
 export async function getPurchaseOrder(req, res) {
+  const companyId = companyIdFrom(req);
   const order = await findTenantDocument(
     PurchaseOrder,
     req.params.id,
-    companyIdFrom(req),
+    companyId,
     [
       supplierPopulate,
       warehousePopulate,
       ...actorPopulate,
       { path: 'submittedBy approvedBy', select: 'fullName email' },
       { path: 'statusHistory.by', select: 'fullName email' },
+      ...(req.query?.view === 'edit' ? [{
+        path: 'lines.itemId',
+        select: pickerItemFields,
+        match: { companyId },
+        populate: pickerFamilyPopulation(companyId),
+        transform: (item, id) => item ?? id,
+      }] : []),
     ],
   );
   if (!order) {
