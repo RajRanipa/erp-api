@@ -840,6 +840,7 @@ export async function listItemMasters(companyId, query = {}) {
 
 export async function listItemMasterOptions(companyId, query = {}) {
   const familyCode = normalizeMasterCode(query.familyCode);
+  const withSpecs = query.view === 'picker';
   if (!familyCode) {
     throw fail('Reference familyCode is required', 400, 'REFERENCE_FAMILY_REQUIRED');
   }
@@ -847,7 +848,7 @@ export async function listItemMasterOptions(companyId, query = {}) {
     companyId,
     code: familyCode,
     status: 'active',
-  }).select('_id').lean();
+  }).select(withSpecs ? 'code name' : '_id').lean();
   if (!family) {
     throw fail('Reference Item Family was not found', 404, 'REFERENCE_FAMILY_NOT_FOUND');
   }
@@ -863,14 +864,19 @@ export async function listItemMasterOptions(companyId, query = {}) {
     if (token) filter.searchTokens = token.slice(0, 24);
   }
   const rows = await ItemMaster.find(filter)
-    .select('_id sku name')
+    .select(withSpecs ? 'sku name baseUom attributes' : '_id sku name')
     .sort({ name: 1, sku: 1 })
     .limit(100)
     .lean();
-  return rows.map(item => ({
-    value: item._id,
-    label: `${item.sku} — ${formatShotName(formatDisplayName(item.name), familyCode)}`,
-  }));
+  const familyId = withSpecs ? { ...family, name: formatShotName(family.name, familyCode) } : null;
+  return rows.map(item => {
+    const name = formatShotName(formatDisplayName(item.name), familyCode);
+    return {
+      value: item._id,
+      label: `${item.sku} — ${name}`,
+      ...(withSpecs ? { name, sku: item.sku, baseUom: item.baseUom, attributes: item.attributes ?? [], familyId } : {}),
+    };
+  });
 }
 
 export async function listItemSetup(companyId) {
