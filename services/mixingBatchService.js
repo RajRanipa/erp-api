@@ -8,7 +8,8 @@ import { factoryDay, factoryOccurrence, factoryOccurrenceFromDate } from '../uti
 import { mixingMaterialName, recordCampaignOperation } from './campaignOperationsService.js';
 
 const CAMPAIGN_FIELDS = 'name status startDate endDate';
-const BATCH_FIELDS = 'campaignId at date time feed batchNo grade materials approvedShortsKg note active voidedAt voidReason';
+const BATCH_FIELDS = 'campaignId at date time feed batchNo grade materials approvedShortsKg note active voidedAt voidReason '
+  + 'warehouseId warehouse inventoryTransactionId inventoryTransactionNo inventoryReversalTransactionId inventoryReversalTransactionNo';
 const MAX_FEED_BATCHES = 100;
 const validGrades = new Set(['1260', '1425']);
 
@@ -94,10 +95,10 @@ export async function listMixingBatches(company, query = {}) {
 }
 
 export async function createMixingBatch(company, actor, key, input = {}) {
-  const { campaignId: requestedCampaign, batchNo, grade, materials, approvedShortsKg, at, date, time, note } = input;
+  const { campaignId: requestedCampaign, batchNo, grade, materials, approvedShortsKg, at, date, time, note, warehouseId } = input;
   const { companyId, campaignId, entryId } = await recordCampaignOperation(
     company, requestedCampaign, actor, key,
-    { type: 'MIX', batchNo, grade, materials, approvedShortsKg, at, date, time, note },
+    { type: 'MIX', batchNo, grade, materials, approvedShortsKg, at, date, time, note, warehouseId },
   );
   const [row, campaign] = await Promise.all([
     CampaignOperationEntry.findOne({ _id: entryId, companyId, campaignId, type: 'MIX' })

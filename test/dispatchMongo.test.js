@@ -11,6 +11,8 @@ import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ItemFamily from '../models/ItemFamily.js';
 import InventoryBalance from '../models/InventoryBalance.js';
+import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
+import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import Party from '../models/Party.js';
 import SalesOrder from '../models/SalesOrder.js';
 import Membership from '../models/Membership.js';
@@ -21,6 +23,7 @@ import Warehouse from '../models/Warehouse.js';
 import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch, removeDispatchScan } from '../services/dispatchService.js';
 import { inventorySerialDetails, listBlanketStockByPacking, listStock, postReceipt } from '../services/inventoryService.js';
 import { assignSalesDispatch, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
+import { recordCampaignOperation, voidCampaignOperation } from '../services/campaignOperationsService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 import { mobilePushSettings, sendMobileTestAlert, sendOperationsPush } from '../services/mobilePushService.js';
 import { getMobileOrderWork, markMobileOrderViewed } from '../services/mobileOrderWorkService.js';
@@ -347,6 +350,60 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     assert.equal(second.orders.length, 1);
     assert.equal(second.nextCursor, null);
     assert.equal(new Set([...first.orders, ...second.orders].map(row => String(row._id))).size, pad.length + 1);
+
+    const campaign = await Campaign.findOne({ companyId, status: 'RUNNING' });
+    const bulkFamily = id();
+    const etFamily = id();
+    const bulkItem = id();
+    const etItem = id();
+    await ItemFamily.collection.insertMany([
+      { _id: bulkFamily, companyId, code: 'BULK', name: 'Bulk Fibre', status: 'active' },
+      { _id: etFamily, companyId, code: 'ET', name: 'ET', status: 'active' },
+    ]);
+    await ItemMaster.collection.insertMany([
+      { _id: bulkItem, familyId: bulkFamily, sku: 'TEST-BULK', name: 'Test Bulk', baseUom: 'bag', catchUom: 'kg', catchMode: 'NOMINAL', nominalFactor: 20 },
+      { _id: etItem, familyId: etFamily, sku: 'TEST-ET', name: 'Test ET', baseUom: 'kg', catchMode: 'NONE' },
+    ].map(item => ({ ...item, companyId, itemClassId, status: 'active',
+      trackingPolicy: { lotTracked: true, serialTracked: false },
+      capabilities: { inventory: true, sellable: true, manufacturable: true },
+      attributes: [{ code: 'classification_temperature', normalizedValue: '1260' }],
+    })));
+    const bulkOutput = { type: 'OUTPUT', outputType: 'BULK', grade: '1260', itemId: String(bulkItem),
+      warehouseId: String(warehouseId), reference: 'BULK-WEIGHING', quantity: 3, weightKg: 61 };
+    await ProductionBlanketRoll.collection.insertOne({ companyId, campaign: campaign._id, recordId: 'PLC-BULK' });
+    await assert.rejects(recordCampaignOperation(companyId, campaign._id, office.userId, 'plc-bulk', {
+      ...bulkOutput, reference: 'PLC-BULK',
+    }), { code: 'CAMPAIGN_OUTPUT_ALREADY_RECEIVED' });
+    const bulk = await recordCampaignOperation(companyId, campaign._id, office.userId, 'bulk', bulkOutput);
+    assert.equal(String((await recordCampaignOperation(companyId, campaign._id, office.userId, 'bulk', bulkOutput)).entryId), String(bulk.entryId));
+    await assert.rejects(recordCampaignOperation(companyId, campaign._id, office.userId, 'second-bulk', bulkOutput),
+      { code: 'CAMPAIGN_OUTPUT_ALREADY_RECEIVED' });
+    const bulkEntry = await CampaignOperationEntry.findById(bulk.entryId).lean();
+    const bulkReceipt = await InventoryTransaction.findById(bulkEntry.outputInventoryTransactionId).lean();
+    assert.equal(bulkReceipt.entries[0].quantity, 3);
+    assert.equal(bulkReceipt.entries[0].catchQuantity, 61);
+    await assert.rejects(voidCampaignOperation(companyId, campaign._id, bulkEntry._id, office.userId, { reason: 'Test' }),
+      { code: 'POSTED_OUTPUT_CANNOT_BE_VOIDED' });
+    await recordCampaignOperation(companyId, campaign._id, office.userId, 'et', {
+      ...bulkOutput, outputType: 'ET', itemId: String(etItem), reference: 'ET-WEIGHING', weightKg: 70,
+    });
+    const bulkSaleInput = { clientId: String(id()), customerId: String(sale.customerId), vehicleNo: 'TEST',
+      lines: [{ itemId: String(bulkItem), quantity: 2 }, { itemId: String(etItem), quantity: 40.5 }] };
+    await assert.rejects(createSalesOrder(seller, { ...bulkSaleInput, clientId: String(id()),
+      lines: [{ itemId: String(bulkItem), quantity: 1.5 }],
+    }), { code: 'WHOLE_UNIT_QUANTITY_REQUIRED' });
+    const countedSale = await createSalesOrder(seller, bulkSaleInput);
+    const countedDispatch = await assignSalesDispatch(office, String(countedSale._id), { ...dispatchInput, clientId: String(id()) });
+    assert.equal(countedDispatch.lines.every(line => line.serialTracked === false), true);
+    assert.equal((await InventoryLot.findById(bulkReceipt.entries[0].lotId)).onHandQuantity, 3);
+    await assert.rejects(completeDispatch(actor, String(countedDispatch._id)), { code: 'DISPATCH_QUANTITIES_UNCONFIRMED' });
+    await completeDispatch(actor, String(countedDispatch._id), { confirmUnserialized: true });
+    await completeDispatch(actor, String(countedDispatch._id), { confirmUnserialized: true });
+    assert.equal((await InventoryLot.findOne({ itemId: bulkItem, companyId })).onHandQuantity, 1);
+    assert.equal((await InventoryLot.findOne({ itemId: etItem, companyId })).onHandQuantity, 29.5);
+    const dispatchedSale = await getSalesOrder(seller, String(countedSale._id), false);
+    assert.equal(dispatchedSale.status, 'DISPATCHED');
+    assert.equal(dispatchedSale.dispatch.transactionIds.length, 2);
   } finally {
     if (previousFcmProject === undefined) delete process.env.ERP_FCM_PROJECT_ID;
     else process.env.ERP_FCM_PROJECT_ID = previousFcmProject;

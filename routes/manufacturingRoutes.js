@@ -14,6 +14,7 @@ import {
   getMixingBatches,
   getMixingMaterialItems,
   getMixingReport,
+  getMixingWarehouses,
   getPendingMixingBatches,
   packBoard,
   postMixingBatch,
@@ -44,6 +45,7 @@ router.post('/orders/:id/board/pack', roleAuth('production:update'), packBoard);
 router.post('/chopping-batches', roleAuth('production:create'), createChoppingBatch);
 router.get('/mixing-batches', roleAuth('production:read'), getMixingBatches);
 router.get('/mixing-batches/items', roleAuth('production:read'), getMixingMaterialItems);
+router.get('/mixing-batches/warehouses', roleAuth('production:read'), getMixingWarehouses);
 router.get('/mixing-batches/report', roleAuth('production:read'), getMixingReport);
 router.get('/mixing-batches/pending', roleAuth('production:read'), getPendingMixingBatches);
 router.post('/mixing-batches', roleAuth('production:read', 'production:create'), postMixingBatch);

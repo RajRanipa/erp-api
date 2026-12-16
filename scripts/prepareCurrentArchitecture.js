@@ -6,6 +6,7 @@ import {
   ITEM_FAMILY_CATALOG,
 } from '../config/itemMasterCatalog.js';
 import InventoryBalance from '../models/InventoryBalance.js';
+import { ensureRunningCampaignIndex } from '../models/Campaign.js';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import FurnaceFeed from '../models/FurnaceFeed.js';
 import InventoryCostBalance from '../models/InventoryCostBalance.js';
@@ -287,6 +288,7 @@ async function removeObsoleteIndexes(db, collectionNames, result) {
 await mongoose.connect(mongoUri, { autoIndex: false });
 
 try {
+  if (apply) await ensureRunningCampaignIndex();
   const db = mongoose.connection.db;
   let names = await existingCollectionNames(db);
   const result = {

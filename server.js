@@ -2,6 +2,7 @@ import express from 'express';
 import dotenv from 'dotenv';
 import connectDB from './config/db.js';
 import mongoose from 'mongoose';
+import { ensureRunningCampaignIndex } from './models/Campaign.js';
 import mobilePushRoutes from './routes/mobilePushRoutes.js';
 import mobileOrderWorkRoutes from './routes/mobileOrderWorkRoutes.js';
 import { startMobilePushWorker } from './services/mobilePushService.js';
@@ -45,6 +46,7 @@ dotenv.config();
 
 // Fail startup before accepting traffic if the database is unavailable.
 await connectDB();
+await ensureRunningCampaignIndex();
 if (backendIncidentsEnabled()) watchBackendDatabase(mongoose.connection);
 await syncPermissionCatalog({ count: false });
 startMobilePushWorker();

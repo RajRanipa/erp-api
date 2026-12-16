@@ -11,6 +11,7 @@ import {
   getCampaignProductionReport,
 } from '../services/productionReportService.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
+import { FACTORY_TIME_ZONE } from '../utils/factoryDate.js';
 
 const companyIdFromRequest = req =>
   req.user?.companyId || req.user?.company?._id || req.user?.company;
@@ -25,14 +26,41 @@ function normalizeDate(d) {
   return x;
 }
 
+function utcCalendarDate(date) {
+  const day = DateTime.fromISO(date, { zone: 'UTC' });
+  return day.isValid && day.year >= 1 ? day.toJSDate() : null;
+}
+
+function normalizeCreateDate(value) {
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return utcCalendarDate(value);
+  }
+  const legacyDate = normalizeDate(value);
+  return legacyDate ? utcCalendarDate(DateTime.fromJSDate(legacyDate).toISODate()) : null;
+}
+
+function factoryToday() {
+  return utcCalendarDate(DateTime.now().setZone(FACTORY_TIME_ZONE).toISODate());
+}
+
+function runningCampaignConflict(err) {
+  if (err.code === 11000 && (err.keyValue?.status === 'RUNNING' || err.keyPattern?.status)) {
+    return new AppError('A campaign is already running. Complete it before starting another.', {
+      statusCode: 409, code: 'CAMPAIGN_ALREADY_RUNNING',
+    });
+  }
+  return err;
+}
+
 export function validateCampaign(req, res, next) {
   const { name, startDate, endDate, status } = req.body || {};
 
   const errors = {};
-  const start = normalizeDate(startDate);
-  const end = normalizeDate(endDate);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const creating = req.method === 'POST';
+  const normalize = creating ? normalizeCreateDate : normalizeDate;
+  const start = normalize(startDate);
+  const end = normalize(endDate);
+  const today = creating ? factoryToday() : normalizeDate(new Date());
 
   if (!name || !String(name).trim()) errors.name = 'Name is required';
 
@@ -61,9 +89,7 @@ export function validateCampaign(req, res, next) {
     return res.status(400).json({ success: false, errors: { endDate: 'End Date cannot be before Start Date' } });
   }
 
-  const mode = req.method === 'POST' ? 'create' : 'edit';
-
-  if (mode === 'create') {
+  if (creating) {
     // On create we enforce PLANNED-like rules by default
     if (isPast(start)) {
       return res.status(400).json({ success: false, errors: { startDate: 'Start Date cannot be in the past' } });
@@ -125,8 +151,8 @@ export const createCampaign = async (req, res) => {
     const doc = new Campaign({
       companyId: companyIdFromRequest(req),
       name: String(name).trim(),
-      startDate: normalizeDate(startDate),
-      endDate: endDate ? normalizeDate(endDate) : undefined,
+      startDate: normalizeCreateDate(startDate),
+      endDate: endDate ? normalizeCreateDate(endDate) : undefined,
       status,
       remarks: remarks || '',
       totalRawIssued: Number(totalRawIssued) || 0,
@@ -138,7 +164,7 @@ export const createCampaign = async (req, res) => {
     const saved = await doc.save();
     return res.status(201).json({ success: true, data: pickCampaign(saved) });
   } catch (err) {
-    return handleError(res, err, req);
+    return handleError(res, runningCampaignConflict(err), req);
   }
 };
 
@@ -365,7 +391,47 @@ export const updateCampaign = async (req, res) => {
     if (!updated) return res.status(404).json({ success: false, message: 'Campaign not found' });
     return res.status(200).json({ success: true, data: pickCampaign(updated) });
   } catch (err) {
-    return handleError(res, err, req);
+    return handleError(res, runningCampaignConflict(err), req);
+  }
+};
+
+export const updateCampaignStatus = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body || {};
+    if (status !== 'RUNNING' && status !== 'COMPLETED') {
+      throw new AppError('Select Running or Completed.', { statusCode: 400, code: 'INVALID_CAMPAIGN_STATUS' });
+    }
+
+    const companyId = companyIdFromRequest(req);
+    if (!companyId) throw new AppError('Company context is required.', { statusCode: 403, code: 'COMPANY_REQUIRED' });
+    const scope = { _id: id, companyId };
+    const today = factoryToday();
+    const starting = status === 'RUNNING';
+    const beforeTomorrow = DateTime.fromJSDate(today, { zone: 'UTC' }).plus({ days: 1 }).toJSDate();
+    const eligible = starting ? { status: 'PLANNED' } : { status: 'RUNNING', startDate: { $lt: beforeTomorrow } };
+    const changes = starting ? {
+      status,
+      startDate: today,
+      endDate: { $cond: [{ $gte: ['$endDate', today] }, '$endDate', '$$REMOVE'] },
+    } : { status, endDate: today };
+    const updated = await Campaign.findOneAndUpdate({ ...scope, ...eligible }, [{ $set: changes }], { new: true }).lean();
+    if (updated) return res.status(200).json({ success: true, data: pickCampaign(updated) });
+
+    const current = await Campaign.findOne(scope).lean();
+    if (!current) throw new AppError('Campaign not found.', { statusCode: 404, code: 'CAMPAIGN_NOT_FOUND' });
+    if (current.status === status) return res.status(200).json({ success: true, data: pickCampaign(current) });
+    if (!starting && current.status === 'RUNNING' && current.startDate >= beforeTomorrow) {
+      throw new AppError('The campaign start date is in the future.', { statusCode: 409, code: 'CAMPAIGN_START_DATE_IN_FUTURE' });
+    }
+    if (current.status === eligible.status) {
+      throw new AppError('Campaign status changed. Refresh and try again.', { statusCode: 409, code: 'CAMPAIGN_STATUS_CONFLICT' });
+    }
+    throw new AppError(starting ? 'Only a planned campaign can be started.' : 'Only a running campaign can be completed.', {
+      statusCode: 409, code: 'CAMPAIGN_STATUS_CONFLICT',
+    });
+  } catch (err) {
+    return handleError(res, runningCampaignConflict(err), req);
   }
 };
 

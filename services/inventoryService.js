@@ -282,11 +282,12 @@ async function checkAccountingStock(companyId, item, quantity, session, context 
       context,
     });
     throw fail(
-      'Accounting stock is insufficient for this issue',
+      `Accounting stock is insufficient for ${item.name}`,
       409,
       'INSUFFICIENT_COST_BALANCE',
       {
         itemId,
+        sku: item.sku,
         requestedQuantity: quantity,
         accountingQuantity: Number(balance?.quantity || 0),
         shortage: roundQuantity(Math.max(0, quantity - Number(balance?.quantity || 0))),
@@ -735,7 +736,10 @@ async function allocateIssueLots(companyId, item, input, quantity, session) {
     }
   }
   if (remaining > EPSILON) {
-    throw fail('Insufficient FIFO lot stock', 409, 'INSUFFICIENT_STOCK', {
+    throw fail(`Insufficient available stock for ${item.name}`, 409, 'INSUFFICIENT_STOCK', {
+      itemId: item._id,
+      sku: item.sku,
+      warehouseId: input.warehouseId,
       requested: quantity,
       shortage: remaining,
     });
@@ -793,7 +797,7 @@ async function issueLine(
   };
 }
 
-async function createPostedTransaction(companyId, actorId, input, entries, session) {
+async function createPostedTransaction(companyId, actorId, input, entries, session, { reversalOf } = {}) {
   const totalValueIn = roundMoney(entries
     .filter(entry => entry.direction === 'IN')
     .reduce((total, entry) => total + entry.value, 0));
@@ -815,6 +819,7 @@ async function createPostedTransaction(companyId, actorId, input, entries, sessi
     totalValueIn,
     totalValueOut,
     processMetrics: input.processMetrics || undefined,
+    reversalOf,
     createdBy: actorId,
   }], { session });
   queueInventoryTransactionAlerts(session, transaction);
@@ -1232,20 +1237,100 @@ export async function postIssueInSession(
   return { transaction, duplicate: false };
 }
 
+async function createMaterialIssue(companyId, actorId, input, session) {
+  if (!Array.isArray(input.lines) || !input.lines.length) {
+    throw fail('At least one material issue line is required', 400, 'ISSUE_LINES_REQUIRED');
+  }
+  const entries = [];
+  for (const line of input.lines) {
+    entries.push(await issueLine(companyId, {
+      referenceType: input.referenceType,
+      referenceId: input.referenceId,
+      ...line,
+    }, session));
+  }
+  return createPostedTransaction(companyId, actorId, { ...input, type: 'ISSUE' }, entries, session);
+}
+
 export async function postMaterialIssue(companyId, actorId, input = {}) {
-  return idempotentPost(companyId, input.idempotencyKey, async session => {
-    if (!Array.isArray(input.lines) || !input.lines.length) {
-      throw fail('At least one material issue line is required', 400, 'ISSUE_LINES_REQUIRED');
+  return idempotentPost(companyId, input.idempotencyKey,
+    session => createMaterialIssue(companyId, actorId, input, session));
+}
+
+export async function postMaterialIssueInSession(companyId, actorId, input, session) {
+  if (!session) throw fail('A MongoDB session is required', 500, 'SESSION_REQUIRED');
+  const existing = await findExisting(companyId, input.idempotencyKey, session);
+  return existing
+    ? { transaction: existing, duplicate: true }
+    : { transaction: await createMaterialIssue(companyId, actorId, input, session), duplicate: false };
+}
+
+export async function reverseMixingMaterialIssueInSession(companyId, actorId, input, session) {
+  if (!session) throw fail('A MongoDB session is required', 500, 'SESSION_REQUIRED');
+  const existing = await findExisting(companyId, input.idempotencyKey, session);
+  if (existing) {
+    if (existing.referenceType !== 'MIXING_BATCH_REVERSAL'
+      || existing.referenceId !== String(input.referenceId)
+      || String(existing.reversalOf) !== String(input.issueTransactionId)) {
+      throw fail('This batch stock reference is used by another transaction', 409, 'MIXING_STOCK_REFERENCE_CONFLICT');
     }
-    const entries = [];
-    for (const line of input.lines) {
-      entries.push(await issueLine(companyId, line, session));
+    return existing;
+  }
+  const issue = await InventoryTransaction.findOne({
+    _id: input.issueTransactionId,
+    companyId,
+    type: 'ISSUE',
+    referenceType: 'MIXING_BATCH',
+    referenceId: String(input.referenceId),
+  }).session(session).lean();
+  if (!issue?.entries?.length) {
+    throw fail('The original stock issue for this mix was not found', 409, 'MIXING_STOCK_ISSUE_NOT_FOUND');
+  }
+  const entries = [];
+  for (const line of issue.entries) {
+    if (line.direction !== 'OUT' || line.serialIds?.length || !line.allocations?.length) {
+      throw fail('The original material issue could not be restored', 409, 'MIXING_STOCK_ISSUE_INVALID');
     }
-    return createPostedTransaction(companyId, actorId, {
-      ...input,
-      type: 'ISSUE',
-    }, entries, session);
-  });
+    const { itemId, warehouseId, baseUom, catchUom } = line;
+    const item = { _id: itemId, baseUom, catchUom };
+    let restoredQuantity = 0;
+    let restoredValue = 0;
+    for (const allocation of line.allocations) {
+      const lot = await InventoryLot.findOne({ _id: allocation.lotId, companyId, itemId, warehouseId }).session(session);
+      if (!lot) throw fail('An original material lot could not be restored', 409, 'MIXING_STOCK_LOT_NOT_FOUND');
+      lot.onHandQuantity = roundQuantity(lot.onHandQuantity + allocation.quantity);
+      lot.remainingValue = roundMoney(lot.remainingValue + allocation.value);
+      if (allocation.catchQuantity != null) {
+        lot.onHandCatchQuantity = roundQuantity((lot.onHandCatchQuantity || 0) + allocation.catchQuantity);
+      }
+      lot.status = 'OPEN';
+      await lot.save({ session });
+      const { bin, qualityStatus, processStatus } = lot;
+      await applyBalance({
+        companyId, item, warehouseId, bin, lot, qualityStatus, processStatus,
+        quantityDelta: allocation.quantity, catchDelta: allocation.catchQuantity ?? null, session,
+      });
+      restoredQuantity = roundQuantity(restoredQuantity + allocation.quantity);
+      // Carry forward the rounded cumulative value so multiple lots restore the original issue value exactly.
+      const cumulativeValue = roundMoney(line.value * restoredQuantity / line.quantity);
+      entries.push({
+        direction: 'IN', itemId, warehouseId, bin, qualityStatus, processStatus,
+        quantity: allocation.quantity, catchQuantity: allocation.catchQuantity,
+        baseUom, catchUom, unitCost: line.unitCost, value: roundMoney(cumulativeValue - restoredValue),
+        lotId: lot._id, lotNo: lot.lotNo,
+      });
+      restoredValue = cumulativeValue;
+    }
+    if (restoredQuantity !== line.quantity) {
+      throw fail('The original material issue could not be restored', 409, 'MIXING_STOCK_ISSUE_INVALID');
+    }
+    await addAccountingValue(companyId, itemId, line.quantity, line.value, session);
+  }
+  return createPostedTransaction(companyId, actorId, {
+    ...input,
+    type: 'ADJUSTMENT',
+    referenceType: 'MIXING_BATCH_REVERSAL',
+  }, entries, session, { reversalOf: issue._id });
 }
 
 export async function postTransfer(companyId, actorId, input = {}) {
@@ -1816,6 +1901,20 @@ export async function listTransactions(companyId, query = {}) {
   const filter = { companyId };
   if (query.type) filter.type = normalizeCode(query.type);
   if (query.itemId) filter['entries.itemId'] = query.itemId;
+  if (query.referenceType) filter.referenceType = normalizeCode(query.referenceType);
+  if (query.transactionId != null) {
+    if (!mongoose.isObjectIdOrHexString(query.transactionId)) {
+      throw fail('Select a valid stock movement', 400, 'INVALID_INVENTORY_MOVEMENT');
+    }
+    filter._id = query.transactionId;
+  }
+  if (query.before != null || query.beforeId != null) {
+    const before = typeof query.before === 'string' ? new Date(query.before) : null;
+    if (!before || !Number.isFinite(before.getTime()) || !mongoose.isObjectIdOrHexString(query.beforeId)) {
+      throw fail('Select a valid stock movement page', 400, 'INVALID_INVENTORY_MOVEMENT_CURSOR');
+    }
+    filter.$or = [{ effectiveAt: { $lt: before } }, { effectiveAt: before, _id: { $lt: query.beforeId } }];
+  }
   return InventoryTransaction.find(filter)
     .populate('entries.itemId', 'sku name')
     .populate('entries.warehouseId', 'code name')

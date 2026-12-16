@@ -191,7 +191,7 @@ async function summariseOutput({ companyId, campaign, entries }) {
     const gatewayMatch = [entry.gatewayRef, entry.reference]
       .map(ref => observedReferences.get(code(ref))).find(Boolean);
     const possibleDuplicate = observedShifts.has(shiftKey(output));
-    const reconciled = possibleDuplicate && dateOf(entry.reconciledAt);
+    const reconciled = possibleDuplicate && (entry.outputInventoryTransactionId || dateOf(entry.reconciledAt));
     if (gatewayMatch || (possibleDuplicate && !reconciled)) {
       coverage.manualWithheld += 1;
       if (gatewayMatch) coverage.manualMatched += 1;

@@ -6,6 +6,7 @@ import {
   listCampaigns,
   getCampaignById,
   updateCampaign,
+  updateCampaignStatus,
   deleteCampaign,
   validateCampaign,
   activeCampaigns,
@@ -62,6 +63,8 @@ router.get('/:id', roleAuth('campaigns:read'), getCampaignById);
 
 // POST /api/campaigns
 router.post('/', roleAuth('campaigns:create'), validateCampaign, createCampaign);
+
+router.put('/:id/status', roleAuth('campaigns:update'), updateCampaignStatus);
 
 // PUT /api/campaigns/:id
 router.put('/:id', roleAuth('campaigns:update'), validateCampaign, updateCampaign);

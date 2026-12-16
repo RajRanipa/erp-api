@@ -22,3 +22,13 @@ test('dispatch completion requires the exact item mix and one unique serial per 
   assert.equal(dispatchIsFullyScanned(lines, [scans[0], scans[0], scans[2]]), false);
   assert.equal(dispatchIsFullyScanned(lines, [...scans.slice(0, 2), { ...scans[2], itemId: 'wrong' }]), false);
 });
+
+test('dispatch only requires scans for lines that use serial labels', () => {
+  const bulk = { itemId: 'bulk', quantity: 4, serialTracked: false };
+  const roll = { itemId: 'blanket', quantity: 1 };
+  const rollScan = { itemId: 'blanket', serialNo: 'a' };
+  assert.equal(dispatchIsFullyScanned([bulk], []), true);
+  assert.equal(dispatchIsFullyScanned([roll, bulk], [rollScan]), true);
+  assert.equal(dispatchIsFullyScanned([roll, bulk], []), false);
+  assert.equal(dispatchIsFullyScanned([roll, bulk], [rollScan, { itemId: 'bulk', serialNo: 'b' }]), false);
+});

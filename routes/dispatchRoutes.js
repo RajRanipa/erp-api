@@ -25,7 +25,8 @@ router.get('/mine/:id', dispatcher, reply(req => getDispatchLoadDetails(req.user
 router.post('/mine/:id/scans', dispatcher, reply(req =>
   captureScan(req.user, req.params.id, req.body?.code, { summary: req.query.summary === '1' })));
 router.delete('/mine/:id/scans/:serial', dispatcher, reply(req => removeDispatchScan(req.user, req.params.id, req.params.serial)));
-router.post('/mine/:id/complete', dispatcher, reply(req => completeDispatch(req.user, req.params.id)));
+router.post('/mine/:id/complete', dispatcher, reply(req =>
+  completeDispatch(req.user, req.params.id, { confirmUnserialized: req.body?.confirmUnserialized })));
 router.get('/assignees', office, reply(req => dispatchAssignees(req.user.companyId)));
 router.get('/orders', office, reply(req => listDispatch(req.user, true, req.query.status, {
   compact: req.query.view === 'summary',

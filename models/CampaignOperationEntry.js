@@ -18,6 +18,12 @@ const feedSchema = new Schema({
   time: { type: String, default: null },
 }, { _id: false });
 
+const warehouseSnapshotSchema = new Schema({
+  _id: { ...ref('Warehouse'), required: true },
+  code: String,
+  name: String,
+}, { _id: false });
+
 const entrySchema = new Schema({
   companyId: { ...ref('Company'), required: true, immutable: true },
   campaignId: { ...ref('Campaign'), required: true, immutable: true },
@@ -35,6 +41,12 @@ const entrySchema = new Schema({
   time: String,
   materials: { type: [materialSchema], default: undefined },
   approvedShortsKg: Number,
+  warehouseId: ref('Warehouse'),
+  warehouse: warehouseSnapshotSchema,
+  inventoryTransactionId: ref('InventoryTransaction'),
+  inventoryTransactionNo: String,
+  inventoryReversalTransactionId: ref('InventoryTransaction'),
+  inventoryReversalTransactionNo: String,
   feed: feedSchema,
   meterRole: { type: String, enum: ['START', 'READING', 'END'] },
   kwh: Number,
@@ -46,6 +58,9 @@ const entrySchema = new Schema({
   uom: String,
   quantity: Number,
   weightKg: Number,
+  outputWarehouseId: ref('Warehouse'),
+  outputInventoryTransactionId: ref('InventoryTransaction'),
+  outputInventoryTransactionNo: String,
   reference: String,
   gatewayRef: String,
   idempotencyKey: { type: String, required: true, select: false },

@@ -7,7 +7,9 @@ const line = new Schema({
   itemId: ref('ItemMaster'),
   sku: String,
   name: String,
-  quantity: { type: Number, required: true, min: 1 },
+  quantity: { type: Number, required: true, min: 0.000001 },
+  baseUom: String,
+  serialTracked: Boolean,
   lotNo: String,
   packingKey: String,
 }, { _id: false });

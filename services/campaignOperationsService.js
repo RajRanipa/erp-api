@@ -3,11 +3,16 @@ import mongoose from 'mongoose';
 import { DateTime } from 'luxon';
 import Campaign from '../models/Campaign.js';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
+import InventoryLot from '../models/InventoryLot.js';
+import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
+import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
+import Warehouse from '../models/Warehouse.js';
 import { AppError } from '../utils/errorHandler.js';
 import { FACTORY_TIME_ZONE, factoryOccurrence, factoryOccurrenceFromDate } from '../utils/factoryDate.js';
 import { stockItemSearchFilter } from './itemMasterService.js';
+import { postMaterialIssueInSession, postReceiptInSession, reverseMixingMaterialIssueInSession, runTransaction } from './inventoryService.js';
 import {
   buildCampaignOperationsSummary, buildCampaignTimelineSummary,
 } from './campaignOperationsSummary.js';
@@ -16,6 +21,7 @@ const ENTRY_TYPES = ['MIX', 'METER', 'GRADE', 'PAUSE', 'RESUME', 'OUTPUT'];
 const GRADES = ['1260', 'INTERMEDIATE', '1425'];
 const MIX_FAMILIES = ['ALUMINA', 'SILICA', 'ZIRCONIA', 'SHORTS'];
 const OUTPUT_FAMILIES = ['BLANKET', 'BULK', 'ET', 'MODULE_STRIP'];
+const STOCK_OUTPUT_TYPES = ['BULK', 'ET', 'NC', 'MODULE_STRIP'];
 const FINISHED_FAMILIES = ['BLANKET', 'BULK', 'BOARD', 'MODULE'];
 const COUNTED_UNITS = ['roll', 'rolls', 'bag', 'bags', 'nos', 'pieces', 'piece', 'pcs', 'pc', 'box'];
 const NORMAL_PRIORITY = 2;
@@ -92,7 +98,7 @@ function itemSelection(filter, withSpecs) {
     .populate('familyId', withSpecs ? 'code name' : 'code').lean();
 }
 
-async function findItems(companyId, families, { ids, search, alternateSearch, limit = 50, withSpecs = false, uom } = {}) {
+async function findItems(companyId, families, { ids, search, alternateSearch, limit = 50, withSpecs = false, uom, grade } = {}) {
   const familyRows = await ItemFamily.find({ companyId, code: { $in: families }, status: 'active' })
     .select('_id').lean();
   const filter = {
@@ -103,6 +109,7 @@ async function findItems(companyId, families, { ids, search, alternateSearch, li
   };
   if (ids) filter._id = { $in: ids };
   if (uom) filter.baseUom = uom;
+  if (grade) filter.attributes = { $elemMatch: { code: 'classification_temperature', normalizedValue: grade } };
   if (search) {
     const match = stockItemSearchFilter(search);
     Object.assign(filter, alternateSearch && alternateSearch !== search
@@ -165,7 +172,9 @@ export async function getCampaignOperationItems(companyId, id, query = {}) {
   if (kind === 'MIX') return findMixingMaterialItems(companyId, query);
   const families = kind === 'OUTPUT' ? FINISHED_FAMILIES : OUTPUT_FAMILIES;
   const search = text(query.search, 'Search', 100);
-  return findItems(companyId, families, { search, withSpecs: kind === 'OUTPUT' });
+  const selectedFamilies = query.familyCode == null ? families : [choose(query.familyCode, families, 'item family')];
+  const grade = query.grade == null ? undefined : choose(query.grade, ['1260', '1425'], 'item grade');
+  return findItems(companyId, selectedFamilies, { search, grade, withSpecs: true });
 }
 
 export function findMixingMaterialItems(company, query = {}) {
@@ -173,6 +182,29 @@ export function findMixingMaterialItems(company, query = {}) {
   const search = text(query.search, 'Search', 100);
   const alternateSearch = search.replace(/\b(shots?|shorts?)\b/gi, match => /^shot/i.test(match) ? 'shorts' : 'shots');
   return findItems(companyId, MIX_FAMILIES, { search, alternateSearch, limit: search ? 50 : 100, uom: 'kg', withSpecs: true });
+}
+
+function activeWarehouseOptions(companyId) {
+  return Warehouse.find({ companyId, status: 'active' }).select('code name').sort({ name: 1, code: 1 });
+}
+
+export function listMixingWarehouses(company) {
+  return activeWarehouseOptions(objectId(company, 'company identifier')).lean();
+}
+
+async function resolveMixingWarehouse(companyId, warehouseId, session) {
+  const available = activeWarehouseOptions(companyId).session(session);
+  if (warehouseId) {
+    const [selected] = await available.where('_id').equals(warehouseId).limit(1).lean();
+    if (selected) return selected;
+    throw fail('Choose an active material warehouse for this company', 'INVALID_MIXING_WAREHOUSE', 404);
+  }
+  const warehouses = await available.limit(2).lean();
+  if (warehouses.length === 1) return warehouses[0];
+  if (!warehouses.length) {
+    throw fail('Set up an active material warehouse before recording a mix', 'MIXING_WAREHOUSE_REQUIRED', 409);
+  }
+  throw fail('Choose the warehouse the mixing materials came from', 'MIXING_WAREHOUSE_REQUIRED');
 }
 
 export async function getCampaignOperations(company, id, { view } = {}) {
@@ -184,7 +216,7 @@ export async function getCampaignOperations(company, id, { view } = {}) {
   const operatorView = view === 'log';
   const entriesQuery = CampaignOperationEntry.find({ companyId, campaignId }).sort({ at: -1, _id: -1 }).lean();
   if (operatorView) entriesQuery.limit(60);
-  const [history, entries, mixItems, outputGroups, timeline] = await Promise.all([
+  const [history, entries, mixItems, outputGroups, timeline, outputWarehouses] = await Promise.all([
     planHistoryWithItemSpecs(companyId, operationsPlan?.history ?? []),
     entriesQuery,
     operatorView && source.status === 'RUNNING' ? findItems(companyId, MIX_FAMILIES, { limit: 100 }) : [],
@@ -193,6 +225,7 @@ export async function getCampaignOperations(company, id, { view } = {}) {
     operatorView ? CampaignOperationEntry.find({
       companyId, campaignId, active: true, type: { $in: ['METER', 'PAUSE', 'RESUME'] },
     }).sort({ at: 1, _id: 1 }).lean() : [],
+    source.status === 'RUNNING' ? activeWarehouseOptions(companyId).lean() : [],
   ]);
   const targets = history.at(-1)?.targets ?? [];
   const presentedEntries = entries.map(entry => entry.type !== 'MIX' ? entry : {
@@ -208,7 +241,7 @@ export async function getCampaignOperations(company, id, { view } = {}) {
     plan: { revision, targets, history: [...history].reverse() },
     entries: presentedEntries,
     summary,
-    options: { mixItems: mixItems.filter(item => item.uom === 'kg'), outputItems: outputGroups.flat() },
+    options: { mixItems: mixItems.filter(item => item.uom === 'kg'), outputItems: outputGroups.flat(), outputWarehouses },
   };
 }
 
@@ -342,13 +375,67 @@ async function outputFields(companyId, input) {
   }
   const weightKg = number(input.weightKg, 'Output weight');
   const uom = item?.uom ?? { BLANKET: 'roll', BULK: 'bag', ET: 'kg', NC: 'roll', MODULE_STRIP: 'nos' }[outputType];
+  const gatewayRef = text(input.gatewayRef, 'Gateway record reference', 160) || undefined;
+  const outputWarehouseId = input.warehouseId == null || input.warehouseId === ''
+    ? undefined : objectId(input.warehouseId, 'output warehouse');
+  if (outputWarehouseId && (!item || !STOCK_OUTPUT_TYPES.includes(outputType) || gatewayRef)) {
+    throw fail('Choose a mapped product and a separate manual output for the stock receipt', 'INVALID_CAMPAIGN_OUTPUT_RECEIPT');
+  }
   return {
     outputType, grade, uom, weightKg,
-    quantity: outputType === 'ET' ? weightKg : number(input.quantity, 'Output quantity', { whole: true }),
+    quantity: uom === 'kg' ? weightKg : number(input.quantity, 'Output quantity', { whole: true }),
     itemId: item?.itemId, name: item?.name, sku: item?.sku,
     reference: text(input.reference, 'Output reference', 120, true).toUpperCase(),
-    gatewayRef: text(input.gatewayRef, 'Gateway record reference', 160) || undefined,
+    gatewayRef, outputWarehouseId,
   };
+}
+
+async function receiveCampaignOutput(entry, session) {
+  const { companyId, campaignId, by, itemId, outputType, outputWarehouseId, reference } = entry;
+  const machineReferences = [{ recordId: reference }, { inventorySerialNo: reference }];
+  if (mongoose.isObjectIdOrHexString(reference)) machineReferences.push({ _id: reference });
+  const composite = /^([^:]+):([^:]+):(\d+)$/.exec(reference);
+  if (composite) {
+    const [, gatewayId, recordId, scaleNo] = composite;
+    machineReferences.push({ gatewayId, recordId, scaleNo: Number(scaleNo) });
+  }
+  const collation = { locale: 'en', strength: 2 };
+  const machineRecorded = await ProductionBlanketRoll.exists({ companyId, campaign: campaignId, $or: machineReferences })
+    .collation(collation).session(session);
+  const receipts = await InventoryTransaction.find({
+    companyId, referenceId: reference, 'entries.itemId': itemId,
+    referenceType: { $in: ['MANUAL_PRODUCTION', 'GATEWAY_FALLBACK', 'CAMPAIGN_OUTPUT'] },
+  }).select('entries.lotId').collation(collation).session(session).lean();
+  const priorLotIds = receipts.flatMap(receipt => receipt.entries.map(line => line.lotId).filter(Boolean));
+  if (machineRecorded || (priorLotIds.length > 0 && await InventoryLot.exists({
+    companyId, campaignId, itemId, _id: { $in: priorLotIds },
+  }).session(session))) {
+    throw fail('This output reference already exists in production or stock', 'CAMPAIGN_OUTPUT_ALREADY_RECEIVED', 409);
+  }
+  const item = await ItemMaster.findOne({
+    companyId, _id: itemId, status: 'active', 'capabilities.manufacturable': true,
+  }).select('catchUom baseUom').session(session).lean();
+  if (!item) throw fail('Choose an active manufacturable output item', 'INVALID_CAMPAIGN_OUTPUT_RECEIPT');
+  const status = outputType === 'NC' ? 'REJECTED' : 'AVAILABLE';
+  const { transaction } = await postReceiptInSession(companyId, by, {
+    idempotencyKey: `campaign-output:${campaignId}:${outputType}:${reference}`,
+    itemId,
+    warehouseId: outputWarehouseId,
+    campaignId,
+    quantity: entry.quantity,
+    catchQuantity: item.catchUom === 'kg' && item.baseUom !== 'kg' ? entry.weightKg : undefined,
+    sourceType: 'CAMPAIGN_OUTPUT',
+    sourceId: String(entry._id),
+    referenceType: 'CAMPAIGN_OUTPUT',
+    referenceId: reference,
+    manufacturedAt: entry.at,
+    effectiveAt: entry.at,
+    qualityStatus: status,
+    processStatus: status,
+    note: entry.note,
+  }, session);
+  entry.outputInventoryTransactionId = transaction._id;
+  entry.outputInventoryTransactionNo = transaction.transactionNo;
 }
 
 async function entryFields(companyId, campaign, input) {
@@ -364,6 +451,8 @@ async function entryFields(companyId, campaign, input) {
       ...common,
       ...factoryOccurrenceFromDate(at),
       ...(occurrence && { date: occurrence.date, time: occurrence.time }),
+      warehouseId: input.warehouseId == null || input.warehouseId === ''
+        ? undefined : objectId(input.warehouseId, 'material warehouse'),
       ...await mixFields(companyId, input),
     };
     case 'OUTPUT': return { ...common, ...await outputFields(companyId, input) };
@@ -411,18 +500,38 @@ const timelineType = type => ['PAUSE', 'RESUME'].includes(type) ? { $in: ['PAUSE
 const isTimeline = type => ['PAUSE', 'RESUME', 'METER'].includes(type);
 
 async function withCampaignLock(companyId, campaignId, allowCompleted, callback) {
-  const session = await mongoose.startSession();
-  try {
-    return await session.withTransaction(async () => {
-      const campaign = await Campaign.findOneAndUpdate({
-        companyId, _id: campaignId, status: { $in: allowCompleted ? ['RUNNING', 'COMPLETED'] : ['RUNNING'] },
-      }, { $inc: { operationsEntryVersion: 1 } }, { session, new: true }).lean();
-      if (!campaign) throw fail('Entries require a running Campaign', 'CAMPAIGN_NOT_RUNNING', 409);
-      return callback(campaign, session);
-    });
-  } finally {
-    await session.endSession();
+  return runTransaction(async session => {
+    const campaign = await Campaign.findOneAndUpdate({
+      companyId, _id: campaignId, status: { $in: allowCompleted ? ['RUNNING', 'COMPLETED'] : ['RUNNING'] },
+    }, { $inc: { operationsEntryVersion: 1 } }, { session, new: true }).lean();
+    if (!campaign) throw fail('Entries require a running Campaign', 'CAMPAIGN_NOT_RUNNING', 409);
+    return callback(campaign, session);
+  });
+}
+
+async function issueMixingMaterials(entry, session) {
+  const warehouse = await resolveMixingWarehouse(entry.companyId, entry.warehouseId, session);
+  const { transaction } = await postMaterialIssueInSession(entry.companyId, entry.by, {
+    idempotencyKey: `mixing-materials:${entry._id}`,
+    referenceType: 'MIXING_BATCH',
+    referenceId: String(entry._id),
+    note: `Materials used in ${entry.batchNo}`,
+    lines: entry.materials.map(material => ({
+      itemId: material.itemId,
+      warehouseId: warehouse._id,
+      quantity: material.weightKg,
+    })),
+  }, session);
+  if (transaction.type !== 'ISSUE' || transaction.referenceType !== 'MIXING_BATCH'
+    || transaction.referenceId !== String(entry._id)) {
+    throw fail('This batch stock reference is used by another transaction', 'MIXING_STOCK_REFERENCE_CONFLICT', 409);
   }
+  return {
+    warehouseId: warehouse._id,
+    warehouse,
+    inventoryTransactionId: transaction._id,
+    inventoryTransactionNo: transaction.transactionNo,
+  };
 }
 
 function sameRequest(existing, requestHash) {
@@ -468,7 +577,10 @@ export async function recordCampaignOperation(company, id, actor, key, input = {
         throw fail('The closing reading is before a recorded production event', 'FURNACE_END_BEFORE_EVENT', 409);
       }
       const entry = { _id, ...identity, by, requestHash, ...fields };
-      if (entry.type === 'MIX' && !entry.batchNo) entry.batchNo = `MIX-${_id.toString().toUpperCase()}`;
+      if (entry.type === 'MIX') {
+        entry.batchNo ||= `MIX-${_id.toString().toUpperCase()}`;
+        Object.assign(entry, await issueMixingMaterials(entry, session));
+      }
       if (isTimeline(fields.type)) {
         const timeline = await CampaignOperationEntry.find({
           companyId, campaignId, active: true, type: timelineType(fields.type),
@@ -477,6 +589,7 @@ export async function recordCampaignOperation(company, id, actor, key, input = {
         timeline.sort((left, right) => left.at - right.at || String(left._id).localeCompare(String(right._id)));
         validateTimeline(timeline);
       }
+      if (entry.outputWarehouseId) await receiveCampaignOutput(entry, session);
       await CampaignOperationEntry.create([entry], { session });
       return _id;
     });
@@ -506,8 +619,23 @@ export async function voidCampaignOperation(company, id, entryId, actor, input =
     const entry = await CampaignOperationEntry.findOne({ companyId, campaignId, _id }).session(session).lean();
     if (!entry) throw fail('Production entry not found', 'CAMPAIGN_ENTRY_NOT_FOUND', 404);
     if (!entry.active) return;
+    if (entry.outputInventoryTransactionId) {
+      throw fail('This output has a posted stock receipt and requires an inventory correction', 'POSTED_OUTPUT_CANNOT_BE_VOIDED', 409);
+    }
     if (entry.type === 'MIX' && entry.feed) {
       throw fail('This batch is linked to a recorded furnace feed and cannot be voided here', 'FED_BATCH_CANNOT_BE_VOIDED', 409);
+    }
+    const voidFields = { active: false, voidedAt: new Date(), voidedBy, voidReason };
+    if (entry.type === 'MIX' && entry.inventoryTransactionId) {
+      const reversal = await reverseMixingMaterialIssueInSession(companyId, voidedBy, {
+        idempotencyKey: `reverse-mixing-materials:${_id}`,
+        referenceId: String(_id),
+        issueTransactionId: entry.inventoryTransactionId,
+        reason: voidReason,
+        note: `Stock restored when ${entry.batchNo} was voided`,
+      }, session);
+      voidFields.inventoryReversalTransactionId = reversal._id;
+      voidFields.inventoryReversalTransactionNo = reversal.transactionNo;
     }
     if (isTimeline(entry.type)) {
       const timeline = await CampaignOperationEntry.find({
@@ -516,7 +644,7 @@ export async function voidCampaignOperation(company, id, entryId, actor, input =
       validateTimeline(timeline);
     }
     await CampaignOperationEntry.updateOne({ companyId, campaignId, _id }, {
-      $set: { active: false, voidedAt: new Date(), voidedBy, voidReason },
+      $set: voidFields,
     }, { session });
   });
   return getCampaignOperations(companyId, campaignId);

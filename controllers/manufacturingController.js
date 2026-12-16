@@ -18,7 +18,7 @@ import {
 } from '../services/manufacturingService.js';
 import { sendCreated, sendSuccess } from '../utils/apiResponse.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
-import { findMixingMaterialItems } from '../services/campaignOperationsService.js';
+import { findMixingMaterialItems, listMixingWarehouses } from '../services/campaignOperationsService.js';
 import {
   createMixingBatch, getMixingBatchReport, listMixingBatches, listPendingMixingBatches, recordFurnaceFeed,
 } from '../services/mixingBatchService.js';
@@ -179,6 +179,9 @@ export const getMixingBatches = execute(async (req, res) =>
 
 export const getMixingMaterialItems = execute(async (req, res) =>
   sendSuccess(res, { data: await findMixingMaterialItems(companyIdFromRequest(req), req.query) }));
+
+export const getMixingWarehouses = execute(async (req, res) =>
+  sendSuccess(res, { data: await listMixingWarehouses(companyIdFromRequest(req)) }));
 
 export const postMixingBatch = execute(async (req, res) =>
   sendCreated(res, {

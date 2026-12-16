@@ -3,6 +3,13 @@
 
 import mongoose from 'mongoose';
 
+const runningCampaignIndexKeys = { companyId: 1, status: 1 };
+const runningCampaignIndexOptions = {
+  unique: true,
+  background: true,
+  partialFilterExpression: { status: 'RUNNING' },
+};
+
 const targetAttributeSchema = new mongoose.Schema({
   code: String,
   normalizedValue: String,
@@ -80,16 +87,19 @@ const campaignSchema = mongoose.Schema(
 
 campaignSchema.index({ companyId: 1, startDate: 1 });
 
-campaignSchema.index(
-  { companyId: 1, status: 1 },
-  {
-    unique: true,
-    partialFilterExpression: {
-      status: "RUNNING"
-    }
+campaignSchema.index(runningCampaignIndexKeys, runningCampaignIndexOptions);
+
+const Campaign = mongoose.model('Campaign', campaignSchema);
+
+export async function ensureRunningCampaignIndex() {
+  try {
+    await Campaign.collection.createIndex(runningCampaignIndexKeys, runningCampaignIndexOptions);
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    throw new Error('The running campaign index could not be created because a company has multiple running campaigns.', {
+      cause: error,
+    });
   }
-);
+}
 
-export default mongoose.model('Campaign', campaignSchema);
-
-// at one time i want only one campaign running is this possible ??
+export default Campaign;

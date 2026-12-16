@@ -25,7 +25,8 @@ const reply = (operation, statusCode = 200) => async (req, res) => {
 router.use(auth);
 router.get('/customers', roleAuth('salesorders:submit'), reply(req => findSalesCustomers(req.user, req.query.search)));
 // Backward compatibility for installed APKs; new clients use Inventory's sales-picker view.
-router.get('/items', roleAuth('salesorders:submit'), reply(req => findSalesItems(req.user, req.query.search)));
+router.get('/items', roleAuth('salesorders:submit'), reply(req =>
+  findSalesItems(req.user, req.query.search, { includeUnserialized: false })));
 router.get('/', readOrders, reply(req => listSalesOrders(req.user, office(req.user), req.query)));
 router.post('/', roleAuth('salesorders:submit'), reply(req => createSalesOrder(req.user, req.body || {}), 201));
 router.get('/:id', readOrders, reply(req => getSalesOrder(req.user, req.params.id, office(req.user))));

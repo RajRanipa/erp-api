@@ -5,7 +5,8 @@ const ref = (model, required = true) => ({ type: Schema.Types.ObjectId, ref: mod
 const line = new Schema({
   itemId: ref('ItemMaster'), name: String, sku: String, baseUom: String,
   attributes: [Schema.Types.Mixed],
-  quantity: { type: Number, required: true, min: 1 },
+  quantity: { type: Number, required: true, min: 0.000001 },
+  serialTracked: Boolean,
 }, { _id: false });
 
 const order = new Schema({

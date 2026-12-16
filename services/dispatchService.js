@@ -18,6 +18,25 @@ import { mobilePushConfigured, queueMobileAlert } from './mobilePushService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_DISPATCH') =>
   new AppError(message, { statusCode, code });
+const countedUnits = new Set(['roll', 'rolls', 'bag', 'bags', 'nos', 'piece', 'pieces', 'pcs', 'pc', 'box', 'boxes', 'unit', 'units']);
+const needsScan = line => line.serialTracked !== false;
+
+export function validOrderQuantity(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    && Number.isSafeInteger(Math.round(value * 1e6)) && Number(value.toFixed(6)) === value;
+}
+
+export function validateOrderLineQuantities(lines) {
+  let labels = 0;
+  for (const line of lines) {
+    const serialized = needsScan(line);
+    if ((serialized || countedUnits.has(line.baseUom)) && !Number.isInteger(line.quantity)) {
+      throw fail(`Enter a whole quantity for ${line.name || line.sku || 'this item'}`, 400, 'WHOLE_UNIT_QUANTITY_REQUIRED');
+    }
+    if (serialized) labels += line.quantity;
+  }
+  if (labels > 1000) throw fail('Use at most 1,000 labels per order', 400, 'ORDER_LABEL_LIMIT');
+}
 
 const requireId = (value, field) => {
   if (typeof value !== 'string' || !/^[a-f\d]{24}$/i.test(value)) {
@@ -79,7 +98,7 @@ export async function createDispatch(actor, input, { session = null, salesOrderI
     throw fail('Enter between 1 and 30 unique item lines');
   }
   const lines = input.lines.map(row => {
-    if (!row || !Number.isSafeInteger(row.quantity) || row.quantity < 1) throw fail('Enter whole roll quantities');
+    if (!validOrderQuantity(row?.quantity)) throw fail('Enter a positive quantity for every item');
     return {
       itemId: requireId(row.itemId, 'item'), quantity: row.quantity,
       lotNo: text(row.lotNo, 120, 'stock lot', false),
@@ -87,14 +106,12 @@ export async function createDispatch(actor, input, { session = null, salesOrderI
     };
   });
   const ids = new Set(lines.map(row => row.itemId));
-  if (ids.size !== lines.length || lines.reduce((sum, row) => sum + row.quantity, 0) > 1000) {
-    throw fail('Use one line per item and at most 1000 labels per order');
-  }
+  if (ids.size !== lines.length) throw fail('Use one line per item');
   const warehouse = await Warehouse.exists({ companyId, _id: warehouseId, status: 'active' }).session(session);
   const assignee = await resolveAccessContext({ userId: assignedTo, companyId });
   const items = await ItemMaster.find({ companyId, _id: { $in: [...ids] }, status: 'active',
-      'trackingPolicy.serialTracked': true, 'capabilities.inventory': true })
-      .select('sku name').session(session).lean();
+    'capabilities.inventory': true, $or: [{ 'capabilities.sellable': true }, { 'trackingPolicy.serialTracked': true }],
+  }).select('sku name baseUom trackingPolicy.serialTracked').session(session).lean();
   if (!warehouse) throw fail('Warehouse is unavailable');
   if (!assignee?.user?.isVerified || assignee.user.status !== 'active'
       || assignee.membership?.status !== 'active' || assignee.role?.status !== 'active'
@@ -102,13 +119,18 @@ export async function createDispatch(actor, input, { session = null, salesOrderI
       || !(assignee.isOwner || permissionImplies(new Set(assignee.permissions), 'dispatch:execute'))) {
     throw fail('Choose an active dispatcher with Dispatch execution permission');
   }
-  if (items.length !== ids.size) throw fail('All lines must use active serial-tracked items');
+  if (items.length !== ids.size) throw fail('Choose active sellable or serial-tracked stock items');
   const itemById = new Map(items.map(item => [String(item._id), item]));
+  const dispatchLines = lines.map(row => {
+    const { sku, name, baseUom, trackingPolicy } = itemById.get(row.itemId);
+    return { ...row, sku, name, baseUom, serialTracked: trackingPolicy?.serialTracked === true };
+  });
+  validateOrderLineQuantities(dispatchLines);
   try {
     const [created] = await DispatchOrder.create([{
       _id: clientId, companyId, warehouseId, assignedTo, createdBy: actor.userId,
       reference, vehicleNo, notes, salesOrderId, salesOrderNumber, customerName,
-      lines: lines.map(row => ({ ...row, sku: itemById.get(row.itemId).sku, name: itemById.get(row.itemId).name })),
+      lines: dispatchLines,
     }], { session });
     await queueMobileAlert('dispatch', created, session);
     return created;
@@ -134,7 +156,7 @@ export function listDispatch(actor, office, status, { compact = false } = {}) {
       { $limit: 100 },
       { $set: { scanCount: { $size: { $ifNull: ['$scans', []] } } } },
       { $project: compact
-        ? { reference: 1, vehicleNo: 1, status: 1, scanCount: 1, 'lines.quantity': 1 }
+        ? { reference: 1, vehicleNo: 1, status: 1, scanCount: 1, 'lines.quantity': 1, 'lines.serialTracked': 1 }
         : { scans: 0, notes: 0, transactionIds: 0 } },
     ]);
   }
@@ -247,7 +269,7 @@ const reservationsOf = order => ({ companyId: order.companyId, orderId: order._i
 const scanResult = (order, added, summary) => summary ? {
   added,
   scanned: order.scans.length,
-  required: order.lines.reduce((sum, line) => sum + line.quantity, 0),
+  required: order.lines.filter(needsScan).reduce((sum, line) => sum + line.quantity, 0),
 } : order;
 
 export async function captureScan(actor, id, code, { summary = false } = {}) {
@@ -268,7 +290,7 @@ export async function captureScan(actor, id, code, { summary = false } = {}) {
       if (!serial) throw fail('Accepted product serial was not found in this company', 404, 'DISPATCH_SERIAL_NOT_FOUND');
       const item = String(serial.itemId);
       const line = order.lines.find(row => String(row.itemId) === item);
-      if (!line) throw fail('This product is not on the order', 409, 'WRONG_DISPATCH_ITEM');
+      if (!line || !needsScan(line)) throw fail('This label is not required for the order', 409, 'WRONG_DISPATCH_ITEM');
       if (order.scans.filter(row => String(row.itemId) === item).length >= line.quantity) {
         throw fail('The required quantity of this product is already scanned', 409, 'DISPATCH_LINE_FULL');
       }
@@ -304,6 +326,7 @@ export function removeDispatchScan(actor, id, code) {
 }
 
 export function dispatchIsFullyScanned(lines, scans) {
+  const required = lines.filter(needsScan);
   const counts = new Map();
   const serials = new Set();
   for (const scan of scans) {
@@ -312,18 +335,21 @@ export function dispatchIsFullyScanned(lines, scans) {
     const item = String(scan.itemId);
     counts.set(item, (counts.get(item) || 0) + 1);
   }
-  return lines.length > 0 && counts.size === lines.length
-    && lines.every(line => counts.get(String(line.itemId)) === line.quantity);
+  return lines.length > 0 && counts.size === required.length
+    && required.every(line => counts.get(String(line.itemId)) === line.quantity);
 }
 
-export async function completeDispatch(actor, id) {
+export async function completeDispatch(actor, id, { confirmUnserialized = false } = {}) {
   try {
     return await runTransaction(async session => {
       const order = await getDispatch(actor, id, false, session);
       if (order.status === 'COMPLETED') return order;
       requireOpen(order);
       if (!dispatchIsFullyScanned(order.lines, order.scans)) {
-        throw fail('Scan the full required quantity for every item', 409, 'DISPATCH_INCOMPLETE');
+        throw fail('Scan the full required quantity for each labelled item', 409, 'DISPATCH_INCOMPLETE');
+      }
+      if (order.lines.some(line => !needsScan(line)) && confirmUnserialized !== true) {
+        throw fail('Confirm the loaded quantities for items without labels', 409, 'DISPATCH_QUANTITIES_UNCONFIRMED');
       }
       const serialCount = await InventorySerial.countDocuments({
         _id: { $in: order.scans.map(scan => scan.serialId) }, companyId: actor.companyId,

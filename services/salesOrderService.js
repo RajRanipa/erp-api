@@ -7,7 +7,7 @@ import ItemMaster from '../models/ItemMaster.js';
 import Party from '../models/Party.js';
 import SalesOrder from '../models/SalesOrder.js';
 import { AppError } from '../utils/errorHandler.js';
-import { createDispatch } from './dispatchService.js';
+import { createDispatch, validOrderQuantity, validateOrderLineQuantities } from './dispatchService.js';
 import { groupStockPacking, stockItemFilters } from './inventoryService.js';
 import { queueMobileAlert } from './mobilePushService.js';
 
@@ -17,8 +17,8 @@ const customerFilter = {
   roles: 'CUSTOMER',
   $or: [{ status: 'active' }, { status: 'inactive', lifecycleStage: 'ONBOARDING' }],
 };
-const eligibleItems = { status: 'active', 'capabilities.sellable': true, 'capabilities.inventory': true, 'trackingPolicy.serialTracked': true };
-const itemDetails = 'name sku baseUom attributes';
+const eligibleItems = { status: 'active', 'capabilities.sellable': true, 'capabilities.inventory': true };
+const itemDetails = 'name sku baseUom attributes trackingPolicy.serialTracked';
 const customerFields = 'name code roles status lifecycleStage addresses';
 
 const id = (value, label) => {
@@ -51,9 +51,12 @@ export function findSalesCustomers(actor, search) {
   return Party.find({ companyId: actor.companyId, ...customerFilter, ...query }).select('name code status lifecycleStage').sort({ name: 1, _id: 1 }).limit(40).lean();
 }
 
-export async function findSalesItems(actor, search) {
+export async function findSalesItems(actor, search, { includeUnserialized = true } = {}) {
   const { companyId } = actor;
-  const query = { companyId, ...eligibleItems };
+  const query = {
+    companyId, ...eligibleItems,
+    ...(!includeUnserialized && { 'trackingPolicy.serialTracked': true }),
+  };
   const stockFilter = stockItemFilters({ search: text(search, 150, 'item search') });
   const candidates = await ItemMaster.distinct('_id', { ...query, ...stockFilter });
   const groups = await groupStockPacking(companyId, candidates, { limit: 40 });
@@ -62,18 +65,18 @@ export async function findSalesItems(actor, search) {
   const byId = new Map(items.map(item => [String(item._id), item]));
   return groups.flatMap(({ _id, available, packingStock }) => {
     const item = byId.get(String(_id));
-    return item ? [{ ...item, available, packingStock, packingLabels: [...new Set(packingStock.map(row => row.packing))] }] : [];
+    return item ? [{ ...item, serialTracked: item.trackingPolicy?.serialTracked === true, available, packingStock,
+      packingLabels: [...new Set(packingStock.map(row => row.packing))] }] : [];
   });
 }
 
 export function normalizeSalesOrder(input) {
   if (!Array.isArray(input.lines) || !input.lines.length || input.lines.length > 30) throw fail('Enter between 1 and 30 item lines.');
   const lines = input.lines.map(line => {
-    if (!Number.isSafeInteger(line?.quantity) || line.quantity < 1) throw fail('Enter a positive whole quantity for each item.');
+    if (!validOrderQuantity(line?.quantity)) throw fail('Enter a positive quantity for each item.');
     return { itemId: id(line.itemId, 'item'), quantity: line.quantity };
   });
   if (new Set(lines.map(line => line.itemId)).size !== lines.length) throw fail('This item is already on the order. Update the quantity on its existing line.', 400, 'DUPLICATE_SALES_ITEM');
-  if (lines.reduce((total, line) => total + line.quantity, 0) > 1000) throw fail('Use at most 1,000 units per order.');
   const customerId = input.customerId ? id(input.customerId, 'customer') : null;
   const newCustomerName = text(input.newCustomerName, 160, 'new customer name').normalize('NFC').replace(/\s+/g, ' ');
   if ((customerId && newCustomerName) || (!customerId && newCustomerName.length < 2)) throw fail('Choose an existing customer or enter a new customer name.');
@@ -96,8 +99,13 @@ export async function createSalesOrder(actor, input) {
       const existing = await SalesOrder.findOne(existingFilter).session(session);
       if (existing) return existing;
       const items = await ItemMaster.find({ companyId, ...eligibleItems, _id: { $in: data.lines.map(line => line.itemId) } }).select(itemDetails).session(session).lean();
-      if (items.length !== data.lines.length) throw fail('Only active, sellable, serial-tracked items can be ordered through this dispatch workflow.');
+      if (items.length !== data.lines.length) throw fail('Choose active sellable stock items.');
       const byId = new Map(items.map(item => [String(item._id), item]));
+      const lines = data.lines.map(line => {
+        const { name, sku, baseUom, attributes, trackingPolicy } = byId.get(line.itemId);
+        return { ...line, name, sku, baseUom, attributes, serialTracked: trackingPolicy?.serialTracked === true };
+      });
+      validateOrderLineQuantities(lines);
       let customer;
       if (data.customerId) {
         customer = await Party.findOne({ companyId, _id: data.customerId, ...customerFilter }).session(session);
@@ -118,10 +126,7 @@ export async function createSalesOrder(actor, input) {
         customerId: customer._id, customerName: customer.name,
         requiresCustomerSetup: customer.lifecycleStage === 'ONBOARDING' || customer.code?.startsWith('BP-LEAD-'),
         createdBy: userId, transportName, vehicleNo, notes, requestedDispatchDate,
-        lines: data.lines.map(line => {
-          const item = byId.get(line.itemId);
-          return { ...line, name: item.name, sku: item.sku, baseUom: item.baseUom, attributes: item.attributes };
-        }),
+        lines,
       }], { session });
       await queueMobileAlert('sales', order, session);
       return order;
@@ -140,7 +145,8 @@ async function decorate(actor, orders) {
   const filter = { companyId: actor.companyId };
   const [customers, dispatches] = await Promise.all([
     Party.find({ ...filter, _id: { $in: orders.map(order => order.customerId) } }).select(customerFields).lean(),
-    DispatchOrder.find({ ...filter, _id: { $in: orders.map(order => order.dispatchOrderId).filter(Boolean) } }).select('status vehicleNo completedAt').lean(),
+    DispatchOrder.find({ ...filter, _id: { $in: orders.map(order => order.dispatchOrderId).filter(Boolean) } })
+      .select('status vehicleNo completedAt transactionIds').lean(),
   ]);
   const parties = new Map(customers.map(customer => [String(customer._id), customer]));
   const loads = new Map(dispatches.map(load => [String(load._id), load]));
