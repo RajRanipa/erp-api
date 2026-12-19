@@ -511,6 +511,103 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       assert.equal(events.filter(event => event.commandName === 'aggregate').length, 1);
       assert.equal(events.some(event => event.command.find === 'inventorylots'), false);
     });
+
+    await t.test('mobile stock cards merge packing lots and keep rejected NC and other units distinct', async () => {
+      const stockCompany = id();
+      const main = id();
+      const finished = await insert(ItemClass, { companyId: stockCompany, code: 'FINISHED_GOOD', name: 'Finished Good' });
+      const packaging = await insert(ItemClass, { companyId: stockCompany, code: 'PACKAGING', name: 'Packaging' });
+      const intermediate = await insert(ItemClass, { companyId: stockCompany, code: 'INTERMEDIATE', name: 'Intermediate' });
+      const blankets = await insert(ItemFamily, { companyId: stockCompany, itemClassId: finished, code: 'BLANKET', name: 'Blanket' });
+      const bags = await insert(ItemFamily, { companyId: stockCompany, itemClassId: packaging, code: 'PLASTIC_BAG', name: 'Plastic Bag' });
+      const specs = thickness => Object.entries({
+        classification_temperature: '1260.0', density: '128', length: 7300, width: 610, thickness,
+      }).map(([code, normalizedValue]) => ({ code, normalizedValue }));
+      const createStockItem = (sku, item = {}) => insert(ItemMaster, {
+        companyId: stockCompany, itemClassId: finished, familyId: blankets, sku, name: 'Orwool Blanket',
+        attributes: specs('8'), attributeFingerprint: sku, baseUom: 'roll', status: 'active', ...item,
+      });
+      const primary = await createStockItem('BLANKET-8');
+      const legacy = await createStockItem('LEGACY-8', { name: 'ORWOOL  BLANKET', status: 'archived' });
+      const thicker = await createStockItem('BLANKET-25', { attributes: specs(25) });
+      const anotherClass = await createStockItem('INTERMEDIATE-8', { itemClassId: intermediate });
+      const anotherProduct = await createStockItem('OTHER-8', { name: 'Ceramic Blanket' });
+      const anotherGrade = await createStockItem('GRADE-8', { attributes: [
+        ...specs(8), { code: 'product_grade', normalizedValue: 'premium', displayValue: 'Premium' },
+      ] });
+      const plasticBag = await createStockItem('PLASTIC-BAG', {
+        itemClassId: packaging, familyId: bags, name: 'Plastic Bag', attributes: [], baseUom: 'nos',
+      });
+      const lot = (itemId, index, packingLabel, packingKey, warehouseId = main) => ({
+        _id: id(), companyId: stockCompany, itemId, warehouseId, lotNo: `CARD-${index}`, packingLabel, packingKey,
+      });
+      const plasticLots = Array.from({ length: 201 }, (_, index) => lot(primary, index, 'Plastic Bag', 'PACK-A'));
+      const reservedLot = lot(primary, 'reserved', 'plastic-bag', 'PACK-B');
+      const wovenLot = lot(legacy, 'woven', 'Woven Sack', 'PACK-WOVEN', id());
+      const cartonLot = lot(primary, 'carton', 'Carton', 'PACK-CARTON');
+      const unpackedLot = lot(primary, 'unpacked', null, null);
+      const ncLot = lot(primary, 'rejected', null, null);
+      const ncLegacyLot = lot(primary, 'rejected-counted', null, null);
+      const thickerLot = lot(thicker, 'thick', null, null);
+      const intermediateLot = lot(anotherClass, 'other-class', null, null);
+      const productLot = lot(anotherProduct, 'other-product', null, null);
+      const gradeLot = lot(anotherGrade, 'other-grade', null, null);
+      const materialLot = lot(plasticBag, 'bag-item', null, null);
+      await InventoryLot.collection.insertMany([
+        ...plasticLots, reservedLot, wovenLot, cartonLot, unpackedLot, ncLot, ncLegacyLot,
+        thickerLot, intermediateLot, productLot, gradeLot, materialLot,
+      ]);
+      const balance = (row, onHand, fields = {}) => ({
+        companyId: stockCompany, itemId: row.itemId, warehouseId: row.warehouseId, lotId: row._id,
+        baseUom: 'roll', onHand, available: onHand, reserved: 0, qualityStatus: 'AVAILABLE', processStatus: 'AVAILABLE', ...fields,
+      });
+      const rejection = { qualityStatus: 'REJECTED', processStatus: 'REJECTED', available: 0 };
+      await InventoryBalance.collection.insertMany([
+        ...plasticLots.map(row => balance(row, 1)),
+        balance(reservedLot, 3, { available: 0, reserved: 3 }),
+        balance(wovenLot, 2, { available: 1, reserved: 1 }),
+        balance(cartonLot, 4),
+        balance(unpackedLot, 5, { qualityStatus: 'HOLD', available: 0 }),
+        balance(ncLot, 8, rejection),
+        balance(ncLegacyLot, 9, { ...rejection, baseUom: 'nos' }),
+        balance(thickerLot, 6),
+        balance(intermediateLot, 7),
+        balance(productLot, 10),
+        balance(gradeLot, 11),
+        balance(materialLot, 38066, { baseUom: 'nos' }),
+        balance(cartonLot, 99, { companyId: otherCompany }),
+      ]);
+      const reply = await getInventoryStock({
+        user: { companyId: String(stockCompany) }, query: { view: 'stock-cards', limit: '1' },
+      }, { status: code => ({ json: body => ({ code, body }) }) });
+      assert.equal(reply.code, 200);
+      const { groups } = reply.body.data;
+      assert.equal(groups.length, 7);
+      const packed = groups.find(row => row.skus.includes('BLANKET-8') && !row.isNc);
+      const { id: groupId, ...packedStock } = packed;
+      assert.ok(groupId);
+      assert.deepEqual(packedStock, {
+        name: 'Orwool Blanket', categoryId: String(finished), categoryName: 'Finished Good',
+        skus: ['BLANKET-8', 'LEGACY-8'], isNc: false, unit: 'roll',
+        productGrade: null,
+        temperature: 1260, density: 128, length: 7300, width: 610, thickness: 8,
+        onHand: 215, available: 206, reserved: 4,
+        packing: [
+          { label: 'Box', onHand: 4, available: 4 },
+          { label: 'Plastic Bag', onHand: 204, available: 201 },
+          { label: 'Unpacked', onHand: 5, available: 0 },
+          { label: 'Woven Bag', onHand: 2, available: 1 },
+        ],
+      });
+      const nc = groups.find(row => row.isNc);
+      assert.deepEqual([nc.unit, nc.onHand, nc.available], ['roll', 17, 0]);
+      assert.equal(groups.find(row => row.thickness === 25).onHand, 6);
+      assert.equal(groups.find(row => row.categoryName === 'Intermediate').onHand, 7);
+      assert.equal(groups.find(row => row.name === 'Ceramic Blanket').onHand, 10);
+      assert.equal(groups.find(row => row.productGrade === 'Premium').onHand, 11);
+      const material = groups.find(row => row.name === 'Plastic Bag');
+      assert.deepEqual([material.categoryName, material.unit, material.onHand, material.temperature], ['Packaging', 'nos', 38066, null]);
+    });
   } finally {
     invalidateItemSetupCache();
     await mongoose.connection.dropDatabase();

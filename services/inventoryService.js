@@ -1928,6 +1928,15 @@ const rollSpecificationCodes = {
   thickness: 'thickness',
 };
 
+function stockSpecifications(attributes = []) {
+  const byCode = new Map(attributes.map(attribute => [attribute.code, attribute]));
+  return Object.fromEntries(Object.entries(rollSpecificationCodes).map(([field, code]) => {
+    const attribute = byCode.get(code);
+    const value = Number(attribute?.valueNumber ?? attribute?.normalizedValue ?? attribute?.valueString);
+    return [field, Number.isFinite(value) && value > 0 ? value : null];
+  }));
+}
+
 export async function listRollStockTotals(company) {
   objectId(company, 'companyId');
   const companyId = new mongoose.Types.ObjectId(String(company));
@@ -1943,19 +1952,14 @@ export async function listRollStockTotals(company) {
     } },
   ]);
 
-  const specificationFields = Object.entries(rollSpecificationCodes);
   const groups = new Map();
   let totalRolls = 0;
   let unspecifiedRolls = 0;
   for (const { items, onHand } of itemTotals) {
     totalRolls += onHand;
-    const attributes = new Map((items[0]?.attributes || []).map(attribute => [attribute.code, attribute]));
-    const specifications = Object.fromEntries(specificationFields.map(([field, code]) => {
-      const attribute = attributes.get(code);
-      return [field, Number(attribute?.valueNumber ?? attribute?.normalizedValue ?? attribute?.valueString)];
-    }));
+    const specifications = stockSpecifications(items[0]?.attributes);
     const values = Object.values(specifications);
-    if (values.some(value => !Number.isFinite(value) || value <= 0)) {
+    if (values.includes(null)) {
       unspecifiedRolls += onHand;
       continue;
     }
@@ -1972,6 +1976,136 @@ export async function listRollStockTotals(company) {
       .sort((a, b) => a.temperature - b.temperature || a.density - b.density
         || a.length - b.length || a.width - b.width || a.thickness - b.thickness)
       .map(group => ({ ...group, onHand: roundQuantity(group.onHand) })),
+  };
+}
+
+const stockPackingLabels = new Map([
+  ['plastic bag', 'Plastic Bag'],
+  ['plastic bags', 'Plastic Bag'],
+  ['woven bag', 'Woven Bag'],
+  ['woven bags', 'Woven Bag'],
+  ['woven sack', 'Woven Bag'],
+  ['woven sacks', 'Woven Bag'],
+  ['box', 'Box'],
+  ['boxes', 'Box'],
+  ['carton', 'Box'],
+  ['cartons', 'Box'],
+  ['corrugated box', 'Box'],
+  ['corrugated boxes', 'Box'],
+  ['unpacked', 'Unpacked'],
+]);
+
+function stockPackingLabel({ packingLabel, unknownPacking }) {
+  const label = normalizeOptional(packingLabel)?.replace(/\s+/g, ' ');
+  if (!label) return unknownPacking ? 'Packing not recorded' : 'Unpacked';
+  const key = label.toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ');
+  return stockPackingLabels.get(key) || label;
+}
+
+export async function listStockCards(company) {
+  objectId(company, 'companyId');
+  const companyId = new mongoose.Types.ObjectId(String(company));
+  const stock = await InventoryBalance.aggregate([
+    { $match: { companyId, onHand: { $gt: 0 } } },
+    { $group: {
+      _id: {
+        itemId: '$itemId', lotId: '$lotId', unit: '$baseUom',
+        rejected: { $and: [{ $eq: ['$qualityStatus', 'REJECTED'] }, { $eq: ['$processStatus', 'REJECTED'] }] },
+      },
+      onHand: { $sum: '$onHand' }, available: { $sum: '$available' }, reserved: { $sum: '$reserved' },
+    } },
+    { $lookup: {
+      from: InventoryLot.collection.name, localField: '_id.lotId', foreignField: '_id', as: 'lot',
+      pipeline: [{ $match: { companyId } }, { $project: { packingLabel: 1, packingKey: 1 } }],
+    } },
+    { $set: { lot: { $first: '$lot' } } },
+    { $group: {
+      _id: {
+        itemId: '$_id.itemId', unit: '$_id.unit', rejected: '$_id.rejected', packingLabel: '$lot.packingLabel',
+        unknownPacking: { $or: [
+          { $eq: [{ $ifNull: ['$lot._id', null] }, null] },
+          { $ne: [{ $ifNull: ['$lot.packingKey', null] }, null] },
+        ] },
+      },
+      onHand: { $sum: '$onHand' }, available: { $sum: '$available' }, reserved: { $sum: '$reserved' },
+    } },
+    { $lookup: {
+      from: ItemMaster.collection.name, localField: '_id.itemId', foreignField: '_id', as: 'item',
+      pipeline: [
+        { $match: { companyId } },
+        { $project: { name: 1, sku: 1, status: 1, attributes: 1, itemClassId: 1, familyId: 1 } },
+        { $lookup: {
+          from: ItemClass.collection.name, localField: 'itemClassId', foreignField: '_id', as: 'category',
+          pipeline: [{ $match: { companyId } }, { $project: { _id: 0, name: 1 } }],
+        } },
+        { $lookup: {
+          from: ItemFamily.collection.name, localField: 'familyId', foreignField: '_id', as: 'family',
+          pipeline: [{ $match: { companyId } }, { $project: { _id: 0, code: 1 } }],
+        } },
+      ],
+    } },
+    { $set: { item: { $first: '$item' } } },
+  ]);
+
+  const groups = new Map();
+  for (const { _id, item, onHand, available, reserved } of stock) {
+    const baseUnit = String(_id.unit ?? '').trim().toLowerCase();
+    const isRoll = ['roll', 'rolls'].includes(baseUnit);
+    const familyCode = item?.family?.[0]?.code;
+    // Manual and gateway NC receipts both use rejected Blanket balances. Legacy counted receipts use nos.
+    const isNc = ['NC', 'NC_ROLL'].includes(familyCode)
+      || (_id.rejected && (familyCode === 'BLANKET' || (isRoll && !familyCode)));
+    const unit = isRoll || (isNc && baseUnit === 'nos') ? 'roll' : baseUnit;
+    const categoryId = item?.itemClassId ? String(item.itemClassId) : null;
+    const specifications = stockSpecifications(item?.attributes);
+    const values = Object.values(specifications);
+    const itemName = normalizeOptional(item?.name) || (isNc ? 'NC Roll' : 'Unmapped stock');
+    const productKey = itemName.replace(/\s+/g, ' ').toLowerCase();
+    const grade = item?.attributes?.find(attribute => attribute.code === 'product_grade')
+      || item?.attributes?.find(attribute => attribute.code === 'grade');
+    const normalizedGrade = normalizeOptional(grade?.normalizedValue ?? grade?.valueString ?? grade?.valueNumber);
+    const productGrade = normalizeOptional(grade?.displayValue) || normalizedGrade;
+    const gradeKey = (normalizedGrade || productGrade)?.replace(/\s+/g, ' ').toLowerCase() || null;
+    const id = unit === 'roll' && item?.familyId && !values.includes(null)
+      ? JSON.stringify(['roll', item.familyId, categoryId, productKey, gradeKey, isNc, ...values])
+      : JSON.stringify(['item', _id.itemId, unit, isNc]);
+    const active = item?.status === 'active';
+    const group = groups.get(id) || {
+      id, name: itemName, categoryId, categoryName: item?.category?.[0]?.name || null,
+      isNc, unit, productGrade, ...specifications, onHand: 0, available: 0, reserved: 0,
+      active, skus: new Set(), packing: new Map(),
+    };
+    if ((active && !group.active) || (active === group.active && itemName.localeCompare(group.name) < 0)) {
+      group.name = itemName;
+      group.productGrade = productGrade;
+      group.active = active;
+    }
+    if (item?.sku) group.skus.add(item.sku);
+    group.onHand += onHand;
+    group.available += available;
+    group.reserved += reserved;
+
+    const label = stockPackingLabel(_id);
+    const packingKey = label.toLowerCase();
+    const packing = group.packing.get(packingKey) || { label, onHand: 0, available: 0 };
+    if (label.localeCompare(packing.label) < 0) packing.label = label;
+    packing.onHand += onHand;
+    packing.available += available;
+    group.packing.set(packingKey, packing);
+    groups.set(id, group);
+  }
+
+  return {
+    groups: [...groups.values()]
+      .sort((a, b) => a.name.localeCompare(b.name) || Number(a.isNc) - Number(b.isNc)
+        || a.temperature - b.temperature || a.density - b.density || a.length - b.length
+        || a.width - b.width || a.thickness - b.thickness || a.id.localeCompare(b.id))
+      .map(({ active, skus, packing, ...group }) => ({
+        ...group, onHand: roundQuantity(group.onHand), available: roundQuantity(group.available),
+        reserved: roundQuantity(group.reserved), skus: [...skus].sort(),
+        packing: [...packing.values()].sort((a, b) => a.label.localeCompare(b.label))
+          .map(row => ({ ...row, onHand: roundQuantity(row.onHand), available: roundQuantity(row.available) })),
+      })),
   };
 }
 

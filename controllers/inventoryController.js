@@ -3,6 +3,7 @@ import {
   inventoryReceiptContext,
   listStock,
   listRollStockTotals,
+  listStockCards,
   listBlanketStockByPacking,
   stockFilterOptions,
   listTransactions,
@@ -62,6 +63,9 @@ export async function getInventoryStock(req, res) {
     const companyId = companyIdFromRequest(req);
     if (req.query.view === 'roll-totals') {
       return sendSuccess(res, { data: await listRollStockTotals(companyId) });
+    }
+    if (req.query.view === 'stock-cards') {
+      return sendSuccess(res, { data: await listStockCards(companyId) });
     }
     const data = req.query.view === 'sales-picker' ? await findSalesItems({ companyId }, req.query.search)
       : req.query.view === 'packing' ? await listBlanketStockByPacking(companyId, req.query)
