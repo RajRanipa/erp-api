@@ -3,6 +3,7 @@ import dotenv from 'dotenv';
 import connectDB from './config/db.js';
 import mongoose from 'mongoose';
 import { ensureRunningCampaignIndex } from './models/Campaign.js';
+import ElectricityReading from './models/ElectricityReading.js';
 import mobilePushRoutes from './routes/mobilePushRoutes.js';
 import mobileOrderWorkRoutes from './routes/mobileOrderWorkRoutes.js';
 import { startMobilePushWorker } from './services/mobilePushService.js';
@@ -16,6 +17,7 @@ import path from 'path';
 
 import productionRoutes from './routes/productionRoutes.js';
 import campaignRoutes from './routes/campaignRoutes.js';
+import electricityRoutes from './routes/electricityRoutes.js';
 import partyRouter from './routes/partyRoutes.js';
 import warehouseRoutes from './routes/warehouseRoutes.js'
 import itemMasterRoutes from './routes/itemMasterRoutes.js';
@@ -47,6 +49,7 @@ dotenv.config();
 // Fail startup before accepting traffic if the database is unavailable.
 await connectDB();
 await ensureRunningCampaignIndex();
+await ElectricityReading.createIndexes();
 if (backendIncidentsEnabled()) watchBackendDatabase(mongoose.connection);
 await syncPermissionCatalog({ count: false });
 startMobilePushWorker();
@@ -100,6 +103,7 @@ app.get('/', (req, res) => {
 // Use routes
 app.use('/auth',authRoutes); // This makes the route http://localhost:5000/api/send-contact-email
 app.use('/api/campaigns', campaignRoutes);
+app.use('/api/electricity', electricityRoutes);
 app.use('/api/parties', partyRouter);
 app.use('/api/warehouses', warehouseRoutes);
 app.use('/api/item-master', itemMasterRoutes);
