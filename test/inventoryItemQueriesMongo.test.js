@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import mongoose from 'mongoose';
+import { getInventoryStock } from '../controllers/inventoryController.js';
 import Campaign from '../models/Campaign.js';
 import Company from '../models/Company.js';
 import InventoryBalance from '../models/InventoryBalance.js';
@@ -457,6 +458,58 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       assert.equal((await chop('last-two-measured-rolls', 2, lastSerials)).transaction.processMetrics.inputWeightKg, 21);
       const closed = await InventoryLot.findById(middleRoll.lotId).lean();
       assert.deepEqual([closed.status, closed.onHandQuantity, closed.onHandCatchQuantity], ['CLOSED', 0, 0]);
+    });
+    await t.test('mobile roll totals merge specifications across all on-hand stock', async () => {
+      const rollCompany = id();
+      const family = id();
+      const warehouse = id();
+      const specs = (temperature, thickness) => Object.entries({
+        classification_temperature: temperature, density: '128.0', length: 7300, width: 610, thickness,
+      }).map(([code, normalizedValue]) => ({ code, normalizedValue }));
+      const createRoll = (sku, attributes, options = {}) => insert(ItemMaster, {
+        companyId: rollCompany, familyId: family, itemClassId, sku, name: sku,
+        status: 'active', baseUom: 'roll', attributes, attributeFingerprint: sku, ...options,
+      });
+      const firstSku = await createRoll('TOTALS-25', specs('1260', '25'));
+      const otherSku = await createRoll('TOTALS-25-B', specs('1260.0', 25), { status: 'archived' });
+      const thinSku = await createRoll('TOTALS-8', specs(1260, 8));
+      const lowTemperatureSku = await createRoll('TOTALS-LOW', specs(1100, 25));
+      const missingSpecsSku = await createRoll('TOTALS-MISSING', specs(1260, 25).slice(0, -1));
+      const otherCompanyItem = await createRoll('TOTALS-OTHER-COMPANY', specs(1425, 50), { companyId: otherCompany });
+      const balance = (itemId, onHand, extra = {}) => ({
+        companyId: rollCompany, itemId, warehouseId: warehouse, lotId: id(),
+        baseUom: 'roll', onHand, available: onHand, qualityStatus: 'AVAILABLE', ...extra,
+      });
+      await InventoryBalance.collection.insertMany([
+        ...Array.from({ length: 205 }, () => balance(firstSku, 1)),
+        balance(firstSku, 3, { reserved: 3, available: 0 }),
+        balance(otherSku, 2, { warehouseId: id(), qualityStatus: 'HOLD', available: 0 }),
+        balance(otherSku, 1, { qualityStatus: 'REJECTED', available: 0 }),
+        balance(otherSku, 4, { baseUom: 'rolls' }),
+        balance(thinSku, 6),
+        balance(lowTemperatureSku, 9),
+        balance(missingSpecsSku, 8),
+        balance(otherCompanyItem, 5),
+        balance(firstSku, 999, { companyId: otherCompany }),
+        balance(firstSku, 1000, { baseUom: 'kg' }),
+      ]);
+
+      events.length = 0;
+      const reply = await getInventoryStock({
+        user: { companyId: String(rollCompany) }, query: { view: 'roll-totals', limit: '1' },
+      }, { status: code => ({ json: body => ({ code, body }) }) });
+      assert.equal(reply.code, 200);
+      assert.deepEqual(reply.body.data, {
+        totalRolls: 243,
+        unspecifiedRolls: 13,
+        groups: [
+          { temperature: 1100, density: 128, length: 7300, width: 610, thickness: 25, onHand: 9 },
+          { temperature: 1260, density: 128, length: 7300, width: 610, thickness: 8, onHand: 6 },
+          { temperature: 1260, density: 128, length: 7300, width: 610, thickness: 25, onHand: 215 },
+        ],
+      });
+      assert.equal(events.filter(event => event.commandName === 'aggregate').length, 1);
+      assert.equal(events.some(event => event.command.find === 'inventorylots'), false);
     });
   } finally {
     invalidateItemSetupCache();

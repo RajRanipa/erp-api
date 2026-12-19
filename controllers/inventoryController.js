@@ -2,6 +2,7 @@ import {
   inventorySummary,
   inventoryReceiptContext,
   listStock,
+  listRollStockTotals,
   listBlanketStockByPacking,
   stockFilterOptions,
   listTransactions,
@@ -59,6 +60,9 @@ const idempotencyInput = req => ({
 export async function getInventoryStock(req, res) {
   try {
     const companyId = companyIdFromRequest(req);
+    if (req.query.view === 'roll-totals') {
+      return sendSuccess(res, { data: await listRollStockTotals(companyId) });
+    }
     const data = req.query.view === 'sales-picker' ? await findSalesItems({ companyId }, req.query.search)
       : req.query.view === 'packing' ? await listBlanketStockByPacking(companyId, req.query)
       : await listStock(companyId, req.query);

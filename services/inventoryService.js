@@ -1920,6 +1920,61 @@ export async function listStock(companyId, query = {}) {
   }));
 }
 
+const rollSpecificationCodes = {
+  temperature: 'classification_temperature',
+  density: 'density',
+  length: 'length',
+  width: 'width',
+  thickness: 'thickness',
+};
+
+export async function listRollStockTotals(company) {
+  objectId(company, 'companyId');
+  const companyId = new mongoose.Types.ObjectId(String(company));
+  const itemTotals = await InventoryBalance.aggregate([
+    { $match: { companyId, baseUom: { $in: ['roll', 'rolls'] }, onHand: { $gt: 0 } } },
+    { $group: { _id: '$itemId', onHand: { $sum: '$onHand' } } },
+    { $lookup: {
+      from: ItemMaster.collection.name,
+      localField: '_id',
+      foreignField: '_id',
+      as: 'items',
+      pipeline: [{ $match: { companyId } }, { $project: { _id: 0, attributes: 1 } }],
+    } },
+  ]);
+
+  const specificationFields = Object.entries(rollSpecificationCodes);
+  const groups = new Map();
+  let totalRolls = 0;
+  let unspecifiedRolls = 0;
+  for (const { items, onHand } of itemTotals) {
+    totalRolls += onHand;
+    const attributes = new Map((items[0]?.attributes || []).map(attribute => [attribute.code, attribute]));
+    const specifications = Object.fromEntries(specificationFields.map(([field, code]) => {
+      const attribute = attributes.get(code);
+      return [field, Number(attribute?.valueNumber ?? attribute?.normalizedValue ?? attribute?.valueString)];
+    }));
+    const values = Object.values(specifications);
+    if (values.some(value => !Number.isFinite(value) || value <= 0)) {
+      unspecifiedRolls += onHand;
+      continue;
+    }
+    const key = values.join(':');
+    const group = groups.get(key) || { ...specifications, onHand: 0 };
+    group.onHand += onHand;
+    groups.set(key, group);
+  }
+
+  return {
+    totalRolls: roundQuantity(totalRolls),
+    unspecifiedRolls: roundQuantity(unspecifiedRolls),
+    groups: [...groups.values()]
+      .sort((a, b) => a.temperature - b.temperature || a.density - b.density
+        || a.length - b.length || a.width - b.width || a.thickness - b.thickness)
+      .map(group => ({ ...group, onHand: roundQuantity(group.onHand) })),
+  };
+}
+
 export function stockItemFilters(query = {}) {
   const filter = stockItemSearchFilter(query.search);
   if (query.itemClassId) {
