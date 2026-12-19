@@ -3,6 +3,7 @@ import test from 'node:test';
 import mongoose from 'mongoose';
 import Campaign from '../models/Campaign.js';
 import Company from '../models/Company.js';
+import InventoryAlertCheck from '../models/InventoryAlertCheck.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
@@ -16,7 +17,7 @@ import Warehouse from '../models/Warehouse.js';
 import { gatewayIdentityForRecord, postAndLinkGatewayInventory } from '../services/gatewayInventoryService.js';
 import { ingestBlanketBatch, reconcilePendingGatewayInventory } from '../services/gatewayProductionService.js';
 import { queuePendingGatewayAlerts } from '../services/operationsAlertService.js';
-import { postReceipt } from '../services/inventoryService.js';
+import { postGatewayPackedBlanketReceipt, postReceipt } from '../services/inventoryService.js';
 
 const id = () => new mongoose.Types.ObjectId();
 
@@ -59,16 +60,18 @@ test('gateway commits packing and serial before returning one recoverable Code 1
 
     let serialReads = 0;
     let bagCostReads = 0;
-    let scopedBagLookups = 0;
-    let bagReloads = 0;
+    let packingLookups = 0;
+    let packingReloads = 0;
     const observe = event => {
       if (event.commandName === 'find' && event.command.find === 'inventoryserials') serialReads++;
       if (event.command.find === 'inventorycostbalances'
         && String(event.command.filter?.itemId) === String(bag)) bagCostReads++;
-      if (event.command.aggregate === 'itemfamilies'
-        && event.command.pipeline[0].$match?.code === 'PLASTIC_BAG') scopedBagLookups++;
-      if (event.command.find === 'itemmasters'
-        && String(event.command.filter?._id) === String(bag)) bagReloads++;
+      if (event.command.autocommit === false) {
+        if (event.command.aggregate === 'itemmasters'
+          && String(event.command.pipeline[0].$match?._id) === String(roll)) packingLookups++;
+        if (['itemmasters', 'itemfamilies', 'itemclasses', 'manufacturingrecipes', 'warehouses', 'companies', 'campaigns']
+          .includes(event.command.find)) packingReloads++;
+      }
     };
     const client = mongoose.connection.getClient();
     client.on('commandStarted', observe);
@@ -85,11 +88,12 @@ test('gateway commits packing and serial before returning one recoverable Code 1
       (await sendBatch(recordId, [record(recordId, status, batchNo, size)]))[0];
     const first = await send('first-roll');
     assert.equal(first.printStatus, 'READY', first.message);
-    assert.equal(serialReads, 1, 'fresh label reuses the serial fetched after commit');
+    assert.equal(serialReads, 0, 'fresh label reuses the serial inserted in the committed transaction');
     assert.equal(bagCostReads, 1, 'the existing accounting row is reused for the write');
-    assert.equal(scopedBagLookups, 1, 'bag lookup starts at the indexed plastic bag family');
-    assert.equal(bagReloads, 0, 'the validated bag item is reused for the issue');
+    assert.equal(packingLookups, 1, 'one transactional query includes the no-BOM fallback');
+    assert.equal(packingReloads, 0, 'validated packing and warehouse details are reused');
     const duplicate = await send('first-roll');
+    assert.equal(serialReads, 1, 'a replay reloads the committed serial');
     assert.equal(duplicate.storageStatus, 'DUPLICATE');
     assert.deepEqual(duplicate.printJob, first.printJob);
     const [second, rejected, conflicting] = await sendBatch('mixed-sizes', [
@@ -109,6 +113,8 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(first.printJob.barcode.value, first.printJob.data.serialNo);
     assert.notEqual(first.printJob.barcode.value, second.printJob.barcode.value);
     assert.equal(first.printJob.data.weight.value, 12.345);
+    assert.equal(first.printJob.data.manufacturerName, 'Test factory');
+    assert.equal(first.printJob.data.productName, 'Test Blanket');
     assert.equal(first.printJob.qr, undefined);
     assert.equal(rejected.printStatus, 'NOT_APPLICABLE');
     assert.equal(rejected.printJob, null);
@@ -146,7 +152,7 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(await queuePendingGatewayAlerts(), 0);
     assert.equal(await OperationsAlert.countDocuments({ companyId, source: 'gateway' }), 2);
 
-    const mock = t.mock.method(ManufacturingRecipe, 'findOne', () => { throw new Error('fixture: temporary database failure'); });
+    const mock = t.mock.method(ItemMaster, 'aggregate', () => { throw new Error('fixture: temporary database failure'); });
     const transient = await send('temporary-failure', 1, 'TRANSIENT', directSize);
     mock.mock.restore();
     assert.equal(transient.awaitingRecoveredLabel, true);
@@ -178,18 +184,64 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(ambiguousBag.printJob, null);
     assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 3);
 
-    await ManufacturingRecipe.create({
+    const recipe = await ManufacturingRecipe.create({
       companyId, outputItemId: roll, status: 'ACTIVE', outputUom: 'roll',
-      components: [{ itemId: bag, quantity: 1, uom: 'nos', stage: 'PACKING' }],
+      basisQuantity: 2,
+      components: [
+        { itemId: bag, quantity: 1, uom: 'nos', stage: 'PACKING' },
+        { itemId: bag, quantity: 1, uom: 'nos', stage: 'PACKING' },
+        { itemId: bag, quantity: 3, uom: 'nos', stage: 'RELEASE' },
+      ],
     });
+    packingLookups = 0;
+    packingReloads = 0;
+    client.on('commandStarted', observe);
     const packedWithBom = await send('bag-from-bom', 1, 'BOM-PACK');
+    client.off('commandStarted', observe);
     assert.equal(packedWithBom.printStatus, 'READY', packedWithBom.message);
+    assert.equal(packingLookups, 1, 'one transactional query includes the active packing BOM');
+    assert.equal(packingReloads, 0);
     const packingTransaction = await InventoryTransaction.findOne({ companyId, type: 'CONVERSION',
       'entries.lotId': (await InventoryLot.findOne({ companyId, itemId: roll, lotNo: 'BOM-PACK-OK-PB' }))._id,
     }).lean();
     const bagIssue = packingTransaction.entries.find(entry => entry.direction === 'OUT');
     assert.equal(String(bagIssue.itemId), String(bag));
     assert.equal(bagIssue.quantity, 1);
+
+    const pack = overrides => postGatewayPackedBlanketReceipt(String(companyId), null, {
+      itemId: String(roll), warehouseId: String(warehouse._id), quantity: 1, catchQuantity: 12,
+      units: [{ catchQuantity: 12, catchSource: 'PLC_PI' }],
+      campaignId: campaign._id, manufacturedAt: at, idempotencyKey: String(id()), ...overrides,
+    });
+    // A retry after posting but before linking the gateway row must reuse
+    // the committed stock transaction, serial and alert check.
+    const checksBeforeReplay = await InventoryAlertCheck.countDocuments({ companyId });
+    assert.ok(await InventoryAlertCheck.exists({ _id: packingTransaction._id, companyId }));
+    const replay = await pack({ idempotencyKey: packingTransaction.idempotencyKey });
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.serials[0].serialNo, packedWithBom.printJob.data.serialNo);
+    assert.equal(replay.serials[0].traceSnapshot.campaignName, 'Test line');
+    assert.equal(await InventoryAlertCheck.countDocuments({ companyId }), checksBeforeReplay);
+    const foreign = await Warehouse.create({ companyId: id(), code: 'FOREIGN', name: 'Other company' });
+    const archived = await Warehouse.create({ companyId, code: 'OLD', name: 'Closed', status: 'archived' });
+    await assert.rejects(pack({ packagingWarehouseId: foreign._id }), { code: 'WAREHOUSE_NOT_FOUND' });
+    await assert.rejects(pack({ campaignId: id() }), { code: 'CAMPAIGN_NOT_FOUND' });
+    await assert.rejects(pack({ warehouseId: archived._id, packagingWarehouseId: warehouse._id }),
+      { code: 'WAREHOUSE_NOT_FOUND' });
+    await ManufacturingRecipe.updateOne({ _id: recipe._id }, { effectiveFrom: new Date('2027-01-01') });
+    await assert.rejects(pack({}), { code: 'GATEWAY_BLANKET_RECIPE_NOT_EFFECTIVE' });
+    // Even alongside a valid local component, a foreign item must not be
+    // silently discarded or replaced by the no-BOM fallback.
+    const foreignBag = (await ItemMaster.collection.insertOne({
+      ...originalBag, _id: id(), companyId: foreign.companyId,
+    })).insertedId;
+    await ManufacturingRecipe.updateOne({ _id: recipe._id }, {
+      $set: { effectiveFrom: null },
+      $push: { components: { itemId: foreignBag, quantity: 1, uom: 'nos', stage: 'PACKING' } },
+    });
+    await assert.rejects(pack({}), { code: 'GATEWAY_PLASTIC_BAG_COMPONENT_INVALID' });
+    assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 4);
+    assert.equal(await InventorySerial.countDocuments({ companyId, qualityStatus: 'ACCEPTED' }), 4);
 
     const stripSpec = { productCode: 4, temperatureValue: 1425, densityValue: 128, sizeCode: 2 };
     const strip = (await ItemMaster.collection.insertOne({

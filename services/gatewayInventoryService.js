@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
 import InventorySerial from '../models/InventorySerial.js';
@@ -80,7 +81,7 @@ async function attachGatewayPrintJob(document, { serial: committedSerial, ...res
   const serialFilter = result.serialId
     ? { _id: result.serialId }
     : { serialNo: result.serialNo };
-  // A new receipt already fetched the committed serial. Replay of a linked
+  // A new receipt already carries the committed serial. Replay of a linked
   // record still loads the same serial from storage.
   const serial = committedSerial ?? await InventorySerial.findOne({
     ...serialFilter,
@@ -327,9 +328,30 @@ export async function resolveGatewayItem({
       message: 'Board inventory must be posted through the Board Production Order workflow',
     };
   }
-  const family = await ItemFamily.findOne({ companyId, code: familyCode, status: 'active' })
-    .select('_id code')
-    .lean();
+  // Aggregation does not cast string IDs. Scope both collections to the
+  // company and retain the family row even when no item matches.
+  const company = new mongoose.Types.ObjectId(String(companyId));
+  const [family] = await ItemFamily.aggregate([
+    { $match: { companyId: company, code: familyCode, status: 'active' } },
+    { $lookup: {
+      from: ItemMaster.collection.name,
+      localField: '_id',
+      foreignField: 'familyId',
+      pipeline: [
+        { $match: {
+          companyId: company,
+          status: 'active',
+          'capabilities.inventory': true,
+          attributes: { $all: attributes.map(attribute => ({ $elemMatch: attribute })) },
+        } },
+        // Two matches are ambiguous. No ordering can choose a valid winner.
+        { $limit: 2 },
+        { $project: { sku: 1, baseUom: 1, catchUom: 1, catchMode: 1, trackingPolicy: 1 } },
+      ],
+      as: 'items',
+    } },
+    { $project: { items: 1 } },
+  ]);
   if (!family) {
     return {
       item: null,
@@ -338,14 +360,7 @@ export async function resolveGatewayItem({
       message: `Active Item Master family ${familyCode} was not found`,
     };
   }
-  const directMatches = await ItemMaster.find({
-    companyId,
-    familyId: family._id,
-    status: 'active',
-    'capabilities.inventory': true,
-    attributes: { $all: attributes.map(attribute => ({ $elemMatch: attribute })) },
-  }).sort({ _id: 1 }).limit(2).lean();
-  if (directMatches.length > 1) {
+  if (family.items.length > 1) {
     return {
       item: null,
       familyCode,
@@ -355,7 +370,7 @@ export async function resolveGatewayItem({
         + 'add a gateway discriminator or keep only one matching active Item',
     };
   }
-  const item = directMatches[0] || null;
+  const [item] = family.items;
   if (!item) {
     return {
       item: null,

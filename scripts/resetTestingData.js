@@ -10,7 +10,7 @@ const collections = Object.freeze([
   'gatewayingestbatches', 'campaigns', 'campaignoperationentries', 'furnacefeeds', 'goodsreceipts', 'purchaseorders',
   'purchaseinvoices', 'purchasereturns', 'documentsequences',
   'salesorders', 'dispatchorders', 'dispatchserialclaims',
-  'mobilepushevents', 'operationsalerts',
+  'mobilepushevents', 'operationsalerts', 'inventoryalertchecks',
   // Also clear retained legacy business records, if this local copy has them.
   'items', 'categories', 'producttypes', 'temperatures', 'densities', 'dimensions',
   'rawmaterials', 'packingmaterials', 'products', 'boms', 'inventorymoves',

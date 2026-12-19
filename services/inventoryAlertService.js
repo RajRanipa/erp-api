@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import InventoryAlertCheck from '../models/InventoryAlertCheck.js';
 import InventoryBalance from '../models/InventoryBalance.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Warehouse from '../models/Warehouse.js';
@@ -114,18 +115,18 @@ async function operationalStock(companyId, itemId) {
   return (await operationalStockByItem(companyId, [itemId])).get(String(itemId)) ?? emptyStock();
 }
 
-async function safelyQueue(text, event, details = {}) {
+async function queueBlockedIssueAlert(text, details) {
   try {
     const hour = Math.floor(Date.now() / (60 * 60_000));
     await queueOperationsAlert({
-      key: `${event}:${details.itemId}:${hour}`, companyId: details.companyId, source: 'inventory',
-      title: event === 'low-stock' ? 'ERP low stock' : 'ERP inventory issue blocked', body: text,
+      key: `insufficient-accounting-stock:${details.itemId}:${hour}`,
+      companyId: details.companyId, source: 'inventory', title: 'ERP inventory issue blocked', body: text,
     });
     return true;
   } catch (error) {
     // Inventory posting and its original validation error must never be replaced
     // by a notification-provider/configuration failure.
-    console.error(`[inventory-alert:${event}:failed]`, {
+    console.error('[inventory-alert:insufficient-accounting-stock:failed]', {
       ...details,
       error: error?.message || String(error),
     });
@@ -159,7 +160,7 @@ export async function sendInsufficientAccountingStockAlert({
       operationalStock: stock,
       warehouseName: warehouse ? (warehouse.name || warehouse.code) : null,
     });
-    return safelyQueue(text, 'insufficient-accounting-stock', {
+    return queueBlockedIssueAlert(text, {
       companyId: String(companyId),
       itemId: String(itemId),
       requestedQuantity,
@@ -178,8 +179,18 @@ export async function sendInsufficientAccountingStockAlert({
 export function queueInventoryTransactionAlerts(session, transaction) {
   if (!session || !transaction) return;
   const queued = pendingTransactions.get(session) || [];
-  queued.push(transaction);
+  const now = new Date();
+  queued.push({ _id: transaction._id, companyId: transaction.companyId, queuedAt: now, nextAttemptAt: now });
   pendingTransactions.set(session, queued);
+}
+
+// Called inside withTransaction. Either every check commits with its stock
+// movement, or none do. A transaction retry starts with a fresh list.
+export async function persistInventoryAlertChecks(session) {
+  const queued = pendingTransactions.get(session);
+  if (!queued?.length) return;
+  await InventoryAlertCheck.insertMany(queued, { session, ordered: true });
+  pendingTransactions.delete(session);
 }
 
 export function resetInventoryTransactionAlerts(session) {
@@ -219,10 +230,10 @@ export function summarizeInventoryMovements(entries = []) {
   ));
 }
 
-async function sendLowStockAlertsForTransaction(transaction) {
+export async function lowStockAlertsForTransaction(transaction, queuedAt) {
   const companyId = transaction.companyId;
   const changed = summarizeInventoryMovements(transaction.entries);
-  if (!changed.length) return;
+  if (!changed.length) return [];
   const itemIds = changed.map(row => row.itemId);
   const items = await ItemMaster.find({
     _id: { $in: itemIds },
@@ -232,8 +243,8 @@ async function sendLowStockAlertsForTransaction(transaction) {
     minimumStock: { $gt: 0 },
   })
     .select('name sku baseUom minimumStock familyId itemClassId')
-    .populate('familyId', 'name code')
-    .populate('itemClassId', 'name code')
+    .populate({ path: 'familyId', select: 'name code', match: { companyId } })
+    .populate({ path: 'itemClassId', select: 'name code', match: { companyId } })
     .lean();
   const itemById = new Map(items.map(item => [String(item._id), item]));
   const stockByItem = await operationalStockByItem(companyId, items.map(item => item._id));
@@ -247,37 +258,22 @@ async function sendLowStockAlertsForTransaction(transaction) {
   const warehouses = warehouseIds.length
     ? await Warehouse.find({ _id: { $in: warehouseIds }, companyId }).select('name code').lean()
     : [];
-  for (const { movement, item, stock } of alerts) {
-    await safelyQueue(buildLowStockMessage({
+  // Keep the same hourly deduplication key across retries and restarts.
+  const hour = Math.floor(+queuedAt / (60 * 60_000));
+  return alerts.map(({ movement, item, stock }) => ({
+    key: `low-stock:${item._id}:${hour}`,
+    companyId,
+    source: 'inventory',
+    title: 'ERP low stock',
+    body: buildLowStockMessage({
       item,
       stock,
       movement,
       transaction,
       warehouseNames: warehouses.filter(row => movement.warehouseIds.has(String(row._id)))
         .map(row => row.name || row.code),
-    }), 'low-stock', {
-      companyId: String(companyId),
-      itemId: String(item._id),
-      transactionNo: transaction.transactionNo,
-      available: stock.available,
-      minimumStock: item.minimumStock,
-    });
-  }
-}
-
-export async function flushInventoryTransactionAlerts(session) {
-  const queued = pendingTransactions.get(session) || [];
-  pendingTransactions.delete(session);
-  for (const transaction of queued) {
-    try {
-      await sendLowStockAlertsForTransaction(transaction);
-    } catch (error) {
-      console.error('[inventory-alert:low-stock:check-failed]', {
-        transactionId: String(transaction?._id || ''),
-        error: error?.message || String(error),
-      });
-    }
-  }
+    }),
+  }));
 }
 
 export async function flushInventoryFailureAlerts(session) {

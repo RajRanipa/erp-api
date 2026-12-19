@@ -22,7 +22,7 @@ import {
 } from './inventoryService.js';
 import {
   flushInventoryFailureAlerts,
-  flushInventoryTransactionAlerts,
+  persistInventoryAlertChecks,
   resetInventoryTransactionAlerts,
 } from './inventoryAlertService.js';
 import { AppError } from '../utils/errorHandler.js';
@@ -171,8 +171,8 @@ async function withTransaction(work) {
       await session.withTransaction(async () => {
         resetInventoryTransactionAlerts(session);
         result = await work(session);
+        await persistInventoryAlertChecks(session);
       });
-      await flushInventoryTransactionAlerts(session);
       return result;
     } catch (error) {
       await flushInventoryFailureAlerts(session);

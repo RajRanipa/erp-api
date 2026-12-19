@@ -27,7 +27,8 @@ import {
   getItemMasterEditContext, invalidateItemSetupCache, listItemMasterOptions,
   listItemMasters, listItemSetup, updateItemMaster,
 } from '../services/itemMasterService.js';
-import { flushInventoryTransactionAlerts, queueInventoryTransactionAlerts } from '../services/inventoryAlertService.js';
+import InventoryAlertCheck from '../models/InventoryAlertCheck.js';
+import { processOneInventoryAlertCheck } from '../services/inventoryAlertWorker.js';
 import { captureScan } from '../services/dispatchService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 
@@ -339,15 +340,18 @@ test('Inventory and Item Master read paths preserve their client contracts and a
         $set: { minimumStock: 20000, 'capabilities.inventory': true },
       });
       const secondWarehouse = await insert(Warehouse, { companyId, code: 'W2', name: 'Packing', status: 'active' });
-      const session = {};
       const transaction = {
         companyId, transactionNo: 'MATERIAL-ISSUE',
         entries: [{ itemId: bag, warehouseId: secondWarehouse }, { itemId: roll, warehouseId }]
           .map(entry => ({ ...entry, direction: 'OUT', quantity: 1, qualityStatus: 'AVAILABLE', processStatus: 'AVAILABLE' })),
       };
-      queueInventoryTransactionAlerts(session, transaction);
       events.length = 0;
-      await flushInventoryTransactionAlerts(session);
+      const transactionId = await insert(InventoryTransaction, transaction);
+      const enqueue = () => InventoryAlertCheck.create({
+        _id: transactionId, companyId, queuedAt: updatedAt, nextAttemptAt: new Date(0),
+      });
+      await enqueue();
+      assert.equal(await processOneInventoryAlertCheck(), true);
       assert.equal(events.filter(event => event.command.aggregate === 'inventorybalances').length, 1);
       assert.equal(events.filter(event => event.command.find === 'warehouses').length, 1);
       const notices = await OperationsAlert.find({ companyId, source: 'inventory' }).lean();
@@ -361,8 +365,8 @@ test('Inventory and Item Master read paths preserve their client contracts and a
           assert.match(notice.body, /ROLL-01/);
         }
       }
-      queueInventoryTransactionAlerts(session, transaction);
-      await flushInventoryTransactionAlerts(session);
+      await enqueue();
+      assert.equal(await processOneInventoryAlertCheck(), true);
       assert.equal(await OperationsAlert.countDocuments({ companyId, source: 'inventory' }), 4);
     });
 

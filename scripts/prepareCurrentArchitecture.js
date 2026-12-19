@@ -6,6 +6,7 @@ import {
   ITEM_FAMILY_CATALOG,
 } from '../config/itemMasterCatalog.js';
 import InventoryBalance from '../models/InventoryBalance.js';
+import InventoryAlertCheck from '../models/InventoryAlertCheck.js';
 import { ensureRunningCampaignIndex } from '../models/Campaign.js';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import FurnaceFeed from '../models/FurnaceFeed.js';
@@ -66,6 +67,7 @@ const managedModels = Object.freeze([
   ItemAttributeDefinition,
   ItemFamily,
   ItemMaster,
+  InventoryAlertCheck,
   InventoryBalance,
   InventoryCostBalance,
   InventoryLot,

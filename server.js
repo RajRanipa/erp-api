@@ -8,6 +8,8 @@ import mobilePushRoutes from './routes/mobilePushRoutes.js';
 import mobileOrderWorkRoutes from './routes/mobileOrderWorkRoutes.js';
 import { startMobilePushWorker } from './services/mobilePushService.js';
 import { startOperationsAlertWorker } from './services/operationsAlertService.js';
+import { startInventoryAlertWorker } from './services/inventoryAlertWorker.js';
+import InventoryAlertCheck from './models/InventoryAlertCheck.js';
 import { syncPermissionCatalog } from './services/accessControlService.js';
 import cors from 'cors';
 import authRoutes from './routes/authRoutes.js';
@@ -50,9 +52,11 @@ dotenv.config();
 await connectDB();
 await ensureRunningCampaignIndex();
 await ElectricityReading.createIndexes();
+await InventoryAlertCheck.init();
 if (backendIncidentsEnabled()) watchBackendDatabase(mongoose.connection);
 await syncPermissionCatalog({ count: false });
 startMobilePushWorker();
+startInventoryAlertWorker();
 startOperationsAlertWorker();
 
 // Initialize Express app

@@ -12,7 +12,7 @@ const claimDuration = 5 * 60_000;
 const escapeHtml = text => text.replace(/[&<>]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char]);
 
 export async function queueOperationsAlert({ key, companyId, source, title, body, html,
-  recipientIds, reportShift, reportDate, channels = ['email', 'push'] }) {
+  recipientIds, reportShift, reportDate, channels = ['email', 'push'] }, { session } = {}) {
   if (source === 'production' && (!recipientIds?.length || !reportShift || !reportDate)) return;
   const now = new Date();
   // Keep one job per delivery channel: a mail failure cannot re-send a successful push.
@@ -25,7 +25,7 @@ export async function queueOperationsAlert({ key, companyId, source, title, body
         expiresAt: new Date(+now + ALERT_RETENTION_MS) } },
       upsert: true,
     },
-  })), { ordered: false });
+  })), session ? { ordered: true, session } : { ordered: false });
 }
 
 export async function queuePendingGatewayAlerts() {

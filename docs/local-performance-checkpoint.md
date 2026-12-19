@@ -36,3 +36,23 @@ In the web ERP, open **Settings → Production Reports** and choose the people w
 Email observes each recipient's email preference. Mobile notifications go only to selected users with a registered device and **Mobile notifications** enabled; tapping the notification opens the relevant shift inside the app. Have users sign in with the same ERP account and allow device notifications on an updated app. The backend requires the operations-notification worker (`ERP_OPERATION_NOTIFICATIONS_ENABLED=true`) plus the configured email and Firebase provider. iOS requires separate Firebase/APNs app setup and device testing; backend support does not ship an iOS app.
 
 Before a live rollout, confirm a selected user receives a test shift report and an unselected user does not, confirm each API still points to the Singapore backend, and time one actual scale-to-label cycle including a replay. Run only one active scheduled-report service for the production database during cutover.
+
+## Gateway label performance
+
+The API accepts the existing Pi payload and returns a label only after the inventory transaction commits. The gateway validates the company, blanket, warehouse, active packing BOM, packaging components and trace data in the same database session. A new receipt can use its inserted serial after commit. Recovery reads the committed serial. No PLC, HMI, printer or Atlas configuration changes are needed.
+
+### Low-stock checks
+
+Every successful inventory posting, including procurement, saves a small job in `inventoryalertchecks` in the stock transaction. Its ID is the inventory transaction ID. If writing the job fails, the transaction rolls back. A duplicate posting reuses the existing transaction. Blocked accounting issues keep their separate failure handling.
+
+The Node.js process creates the collection and its index on startup. It checks for work at startup and every 10 seconds in batches of up to 20. Checks use current balances, so a temporary shortage resolved before the check can clear without an alert. The worker atomically replaces a pending check with the applicable email and push jobs. Existing delivery settings, permissions and hourly deduplication still apply. No separate worker service or paid queue is required.
+
+Interrupted claims become eligible after two minutes. Failed checks stay queued with increasing retry delays up to 15 minutes. Look for `[inventory-alert:retry]` and `[inventory-alert:worker]` in the server log. A growing queue or repeatedly failing transaction ID warrants investigation. A rollback to the old application leaves outstanding checks waiting until the new worker runs again. Avoid deleting queue entries.
+
+### Measuring a rollout
+
+1. Compare a set of normal accepted Scale 1 rolls before and after each release. Match the same record ID on the Pi and in the backend. Separate the first capture after restart from the warm samples.
+2. In Render, `[gateway:packed-receipt-timing]` reports `transactionMs` including the durable queue insert (`alertQueueMs`). Successful posts have no foreground threshold check (`alertMs=0`). All of these are included in `inventoryMs` and `ingestMs`.
+3. Confirm one posted roll, one serial, one bag deduction and the matching physical label. Compare `nodeMs`, `httpMs`, `queueMs`, `claimMs`, `renderMs` and `usbMs` on the Pi. The server time is part of HTTP time. USB transfer completes before the printer necessarily finishes feeding paper.
+
+In a disposable local replica set, the same good blanket with an active one-bag BOM and a minimum stock of one took 39 foreground commands before and 25 after the change. This count includes serial uniqueness checks, transaction commit and the durable queue write. With a synthetic 65 ms added per database command, five delayed samples per version had median ingestion times of 2.59 s and 1.75 s. This measures the API service in isolation. It excludes background work, network time to the Pi, physical weighing and printing.
