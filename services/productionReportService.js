@@ -5,18 +5,11 @@ import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import ProductionOrder from '../models/ProductionOrder.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ItemFamily from '../models/ItemFamily.js';
+import { resolveGatewayDimensions } from '../utils/gatewayDimensions.js';
 import { queueOperationsAlert } from './operationsAlertService.js';
 import { activeProductionReportRecipientIds } from './productionReportRecipients.js';
 
 const REPORT_TIMEZONE = 'Asia/Kolkata';
-const GATEWAY_SIZE_MAP = Object.freeze({
-  1: { length: 7300, width: 610, thickness: 25, unit: 'mm' },
-  2: { length: 3650, width: 610, thickness: 50, unit: 'mm' },
-  3: { length: 7320, width: 610, thickness: 25, unit: 'mm' },
-  4: { length: 7620, width: 610, thickness: 25, unit: 'mm' },
-  5: { length: 7300, width: 610, thickness: 12, unit: 'mm' },
-  8: { length: 8000, width: 600, thickness: 30, unit: 'mm' },
-});
 const PRODUCT_NAMES = Object.freeze({
   1: 'Blanket',
   2: 'Bulk',
@@ -27,7 +20,7 @@ const PRODUCT_NAMES = Object.freeze({
 const MODULE_STRIP_FALLBACK_FAMILY_ID = 'MODULE_STRIP';
 const PRODUCTION_ROW_FIELDS = (
   'companyId campaign gatewayId recordId ingestBatchId at weightKg statusOk '
-  + 'productCode moduleStripCount temperatureValue densityValue sizeCode batchNo scaleNo '
+  + 'productCode moduleStripCount temperatureValue densityValue sizeCode dimensions batchNo scaleNo '
   + 'itemId inventoryStatus inventoryLastError inventorySerialNo createdAt updatedAt'
 );
 const PRODUCTION_ITEM_FIELDS = 'sku name familyId attributes baseUom catchUom';
@@ -183,9 +176,27 @@ function productionFamily(row) {
   };
 }
 
+function reportDimensions(row) {
+  if (row.dimension || row.dimensions) return row.dimension || resolveGatewayDimensions(row);
+
+  // A legacy code's mapping may have changed since stock was posted. The
+  // linked item's immutable specification preserves the size used on its receipt.
+  if (row.sizeCode && row.inventoryStatus === 'POSTED' && row.itemId?.attributes) {
+    const attributes = new Map(row.itemId.attributes.map(attribute => [attribute.code, attribute]));
+    const dimensions = Object.fromEntries(['length', 'width', 'thickness'].map(code => {
+      const attribute = attributes.get(code);
+      return [code, Number(attribute?.normalizedValue ?? attribute?.valueNumber)];
+    }));
+    if (Object.values(dimensions).every(value => Number.isFinite(value) && value > 0)) return dimensions;
+  }
+
+  return resolveGatewayDimensions(row);
+}
+
 function shapeProduction(row) {
   const item = row.itemId || null;
   const family = productionFamily(row);
+  const dimensions = reportDimensions(row);
   return {
     ...row,
     item: item || {
@@ -200,7 +211,7 @@ function shapeProduction(row) {
     density: Number(row.densityValue) > 0
       ? { value: Number(row.densityValue), unit: 'kg/m³' }
       : null,
-    dimension: GATEWAY_SIZE_MAP[row.sizeCode] || null,
+    dimension: dimensions ? { ...dimensions, unit: 'mm' } : null,
     packing: null,
   };
 }
@@ -213,9 +224,11 @@ function accumulateRoll(grouped, key, row, shape) {
 }
 
 function shiftGroupKey(row) {
+  const dimensions = reportDimensions(row);
+  const size = dimensions ? `${dimensions.length}x${dimensions.width}x${dimensions.thickness}` : row.sizeCode || '';
   return [
-    row.itemId?._id, row.moduleStripCount > 0, row.statusOk,
-    row.temperatureValue, row.densityValue, row.sizeCode,
+    row.itemId?._id, row.productCode, row.moduleStripCount > 0, row.statusOk,
+    row.temperatureValue, row.densityValue, size,
   ].join(':');
 }
 
@@ -322,11 +335,7 @@ export async function getCampaignProductionReport(options) {
     if ((quality === 'OK' && !row.statusOk) || (quality === 'REJECTED' && row.statusOk)) continue;
     if (familyId && familyKey !== familyId) continue;
     countProductionRow(summary, row);
-    const key = [
-      row.itemId?._id || 'unmapped', row.productCode, row.moduleStripCount > 0, row.statusOk,
-      row.temperatureValue, row.densityValue, row.sizeCode,
-    ].join(':');
-    accumulateRoll(groups, key, row, shapeProduction);
+    accumulateRoll(groups, shiftGroupKey(row), row, shapeProduction);
   }
   return {
     range,

@@ -1,6 +1,12 @@
 import mongoose from "mongoose";
 const { Schema } = mongoose;
 
+const dimensionField = { type: Number, required: true, min: 1, validate: Number.isSafeInteger };
+const GatewayDimensionsSchema = new Schema(
+  { length: dimensionField, width: dimensionField, thickness: dimensionField },
+  { _id: false }
+);
+
 const ProductionBlanketRollSchema = new Schema(
   {
     companyId: { type: Schema.Types.ObjectId, ref: "Company", required: true, index: true },
@@ -14,7 +20,11 @@ const ProductionBlanketRollSchema = new Schema(
     productCode: { type: Number, required: true },
     temperatureValue: { type: Number, required: true },
     densityValue: { type: Number, required: true },
-    sizeCode: { type: Number, required: true },
+    sizeCode: {
+      type: Number,
+      required() { return (this.productCode === 1 || this.productCode === 4) && this.dimensions == null; },
+    },
+    dimensions: { type: GatewayDimensionsSchema },
 
     batchNo: { type: String, default: "" },
 

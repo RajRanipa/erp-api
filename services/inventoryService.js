@@ -2355,7 +2355,7 @@ export async function scannedRollDetails(companyId, serialNo, { canAdjust = fals
       .lean(),
     serial.campaignId ? Campaign.findOne({ _id: serial.campaignId, companyId }).select('name startDate endDate status').lean() : null,
     ProductionBlanketRoll.findOne({ companyId, inventorySerialNo: normalized })
-      .select('recordId batchNo scaleNo at productCode temperatureValue densityValue sizeCode weightKg statusOk inventoryStatus -_id')
+      .select('recordId batchNo scaleNo at productCode temperatureValue densityValue sizeCode dimensions weightKg statusOk inventoryStatus -_id')
       .lean(),
     serial.traceSnapshot?.manufacturerName ? null : Company.findById(companyId).select('companyName').lean(),
   ]);

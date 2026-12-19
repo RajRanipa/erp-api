@@ -8,6 +8,7 @@ import {
   shouldAutoPackGatewayReceipt,
 } from '../services/gatewayInventoryService.js';
 import { eligibleGatewayPlasticBagItems } from '../services/inventoryService.js';
+import { parseGatewaySizeFields, resolveGatewayDimensions } from '../utils/gatewayDimensions.js';
 
 const baseRecord = {
   companyId: 'company-1',
@@ -75,6 +76,33 @@ test('gateway rejects an unknown Blanket size before inventory posting', () => {
     }),
     error => error?.code === 'INVALID_SIZE_CODE',
   );
+});
+
+test('gateway matches direct whole millimetres alongside queued legacy size codes', () => {
+  const record = { productCode: 1, temperatureValue: 1260, densityValue: 128 };
+  const dimensions = { length: 7300, width: 610, thickness: 8 };
+  assert.deepEqual(gatewayIdentityForRecord({ ...record, dimensions }),
+    gatewayIdentityForRecord({ ...record, sizeCode: 9 }));
+  assert.deepEqual(resolveGatewayDimensions({ dimensions: { ...dimensions, thickness: 17 } }),
+    { ...dimensions, thickness: 17 });
+  assert.deepEqual(parseGatewaySizeFields({ dimensions }, 1), { dimensions });
+  assert.deepEqual(parseGatewaySizeFields({ sizeCode: '99' }, 1), { sizeCode: 99 });
+  assert.deepEqual(parseGatewaySizeFields({ sizeCode: 0 }, 5), { sizeCode: 0 });
+  assert.deepEqual(parseGatewaySizeFields({}, 5), {});
+});
+
+test('gateway rejects contradictory or incomplete direct sizes', () => {
+  const dimensions = { length: 7300, width: 610, thickness: 8 };
+  for (const input of [
+    {}, { dimensions: null }, { dimensions: { length: 7300 } },
+    { dimensions: { ...dimensions, length: '7300' } },
+    { dimensions: { ...dimensions, width: -610 } },
+    { dimensions: { ...dimensions, thickness: 8.5 } },
+    { dimensions: { ...dimensions, unit: 'cm' } }, { dimensions, sizeCode: 8 },
+  ]) {
+    assert.throws(() => parseGatewaySizeFields(input, 1), { code: 'INVALID_GATEWAY_DIMENSIONS' });
+  }
+  assert.deepEqual(parseGatewaySizeFields({ dimensions, sizeCode: 9 }, 1), { dimensions, sizeCode: 9 });
 });
 
 test('a new code 4 receipt records two Module Strip pieces with one measured bundle weight', () => {

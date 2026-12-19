@@ -8,6 +8,7 @@ import {
 } from './gatewayInventoryService.js';
 import { GATEWAY_POST_LEASE_MS, gatewayFailureResult } from './gatewayRecoveryPolicy.js';
 import { AppError } from '../utils/errorHandler.js';
+import { parseGatewaySizeFields } from '../utils/gatewayDimensions.js';
 import { randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
 
@@ -55,7 +56,6 @@ function validateRecord(record) {
   const productCode = Number(record?.productCode);
   const temperatureValue = Number(record?.temperature);
   const densityValue = Number(record?.density);
-  const sizeCode = Number(record?.sizeCode);
   const weightKg = Number(record?.weight);
   if (!recordId || recordId.length > 120) {
     throw new AppError('recordId is required and must not exceed 120 characters', {
@@ -75,7 +75,7 @@ function validateRecord(record) {
       code: 'INVALID_PRODUCT_CODE',
     });
   }
-  for (const [field, value] of Object.entries({ temperatureValue, densityValue, sizeCode })) {
+  for (const [field, value] of Object.entries({ temperatureValue, densityValue })) {
     if (!Number.isFinite(value)) {
       throw new AppError(`${field} must be a finite number`, {
         statusCode: 400,
@@ -96,7 +96,7 @@ function validateRecord(record) {
     ...(productCode === MODULE_STRIP_PRODUCT_CODE ? { moduleStripCount: MODULE_STRIPS_PER_WEIGH } : {}),
     temperatureValue,
     densityValue,
-    sizeCode,
+    ...parseGatewaySizeFields(record, productCode),
     weightKg,
     batchNo: String(record?.batchNo || '').trim(),
     at: safeDate(record?.at) || new Date(),
@@ -365,6 +365,7 @@ export async function ingestBlanketBatch({ companyId, payload }) {
           message,
         }));
       } else {
+        if (result.code === 'INVALID_GATEWAY_DIMENSIONS') result.retryable = false;
         summary.failed += 1;
         summary.errors.push(`recordId ${result.recordId || 'unknown'}: ${message}`);
         console.error('[gateway:record-rejected]', JSON.stringify({

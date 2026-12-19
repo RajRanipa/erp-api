@@ -8,19 +8,11 @@ import {
   postReceipt,
 } from './inventoryService.js';
 import { AppError } from '../utils/errorHandler.js';
+import { resolveGatewayDimensions } from '../utils/gatewayDimensions.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
 import { gatewayFailureResult, gatewayRecoveryFields } from './gatewayRecoveryPolicy.js';
 
-export const GATEWAY_SIZE_CODE_MAP = Object.freeze({
-  1: Object.freeze({ length: 7300, width: 610, thickness: 25 }),
-  2: Object.freeze({ length: 3650, width: 610, thickness: 50 }),
-  3: Object.freeze({ length: 7320, width: 610, thickness: 25 }),
-  4: Object.freeze({ length: 7620, width: 610, thickness: 25 }),
-  5: Object.freeze({ length: 7300, width: 610, thickness: 12 }),
-  8: Object.freeze({ length: 7300, width: 610, thickness: 6 }),
-  9: Object.freeze({ length: 7300, width: 610, thickness: 8 }),
-  10: Object.freeze({ length: 7300, width: 610, thickness: 13 }),
-});
+export { GATEWAY_SIZE_CODE_MAP } from '../utils/gatewayDimensions.js';
 
 export const GATEWAY_PRODUCT_FAMILY = Object.freeze({
   1: 'BLANKET',
@@ -133,6 +125,7 @@ export function gatewayIdentityForRecord({
   temperatureValue,
   densityValue,
   sizeCode,
+  dimensions,
 }) {
   const numericProductCode = Number(productCode);
   const familyCode = numericProductCode === 4 && moduleStripCount != null
@@ -153,8 +146,14 @@ export function gatewayIdentityForRecord({
       code: 'density',
       normalizedValue: normalizedNumber(densityValue, 'density'),
     });
-    const size = GATEWAY_SIZE_CODE_MAP[Number(sizeCode)];
+    const size = resolveGatewayDimensions({ dimensions, sizeCode });
     if (!size) {
+      if (dimensions != null) {
+        throw new AppError('Gateway dimensions must be positive whole millimetres', {
+          statusCode: 400,
+          code: 'INVALID_GATEWAY_DIMENSIONS',
+        });
+      }
       throw new AppError(`Unsupported gateway sizeCode: ${sizeCode}`, {
         statusCode: 400,
         code: 'INVALID_SIZE_CODE',
@@ -310,6 +309,7 @@ export async function resolveGatewayItem({
   temperatureValue,
   densityValue,
   sizeCode,
+  dimensions,
 }) {
   const { familyCode, attributes } = gatewayIdentityForRecord({
     productCode,
@@ -317,6 +317,7 @@ export async function resolveGatewayItem({
     temperatureValue,
     densityValue,
     sizeCode,
+    dimensions,
   });
   if (familyCode === 'BOARD') {
     return {
@@ -474,6 +475,7 @@ export async function postAndLinkGatewayInventory({ document, warehouseId, lease
         temperatureValue: document.temperatureValue,
         densityValue: document.densityValue,
         sizeCode: document.sizeCode,
+        dimensions: document.dimensions,
       });
     } catch (error) {
       result = gatewayFailureResult(error);

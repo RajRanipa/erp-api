@@ -72,14 +72,17 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     };
     const client = mongoose.connection.getClient();
     client.on('commandStarted', observe);
-    const send = (recordId, status = 1, batchNo = '') => ingestBlanketBatch({
+    const directSize = { dimensions: { length: 7300, width: 610, thickness: 25 } };
+    const record = (recordId, status = 1, batchNo = '', size = { sizeCode: 1 }) => ({
+      recordId, scaleNo: status ? 1 : 2, productCode: 1, temperature: 1260,
+      density: 128, ...size, weight: 12.345, status, at, batchNo,
+    });
+    const sendBatch = (clientBatchId, records) => ingestBlanketBatch({
       companyId,
-      payload: {
-        gatewayId: 'test-pi', labelFormat: 'CODE_128', clientBatchId: recordId,
-        records: [{ recordId, scaleNo: status ? 1 : 2, productCode: 1,
-          temperature: 1260, density: 128, sizeCode: 1, weight: 12.345, status, at, batchNo }],
-      },
-    }).then(response => response.recordResults[0]);
+      payload: { gatewayId: 'test-pi', labelFormat: 'CODE_128', contractVersion: '2.0', clientBatchId, records },
+    }).then(response => response.recordResults);
+    const send = async (recordId, status = 1, batchNo = '', size) =>
+      (await sendBatch(recordId, [record(recordId, status, batchNo, size)]))[0];
     const first = await send('first-roll');
     assert.equal(first.printStatus, 'READY', first.message);
     assert.equal(serialReads, 1, 'fresh label reuses the serial fetched after commit');
@@ -89,14 +92,24 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     const duplicate = await send('first-roll');
     assert.equal(duplicate.storageStatus, 'DUPLICATE');
     assert.deepEqual(duplicate.printJob, first.printJob);
-    const second = await send('second-roll');
+    const [second, rejected, conflicting] = await sendBatch('mixed-sizes', [
+      record('second-roll', 1, '', directSize),
+      record('rejected-roll', 0),
+      record('conflicting-size', 1, '', { ...directSize, sizeCode: 9 }),
+    ]);
     assert.equal(second.printStatus, 'READY', second.message);
+    assert.deepEqual(second.printJob.data.specifications, first.printJob.data.specifications);
+    const captured = await ProductionBlanketRoll.findOne({ companyId, recordId: 'second-roll' }).lean();
+    assert.deepEqual(captured.dimensions, directSize.dimensions);
+    assert.equal(captured.sizeCode, undefined);
+    assert.equal(conflicting.accepted, false);
+    assert.equal(conflicting.retryable, false);
+    assert.equal(conflicting.code, 'INVALID_GATEWAY_DIMENSIONS');
     assert.equal(first.printJob.barcode.format, 'CODE_128');
     assert.equal(first.printJob.barcode.value, first.printJob.data.serialNo);
     assert.notEqual(first.printJob.barcode.value, second.printJob.barcode.value);
     assert.equal(first.printJob.data.weight.value, 12.345);
     assert.equal(first.printJob.qr, undefined);
-    const rejected = await send('rejected-roll', 0);
     assert.equal(rejected.printStatus, 'NOT_APPLICABLE');
     assert.equal(rejected.printJob, null);
     client.off('commandStarted', observe);
@@ -134,7 +147,7 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(await OperationsAlert.countDocuments({ companyId, source: 'gateway' }), 2);
 
     const mock = t.mock.method(ManufacturingRecipe, 'findOne', () => { throw new Error('fixture: temporary database failure'); });
-    const transient = await send('temporary-failure', 1, 'TRANSIENT');
+    const transient = await send('temporary-failure', 1, 'TRANSIENT', directSize);
     mock.mock.restore();
     assert.equal(transient.awaitingRecoveredLabel, true);
     assert.equal(transient.printJob, null);
@@ -144,7 +157,7 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     });
     const cycles = await Promise.all([reconcilePendingGatewayInventory({ companyId }), reconcilePendingGatewayInventory({ companyId })]);
     assert.equal(cycles.reduce((total, cycle) => total + cycle.posted, 0), 1);
-    const recovered = await send('temporary-failure', 1, 'TRANSIENT');
+    const recovered = await send('temporary-failure', 1, 'TRANSIENT', directSize);
     assert.equal(recovered.printStatus, 'READY', recovered.message);
     assert.equal(recovered.printJob.barcode.format, 'CODE_128');
     assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 3);
@@ -220,6 +233,21 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(stripLot.processStatus, 'AVAILABLE');
     assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 4);
     assert.equal(await InventorySerial.countDocuments({ companyId, itemId: strip }), 0);
+
+    const etItem = (await ItemMaster.collection.insertOne({
+      ...common, sku: 'ET', name: 'Test ET', familyId: await family('ET'),
+      baseUom: 'kg', catchMode: 'NONE', capabilities: { inventory: true, manufacturable: true },
+      attributes: gatewayIdentityForRecord({ productCode: 5, temperatureValue: 1260 }).attributes,
+    })).insertedId;
+    const [et] = await sendBatch('dimensionless-et', [{
+      ...record('dimensionless-et', 0, '', {}), scaleNo: 3, productCode: 5, density: 0,
+    }]);
+    assert.equal(et.inventoryStatus, 'POSTED', et.message);
+    assert.equal(et.printStatus, 'NOT_APPLICABLE');
+    const etCapture = await ProductionBlanketRoll.findOne({ companyId, recordId: 'dimensionless-et' }).lean();
+    assert.equal(etCapture.sizeCode, undefined);
+    assert.equal(etCapture.dimensions, undefined);
+    assert.equal((await InventoryLot.findOne({ companyId, itemId: etItem }).lean()).onHandQuantity, 12.345);
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

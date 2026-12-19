@@ -10,6 +10,7 @@ import {
   resolveGatewayItem,
   resolveGatewayWarehouseId,
 } from '../services/gatewayInventoryService.js';
+import { resolveGatewayDimensions } from '../utils/gatewayDimensions.js';
 
 dotenv.config();
 
@@ -42,7 +43,7 @@ try {
     ProductionBlanketRoll.find({ companyId })
       .sort({ at: -1, _id: -1 })
       .limit(200)
-      .select('productCode moduleStripCount temperatureValue densityValue sizeCode')
+      .select('productCode moduleStripCount temperatureValue densityValue sizeCode dimensions')
       .lean(),
   ]);
   const familyCodeById = new Map(families.map(family => [String(family._id), family.code]));
@@ -68,18 +69,25 @@ try {
     }));
   const uniqueRecords = new Map();
   for (const record of recentRecords) {
+    const dimensions = resolveGatewayDimensions(record);
     const key = [
       record.productCode,
       record.moduleStripCount,
       record.temperatureValue,
       record.densityValue,
-      record.sizeCode,
+      dimensions ? `${dimensions.length}×${dimensions.width}×${dimensions.thickness}` : record.sizeCode,
     ].join(':');
     if (!uniqueRecords.has(key)) uniqueRecords.set(key, record);
   }
   const mappings = [];
   for (const record of uniqueRecords.values()) {
-    const resolved = await resolveGatewayItem({ companyId, ...record });
+    let resolved;
+    try {
+      resolved = await resolveGatewayItem({ companyId, ...record });
+    } catch (error) {
+      if (!['INVALID_SIZE_CODE', 'INVALID_GATEWAY_DIMENSIONS'].includes(error?.code)) throw error;
+      resolved = { status: 'FAILED', message: error.message };
+    }
     mappings.push({
       plc: {
         productCode: record.productCode,
@@ -87,6 +95,7 @@ try {
         temperature: record.temperatureValue,
         density: record.densityValue,
         sizeCode: record.sizeCode,
+        dimensions: resolveGatewayDimensions(record),
       },
       familyCode: resolved.familyCode,
       status: resolved.status,

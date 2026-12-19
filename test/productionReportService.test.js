@@ -39,6 +39,25 @@ test('selected shift rejects unsupported shift names', () => {
   );
 });
 
+test('shift summaries merge matching direct and legacy sizes and separate dimensionless products', () => {
+  const blanket = { productCode: 1, statusOk: true, temperatureValue: 1260, densityValue: 128, weightKg: 4 };
+  const unsized = { statusOk: false, temperatureValue: 1260, densityValue: 0, weightKg: 2 };
+  const direct = { length: 7300, width: 610, thickness: 8 };
+  const grouped = groupShiftProduction([
+    { ...blanket, sizeCode: 9 },
+    { ...blanket, dimensions: direct },
+    { ...blanket, dimensions: { ...direct, thickness: 13 } },
+    { ...unsized, productCode: 5, sizeCode: 0 },
+    { ...unsized, productCode: 5 },
+    { ...unsized, productCode: 2 },
+    { ...blanket, sizeCode: 99 },
+    { ...blanket, sizeCode: 98 },
+  ]);
+  assert.deepEqual(grouped.map(row => [row.productCode, row.sizeCode, row.totalRolls]), [
+    [1, 9, 2], [1, undefined, 1], [5, 0, 2], [1, 99, 1], [1, 98, 1], [2, undefined, 1],
+  ]);
+});
+
 test('campaign roll pages and streamed reports preserve legacy outcomes on MongoDB', {
   skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1', timeout: 30000,
 }, async (t) => {
@@ -195,6 +214,34 @@ test('campaign roll pages and streamed reports preserve legacy outcomes on Mongo
     });
     assert.deepEqual(operations.outputs.map(row => [row.type, row.uom, row.quantity, row.weightKg]), [
       ['MODULE_STRIP', 'nos', 2, 14.25], ['MODULE_STRIP', 'nos', 2, 18.5], ['MODULE', 'nos', 1, 14.25],
+    ]);
+
+    const dimensionCampaign = id();
+    const historicalItem = id();
+    const historicalSize = { length: 8000, width: 600, thickness: 30 };
+    await ItemMaster.collection.insertOne({
+      _id: historicalItem, companyId, familyId, sku: 'OLD-SIZE', name: 'Historical blanket',
+      attributes: Object.entries(historicalSize).map(([code, value]) => ({ code, normalizedValue: String(value) })),
+    });
+    const { sizeCode, ...directRecord } = { ...first, campaign: dimensionCampaign };
+    const eightMillimetres = { length: 7300, width: 610, thickness: 8 };
+    await ProductionBlanketRoll.collection.insertMany([
+      { ...directRecord, recordId: 'legacy-eight', sizeCode: 9, itemId },
+      { ...directRecord, recordId: 'direct-eight', dimensions: eightMillimetres, itemId },
+      { ...directRecord, recordId: 'custom-length', dimensions: { ...eightMillimetres, length: 7550 } },
+      { ...directRecord, recordId: 'legacy-posted-old-size', sizeCode: 8, itemId: historicalItem },
+    ]);
+    const dimensionFilters = { ...filters, campaignId: dimensionCampaign };
+    const page = await getCampaignProductionRecords(dimensionFilters);
+    assert.deepEqual(page.records.map(row => [row.recordId, row.dimension]), [
+      ['legacy-eight', { ...eightMillimetres, unit: 'mm' }],
+      ['direct-eight', { ...eightMillimetres, unit: 'mm' }],
+      ['custom-length', { ...eightMillimetres, length: 7550, unit: 'mm' }],
+      ['legacy-posted-old-size', { ...historicalSize, unit: 'mm' }],
+    ]);
+    const dimensionReport = await getCampaignProductionReport(dimensionFilters);
+    assert.deepEqual(dimensionReport.grouped.map(row => [row.dimension.length, row.dimension.thickness, row.totalRolls]), [
+      [7300, 8, 2], [7550, 8, 1], [8000, 30, 1],
     ]);
   } finally {
     await mongoose.connection.dropDatabase();
