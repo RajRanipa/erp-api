@@ -17,7 +17,7 @@ export const GATEWAY_SIZE_CODE_MAP = Object.freeze({
   3: Object.freeze({ length: 7320, width: 610, thickness: 25 }),
   4: Object.freeze({ length: 7620, width: 610, thickness: 25 }),
   5: Object.freeze({ length: 7300, width: 610, thickness: 12 }),
-  8: Object.freeze({ length: 8000, width: 600, thickness: 30 }),
+  8: Object.freeze({ length: 7300, width: 610, thickness: 6 }),
   9: Object.freeze({ length: 7300, width: 610, thickness: 8 }),
 });
 
