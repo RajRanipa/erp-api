@@ -82,6 +82,8 @@ export const PERMISSION_CATALOG = [
   define('production:read', 'View production'),
   define('production:create', 'Create production records'),
   define('production:update', 'Update production records'),
+  define('electricity:read', 'View electricity readings'),
+  define('electricity:create', 'Record electricity readings'),
 
   define('reports:view', 'View reports'),
   define('transactions:approve', 'Approve transactions'),
