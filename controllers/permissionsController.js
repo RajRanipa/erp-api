@@ -28,6 +28,16 @@ const roleDto = (role, memberCount = 0) => ({
   updatedAt: role.updatedAt,
 });
 
+function invalidPermissions(res, keys) {
+  const invalidKeys = keys.map(key => typeof key === 'string' ? key : '(invalid value)');
+  return res.status(400).json({
+    status: false,
+    message: `The permission catalog does not recognize ${invalidKeys.join(', ')}.`,
+    code: 'INVALID_ROLE_PERMISSIONS',
+    invalidKeys,
+  });
+}
+
 async function getActorContext(req) {
   return req.authContext || resolveAccessContext({
     userId: req.user.userId,
@@ -42,7 +52,7 @@ async function resolveRole(req, reference) {
 export const listPermissions = async (req, res) => {
   try {
     const { q = '', module = '' } = req.query;
-    const filter = { status: 'active' };
+    const filter = { status: 'active', key: { $in: ALL_PERMISSION_KEYS } };
     if (module) filter.module = String(module).trim().toLowerCase();
     if (q) {
       const escaped = String(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -120,9 +130,8 @@ export const createRole = async (req, res) => {
     if (!actor.isOwner && rank >= Number(actor.role?.rank || 0)) {
       return res.status(403).json({ status: false, message: 'A role cannot have equal or greater authority than your role.' });
     }
-    if (permissions.some((permission) => !ALL_PERMISSION_KEYS.includes(permission))) {
-      return res.status(400).json({ status: false, message: 'One or more permissions are invalid.' });
-    }
+    const invalid = permissions.filter(key => !ALL_PERMISSION_KEYS.includes(key));
+    if (invalid.length) return invalidPermissions(res, invalid);
     if (!actor.isOwner && permissions.some(key => !permissionImplies(actor.permissions, key))) {
       return res.status(403).json({ status: false, message: 'You cannot grant permissions you do not hold.' });
     }
@@ -236,10 +245,11 @@ export const setRolePermissions = async (req, res) => {
       return res.status(400).json({ status: false, message: 'permissions must be an array.' });
     }
     const keys = [...new Set(requestedKeys)];
-    if (keys.some((permission) => !ALL_PERMISSION_KEYS.includes(permission))) {
-      return res.status(400).json({ status: false, message: 'One or more permissions are invalid.' });
-    }
-    if (!actor.isOwner && keys.some(key => !permissionImplies(actor.permissions, key))) {
+    // The editor submits the full role, including legacy grants that are no longer assignable.
+    const existing = new Set(role.permissions);
+    const invalid = keys.filter(key => !ALL_PERMISSION_KEYS.includes(key) && !existing.has(key));
+    if (invalid.length) return invalidPermissions(res, invalid);
+    if (!actor.isOwner && keys.some(key => ALL_PERMISSION_KEYS.includes(key) && !permissionImplies(actor.permissions, key))) {
       return res.status(403).json({ status: false, message: 'You cannot grant permissions you do not hold.' });
     }
     role.permissions = keys;

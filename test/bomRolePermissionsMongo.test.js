@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import mongoose from 'mongoose';
 import Role from '../models/Role.js';
+import Permission from '../models/Permission.js';
 import { ALL_PERMISSION_KEYS } from '../config/permissionCatalog.js';
-import { migrateLegacyBomPermissions, permissionImplies } from '../services/accessControlService.js';
+import { listPermissions, setRolePermissions } from '../controllers/permissionsController.js';
+import { migrateLegacyBomPermissions, permissionImplies, syncPermissionCatalog } from '../services/accessControlService.js';
 
 test('BOM grants are independent of production and each other', () => {
   const keys = ['bom:read', 'bom:create', 'bom:update', 'bom:activate', 'bom:delete'];
@@ -12,6 +14,46 @@ test('BOM grants are independent of production and each other', () => {
     assert.equal(permissionImplies(['production:full'], key), false);
     assert.equal(permissionImplies([key], 'production:read'), false);
     for (const required of keys) assert.equal(permissionImplies([key], required), key === required);
+  }
+});
+
+test('a Store Operator with older grants can save BOM permissions from the catalogue', {
+  skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1',
+}, async () => {
+  const companyId = new mongoose.Types.ObjectId();
+  await mongoose.connect(`mongodb://127.0.0.1:28149/orient_role_editor_${companyId}?replicaSet=orient_dispatch_test`,
+    { autoIndex: false, autoCreate: false, serverSelectionTimeoutMS: 5000 });
+  try {
+    await syncPermissionCatalog();
+    await Permission.create({ key: 'inventory:reserve', module: 'inventory', label: 'Reserve inventory', status: 'active' });
+    const stored = ['items:read', 'inventory:reserve', 'parameters:read', 'inventory:full'];
+    const bom = ['bom:read', 'bom:create', 'bom:update', 'bom:activate', 'bom:delete'];
+    const role = await Role.create({ companyId, key: 'store_operator', name: 'Store Operator', permissions: stored });
+    const res = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this; },
+      json(body) { return body; },
+    };
+    const catalogue = await listPermissions({ query: {} }, res);
+    assert.deepEqual(catalogue.permissions.map(row => row.key).sort(), [...ALL_PERMISSION_KEYS].sort());
+
+    const save = permissions => setRolePermissions({
+      user: { companyId, userId: new mongoose.Types.ObjectId() }, authContext: { isOwner: true },
+      params: { id: String(role._id) }, body: { permissions },
+    }, res);
+    const assigned = [...stored, ...bom];
+    await save(assigned);
+    assert.equal(res.statusCode, 200);
+    const saved = await Role.findById(role._id).lean();
+    assert.deepEqual([...saved.permissions].sort(), [...assigned].sort());
+
+    const rejected = await save([...assigned, 'bom:publish']);
+    assert.equal(res.statusCode, 400);
+    assert.match(rejected.message, /bom:publish/);
+    assert.deepEqual((await Role.findById(role._id).lean()).permissions, saved.permissions);
+  } finally {
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
   }
 });
 
