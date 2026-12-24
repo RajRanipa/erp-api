@@ -412,7 +412,7 @@ async function receiptLine(
   const processStatus = normalizeCode(input.processStatus) || 'AVAILABLE';
   const sourceType = normalizeCode(input.sourceType);
   if (!checkedContext?.bomVerified && (newConversionOutput
-    || ['MANUAL_RECEIPT', 'PROD_GATEWAY', 'CAMPAIGN_OUTPUT'].includes(sourceType))) {
+    || ['MANUAL_RECEIPT', 'CAMPAIGN_OUTPUT'].includes(sourceType))) {
     await requireFinishedGoodBom(companyId, item, input.manufacturedAt || input.effectiveAt, session);
   }
   const preservePacking = sourceType === 'TRANSFER' && input.preservePacking === true;
@@ -1294,7 +1294,7 @@ function packingRecipeLookup(companyId) {
   } };
 }
 
-export function blanketBagForReceipt(recipe, sku, manufacturedAt) {
+function blanketBomPackingComponents(recipe, sku, manufacturedAt) {
   if (!recipe) throw fail(
     `An active BOM with the exact Plastic Bag is required for Blanket ${sku}. Open Items → BOMs.`,
     409, 'FINISHED_GOOD_BOM_REQUIRED',
@@ -1328,14 +1328,12 @@ export function blanketBagForReceipt(recipe, sku, manufacturedAt) {
       'GATEWAY_PLASTIC_BAG_COMPONENT_REQUIRED',
     );
   }
-  if (new Set(plasticComponents.map(component => String(component.itemId._id))).size !== 1
-    || plasticComponents.some(component => component.itemId.baseUom !== 'nos'
-    || component.itemId?.status !== 'active'
+  if (plasticComponents.some(component => component.itemId?.status !== 'active'
     || !component.itemId?.capabilities?.inventory
     || !component.itemId?.capabilities?.consumable
     || component.itemId?.itemClassId?.code !== 'PACKAGING')) {
     throw fail(
-      'The Blanket BOM must use one active, stock-tracked Plastic Bag SKU counted in nos',
+      'Gateway Plastic Bag components must be active, inventory-enabled consumable Packaging Items',
       409,
       'GATEWAY_PLASTIC_BAG_COMPONENT_INVALID',
     );
@@ -1352,10 +1350,66 @@ export function blanketBagForReceipt(recipe, sku, manufacturedAt) {
       { configuredPerRoll: plasticPerRoll },
     );
   }
-  return plasticComponents[0].itemId;
+  const quantityById = new Map();
+  for (const component of plasticComponents) {
+    const id = String(component.itemId._id);
+    quantityById.set(id, (quantityById.get(id) || 0) + Number(component.quantity));
+  }
+  return [...quantityById.keys()].sort().map(id => ({
+    item: byId.get(id), quantity: roundQuantity(quantityById.get(id) / recipe.basisQuantity),
+  }));
 }
 
-async function gatewayPackingContext(company, input, session) {
+export function blanketBagForReceipt(recipe, sku, manufacturedAt) {
+  const components = blanketBomPackingComponents(recipe, sku, manufacturedAt);
+  if (components.length !== 1 || components[0].item.baseUom !== 'nos') {
+    throw fail('The Blanket BOM must use one active, stock-tracked Plastic Bag SKU counted in nos',
+      409, 'GATEWAY_PLASTIC_BAG_COMPONENT_INVALID');
+  }
+  return components[0].item;
+}
+
+export function gatewayBlanketPackingComponents(recipe, sku, manufacturedAt, fallbackItems) {
+  if (recipe) return blanketBomPackingComponents(recipe, sku, manufacturedAt);
+  if (!fallbackItems.length) {
+    throw fail('Create one active inventory-enabled PLASTIC_BAG Item in nos before gateway stock can post',
+      409, 'GATEWAY_PLASTIC_BAG_ITEM_REQUIRED');
+  }
+  if (fallbackItems.length > 1) {
+    throw fail('Multiple active PLASTIC_BAG Items are available. Configure an active Blanket BOM to select one',
+      409, 'GATEWAY_PLASTIC_BAG_ITEM_AMBIGUOUS');
+  }
+  return [{ item: fallbackItems[0], quantity: 1 }];
+}
+
+function fallbackBagLookup(companyId) {
+  // Only search the catalog when this blanket has no active BOM. Two matches establish ambiguity.
+  return { $lookup: {
+    from: ItemFamily.collection.name,
+    let: { noRecipe: { $eq: [{ $size: '$recipes' }, 0] } },
+    pipeline: [
+      { $match: { companyId, code: 'PLASTIC_BAG', $expr: '$$noRecipe' } },
+      { $lookup: {
+        from: ItemMaster.collection.name,
+        localField: '_id',
+        foreignField: 'familyId',
+        pipeline: [
+          { $match: { companyId, status: 'active', baseUom: 'nos',
+            'capabilities.inventory': true, 'capabilities.consumable': true } },
+          ...packingCodeLookup(companyId, ItemClass, 'itemClassId'),
+          { $match: { 'itemClassId.code': 'PACKAGING' } },
+          { $limit: 2 },
+          { $project: { sku: 1, name: 1, baseUom: 1, catchUom: 1 } },
+        ],
+        as: 'items',
+      } },
+      { $project: { items: 1 } },
+    ],
+    as: 'fallback',
+  } };
+}
+
+async function gatewayPackingContext(company, input, session, isGateway) {
   // Aggregations do not cast string ids. Recheck inventory setup inside the
   // posting transaction even when the gateway resolved it earlier.
   objectId(company, 'companyId');
@@ -1380,6 +1434,7 @@ async function gatewayPackingContext(company, input, session) {
     { $project: { searchText: 0, searchTokens: 0, statusHistory: 0 } },
     ...packingCodeLookup(companyId, ItemFamily, 'familyId'),
     packingRecipeLookup(companyId),
+    ...(isGateway ? [fallbackBagLookup(companyId)] : []),
     { $lookup: {
       from: Warehouse.collection.name,
       pipeline: [
@@ -1406,30 +1461,37 @@ async function gatewayPackingContext(company, input, session) {
       'GATEWAY_PACKING_ITEM_INVALID',
     );
   }
-  const { recipes, warehouses: active, companies, campaigns, ...blanket } = row;
+  const { recipes, fallback, warehouses: active, companies, campaigns, ...blanket } = row;
   if (!warehouseIds.every(id => active.some(warehouse => id.equals(warehouse._id)))) {
     throw fail('Active Warehouse was not found', 404, 'WAREHOUSE_NOT_FOUND');
   }
-  return { blanket, recipe: recipes[0],
+  return { blanket, recipe: recipes[0], fallbackItems: fallback?.[0]?.items ?? [],
     trace: { company: companies[0], campaign: campaigns[0] } };
 }
 
 async function packedBlanketReceipt(companyId, actorId, input, session, sourceType, referenceType, onSerials) {
-  const { blanket, recipe, trace } = await gatewayPackingContext(companyId, input, session);
+  const isGateway = sourceType === 'PROD_GATEWAY';
+  const { blanket, recipe, fallbackItems, trace } = await gatewayPackingContext(companyId, input, session, isGateway);
   const quantity = positive(input.quantity, 'quantity');
   enforceWholeUnit(blanket, quantity);
   const manufacturedAt = validDateOrNull(input.manufacturedAt, 'manufacturedAt') || new Date();
-  const bag = blanketBagForReceipt(recipe, blanket.sku, manufacturedAt);
-  const normalizedComponents = [{ itemId: bag._id, quantity: 1, uom: bag.baseUom }];
+  const materials = isGateway
+    ? gatewayBlanketPackingComponents(recipe, blanket.sku, manufacturedAt, fallbackItems)
+    : [{ item: blanketBagForReceipt(recipe, blanket.sku, manufacturedAt), quantity: 1 }];
+  const normalizedComponents = materials.map(({ item, quantity }) => ({ itemId: item._id, quantity, uom: item.baseUom }));
   const packingLabel = 'Plastic Bag';
-  // Keep the stock key of existing one-bag lots for sales and dispatch.
+  // Preserve the existing lot identity, including older BOMs with multiple material lines.
+  const materialKey = normalizedComponents.map(row => `${row.itemId}:${row.quantity}`).join('|');
   const packingKey = `PACK-${crypto.createHash('sha256')
-    .update(`plastic bag|${bag._id}:1`).digest('hex').slice(0, 20).toUpperCase()}`;
-  const bagIssue = await issueLine(companyId, {
-    itemId: bag._id, warehouseId: input.packagingWarehouseId || input.warehouseId,
-    quantity, qualityStatus: 'AVAILABLE',
-  }, session, { checkedContext: { item: bag, warehouseVerified: true } });
-  const packagingValue = bagIssue.value;
+    .update(`plastic bag|${materialKey}`).digest('hex').slice(0, 20).toUpperCase()}`;
+  const entries = [];
+  for (const material of materials) {
+    entries.push(await issueLine(companyId, {
+      itemId: material.item._id, warehouseId: input.packagingWarehouseId || input.warehouseId,
+      quantity: roundQuantity(material.quantity * quantity), qualityStatus: 'AVAILABLE',
+    }, session, { checkedContext: { item: material.item, warehouseVerified: true } }));
+  }
+  const packagingValue = roundMoney(entries.reduce((sum, entry) => sum + entry.value, 0));
   const baseOutputValue = roundMoney(quantity * nonNegative(input.unitCost ?? 0, 'unitCost'));
   const packedLotNo = input.lotNo
     ? `${normalizeCode(input.lotNo).slice(0, 96)}-PB`
@@ -1444,7 +1506,7 @@ async function packedBlanketReceipt(companyId, actorId, input, session, sourceTy
     sourceType,
   }, session, {
     // This exact item was validated above using the same MongoDB session.
-    checkedContext: { item: blanket, warehouseVerified: true, trace, bomVerified: true },
+    checkedContext: { item: blanket, warehouseVerified: true, trace, bomVerified: Boolean(recipe) },
     onSerials,
     gatewayPacking: {
       packingLabel,
@@ -1456,7 +1518,7 @@ async function packedBlanketReceipt(companyId, actorId, input, session, sourceTy
     ...input,
     type: 'CONVERSION',
     referenceType,
-  }, [bagIssue, receipt], session);
+  }, [...entries, receipt], session);
 }
 
 export async function postGatewayPackedBlanketReceipt(companyId, actorId, input = {}, timings) {

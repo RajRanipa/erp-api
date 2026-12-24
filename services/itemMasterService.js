@@ -780,9 +780,24 @@ export function stockItemSearchFilter(search) {
 }
 
 const ITEM_LIST_VIEWS = new Map([
-  ['catalog', 'sku name familyId itemClassId attributes.displayValue attributes.code baseUom catchUom status'],
+  ['catalog', 'sku name familyId itemClassId attributes.displayValue attributes.code baseUom catchUom capabilities.manufacturable status'],
   ['picker', 'sku name description familyId itemClassId attributes baseUom catchUom catchMode nominalFactor trackingPolicy capabilities minimumStock status'],
 ]);
+
+export async function withCatalogBomStatus(companyId, items) {
+  if (!items.length) return items;
+  const match = ManufacturingRecipe.find({
+    companyId, outputItemId: { $in: items.map(item => item._id) },
+  }).cast();
+  const groups = await ManufacturingRecipe.aggregate([
+    { $match: match },
+    { $group: { _id: '$outputItemId', statuses: { $addToSet: '$status' } } },
+  ]);
+  const byOutput = new Map(groups.map(({ _id, statuses }) => [
+    String(_id), ['ACTIVE', 'DRAFT', 'OBSOLETE'].find(status => statuses.includes(status)),
+  ]));
+  return items.map(item => ({ ...item, bomStatus: byOutput.get(String(item._id)) ?? null }));
+}
 
 export async function listItemMasters(companyId, query = {}, eligibilityFilter = {}) {
   const limit = Math.min(Math.max(Number(query.limit) || 25, 1), 100);

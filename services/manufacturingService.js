@@ -46,15 +46,15 @@ const withBomComponents = query => query.populate('components.itemId', bomItemFi
 const existingInventoryAction = (companyId, idempotencyKey) =>
   InventoryTransaction.findOne({ companyId, idempotencyKey }).lean();
 
-const outputItemFilter = (companyId, itemId) => ({
+const outputItemFilter = (companyId, itemId, status) => ({
   _id: itemId,
   companyId,
-  status: 'active',
+  status,
   'capabilities.manufacturable': true,
 });
 
 async function activeOutputItem(companyId, itemId) {
-  const item = await ItemMaster.findOne(outputItemFilter(companyId, itemId))
+  const item = await ItemMaster.findOne(outputItemFilter(companyId, itemId, 'active'))
     .populate('familyId', 'code name').lean();
   if (!item) throw fail('Active manufacturable output Item was not found', 404, 'OUTPUT_ITEM_NOT_FOUND');
   return item;
@@ -64,12 +64,12 @@ async function withBomWrite(companyId, itemId, write) {
   return ManufacturingRecipe.db.transaction(async session => {
     // Serialize changes for an Item even when it has no BOM revisions yet.
     const output = await ItemMaster.findOneAndUpdate(
-      outputItemFilter(companyId, itemId),
+      outputItemFilter(companyId, itemId, { $in: ['approved', 'active', 'blocked'] }),
       { $inc: { bomWriteVersion: 1 } },
       { new: true, session, timestamps: false },
     ).populate('familyId', 'code name').lean();
     if (!output) {
-      throw fail('Active manufacturable output Item was not found', 404, 'OUTPUT_ITEM_NOT_FOUND');
+      throw fail('Select an approved, active or blocked manufacturable output item to set up its BOM', 404, 'OUTPUT_ITEM_NOT_FOUND');
     }
     return write(output, session);
   });
@@ -385,7 +385,7 @@ export async function listBomGroups(companyId, query = {}) {
     withBomComponents(ManufacturingRecipe.find({ companyId, _id: { $in: revisionIds } }))
       .select('-code -name').lean(),
     ItemMaster.find({ companyId, _id: { $in: groups.map(row => row._id) } })
-      .select(bomItemFields).lean(),
+      .select(`${bomItemFields} status`).lean(),
   ]);
   const itemById = new Map(items.map(item => [String(item._id), item]));
   const revisionById = new Map(revisions.map(revision => [String(revision._id), revision]));

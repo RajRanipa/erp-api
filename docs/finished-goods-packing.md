@@ -1,12 +1,13 @@
 # How to set up and pack a finished good
 
-Use one Item Master SKU for the product, one active manufacturing BOM for that SKU, and an approved packing option for each combination you sell. A second capacity for the same box or bag is a separate option. Each option points to the packaging stock item with the correct dimensions and brand.
+During BOM setup, item activation and reactivation can proceed while you prepare recipes. Open each active manufactured finished good in Item Master and save its BOM as a draft. If the SKU already has an effective BOM, production continues to use that revision while you edit the draft. Activate the draft after reviewing its materials and quantities. The existing ERP receipt logic can then use the new revision.
 
 ## Set up your Blanket
 
-1. Open **Items → Item Master** and select **FGBLHT128GC00FA0025**. It identifies the 1425-grade Blanket with density 128 and dimensions 7300 × 610 × 25 mm. Its stock unit is one roll. Each roll also carries its measured kg.
-2. Open **Bill of materials → New BOM**. If the SKU already has an active BOM, work from its revision and retain the existing production materials. For an output basis of **1 roll**, choose the exact plastic bag Item Master SKU, set its quantity to **1 nos**, and set **Consume at** to **Packing**. For a basis of ten rolls, set ten bags. Select **Create draft BOM** and then **Activate draft**. A SKU can have historical revisions and one active BOM.
-3. Open **Packing options → Add packing option** on the same item. Search for an active packaging material by name or SKU. The picker excludes materials in this product’s current active BOM. For a box or woven bag, choose the exact outer SKU, enter how many rolls fit in it, and select **Save option**. Use the SKU, dimensions and brand to distinguish boxes with the same name.
+1. Open **Items → Item Master** and select **FGBLHT128GC00FA0025**. It identifies the 1425-grade Blanket with density 128 and dimensions 7300 × 610 × 25 mm. Its stock unit is one roll. Each roll also carries its measured kg. For a new SKU, complete review and approval first.
+2. Open **Bill of materials → New BOM**. If the SKU already has a draft, choose **Edit draft**. To change an active BOM, choose **New revision** and retain the existing production materials. For an output basis of **1 roll**, choose the exact plastic bag Item Master SKU, set its quantity to **1 nos**, and set **Consume at** to **Packing**. For a basis of ten rolls, set ten bags. Save the draft.
+3. Check the component SKUs, quantities and consumption stages. Select **Activate draft** when production should use that recipe. The item stays active throughout. A roll sold in its standard plastic bag needs only the base packing from its BOM.
+4. If you offer an outer pack, open **Packing options → Add packing option** on the same item. Search for an active packaging material by name or SKU. The picker excludes materials in this product’s current active BOM. For a box or woven bag, choose the exact outer SKU, enter how many rolls fit in it, and select **Save option**. Use the SKU, dimensions and brand to distinguish boxes with the same name.
 
 Example setup. Use the actual capacity and material SKU approved by your factory for each row.
 
@@ -42,7 +43,11 @@ For a new sale where a customer specifies packing, use the web order screen. Cli
 
 ## Prepare an existing installation
 
-Before switching production to this backend, activate a BOM for each in-house finished SKU that will be produced, check that the exact packaging SKUs have stock in the issuing warehouse, and verify that the packing option unique index is installed. The existing read-only `npm run audit:gateway-inventory` command reports finished SKUs missing an effective BOM and Blanket BOMs with invalid base packing. Review those results in the intended environment.
+The Pi can keep sending weighings while you set up BOMs. For an accepted Blanket with no active BOM, including one with only a draft, the gateway uses the single eligible Plastic Bag from Item Master. It must be active, inventory-enabled, consumable, in the Packaging class and counted in nos. If there are several eligible bags, activate the correct BOM for the blanket running on the line to identify its bag. With an active BOM, the gateway uses that recipe. For other gateway receipts, creating a BOM can follow the normal weighing. Manual ERP production receipts for manufactured finished goods still require an effective BOM.
+
+Before deployment, run `npm run audit:gateway-inventory` from the backend with the intended company's environment. The audit is read-only. Check `gatewaySetupReady`, then verify that the selected bag has available stock in the issuing warehouse. The audit lists unfinished catalog work under `finishedGoodsMissingEffectiveBom`. You can complete that list SKU by SKU after deployment. When setting up outer packing options for sales, verify that the packing option unique index is installed.
+
+For the current blanket batch, use the same bag SKU the line is consuming. Start a new production batch if you change the physical bag SKU. After deployment, follow the next normal roll through the ERP inventory receipt and compare its serial with the printed label. A repeated Pi request returns the original committed serial and label job.
 
 If a weighing already exists in the gateway recovery queue, correct its missing BOM, material or stock, then use **Inventory → Operations → Gateway Recovery → Retry selected** on the original record. Entering a second weighing for that roll can duplicate production.
 

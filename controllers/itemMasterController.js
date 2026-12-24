@@ -19,7 +19,9 @@ import {
   normalizeMasterCode,
   transitionItemMaster,
   updateItemMaster,
+  withCatalogBomStatus,
 } from '../services/itemMasterService.js';
+import { permissionImplies } from '../services/accessControlService.js';
 import { sendCreated, sendSuccess } from '../utils/apiResponse.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
 import { actorIdFromRequest, companyIdFromRequest } from '../utils/companyRequestContext.js';
@@ -286,8 +288,14 @@ export async function createMasterItem(req, res) {
 
 export async function listMasterItems(req, res) {
   try {
-    const result = await listItemMasters(companyIdFromRequest(req), req.query);
-    return sendSuccess(res, { data: result.data, meta: result.meta });
+    const companyId = companyIdFromRequest(req);
+    const { data, meta } = await listItemMasters(companyId, req.query);
+    const includeBomStatus = req.query.view === 'catalog' && req.query.includeBomStatus === 'true'
+      && (req.user.isOwner || permissionImplies(req.user.permissions, 'production:read'));
+    return sendSuccess(res, {
+      data: includeBomStatus ? await withCatalogBomStatus(companyId, data) : data,
+      meta,
+    });
   } catch (error) {
     return handleError(res, error, req);
   }

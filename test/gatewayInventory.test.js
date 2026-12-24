@@ -7,7 +7,7 @@ import {
   gatewayQuantityForItem,
   shouldAutoPackGatewayReceipt,
 } from '../services/gatewayInventoryService.js';
-import { eligibleGatewayPlasticBagItems } from '../services/inventoryService.js';
+import { eligibleGatewayPlasticBagItems, gatewayBlanketPackingComponents } from '../services/inventoryService.js';
 import { parseGatewaySizeFields, resolveGatewayDimensions } from '../utils/gatewayDimensions.js';
 
 const baseRecord = {
@@ -222,6 +222,33 @@ test('gateway fallback selects only the valid nos Plastic Bag Item', () => {
     ]).map(item => item._id),
     ['current-nos-bag'],
   );
+});
+
+test('existing gateway BOMs retain per-SKU quantities and packaging units', () => {
+  const packaging = {
+    status: 'active', capabilities: { inventory: true, consumable: true },
+    familyId: { code: 'PLASTIC_BAG' }, itemClassId: { code: 'PACKAGING' },
+  };
+  const first = { ...packaging, _id: 'legacy-a', baseUom: 'kg' };
+  const second = { ...packaging, _id: 'legacy-b', baseUom: 'kg' };
+  const recipe = {
+    basisQuantity: 4, items: [first, second],
+    components: [
+      { itemId: second._id, quantity: 1 }, { itemId: first._id, quantity: 2 },
+      { itemId: second._id, quantity: 1 },
+    ],
+  };
+  const result = gatewayBlanketPackingComponents(recipe, 'ROLL', new Date(baseRecord.at), []);
+  assert.deepEqual(result.map(({ item, quantity }) => [item._id, item.baseUom, quantity]).sort(), [
+    [first._id, 'kg', 0.5], [second._id, 'kg', 0.5],
+  ]);
+  const bag = { ...packaging, _id: 'bag', baseUom: 'nos' };
+  const threeRolls = {
+    items: [bag], basisQuantity: 3,
+    components: Array.from({ length: 3 }, () => ({ itemId: bag._id, quantity: 1 })),
+  };
+  assert.deepEqual(gatewayBlanketPackingComponents(threeRolls, 'ROLL', new Date(baseRecord.at), []),
+    [{ item: bag, quantity: 1 }]);
 });
 
 test('accepted Blanket response exposes an idempotent printer-ready label job', () => {
