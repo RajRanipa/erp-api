@@ -17,6 +17,7 @@ import {
   updateMasterItem,
 } from '../controllers/itemMasterController.js';
 import auth, { roleAuth } from '../middleware/authMiddleware.js';
+import { getItemPackingMaterials, getItemPackingOptions, putItemPackingOption } from '../controllers/itemPackingOptionController.js';
 
 const router = express.Router();
 
@@ -38,6 +39,9 @@ router.get(
   getMasterItemDeletionAssessment,
 );
 router.get('/items/:id/edit-context', roleAuth('items:read'), getMasterItemEditContext);
+router.get('/items/:id/packing-options', roleAuth('items:read'), getItemPackingOptions);
+router.get('/items/:id/packing-materials', roleAuth('items:read'), getItemPackingMaterials);
+router.put('/items/:id/packing-options', roleAuth('items:update'), putItemPackingOption);
 router.get('/items/:id', roleAuth('items:read'), getMasterItem);
 router.put('/items/:id', roleAuth('items:update'), updateMasterItem);
 router.patch('/items/:id/status', roleAuth('items:status:update'), changeMasterItemStatus);

@@ -8,7 +8,7 @@ const { EJSON } = mongoose.mongo.BSON;
 // For a fresh start, stop rather than deleting these collections or dangling references.
 const operationalCollections = Object.freeze([
   'inventorybalances', 'inventorycostbalances', 'inventorylots', 'inventoryserials', 'inventorytransactions',
-  'manufacturingrecipes', 'productionorders', 'productionblanketrolls', 'gatewayingestbatches',
+  'manufacturingrecipes', 'itempackingoptions', 'productionorders', 'productionblanketrolls', 'gatewayingestbatches',
   'campaignoperationentries', 'furnacefeeds',
   'purchaseorders', 'purchaseinvoices', 'purchasereturns', 'goodsreceipts',
   'salesorders', 'dispatchorders', 'dispatchserialclaims',

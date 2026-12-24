@@ -13,7 +13,8 @@ import { AppError } from '../utils/errorHandler.js';
 import { formatDisplayName } from '../utils/displayName.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
 import { permissionImplies, resolveAccessContext } from './accessControlService.js';
-import { postIssueInSession, runTransaction } from './inventoryService.js';
+import { plannedDispatchPacks, postIssueInSession, runTransaction } from './inventoryService.js';
+import { dispatchPackingFilter, isSingleBasePacking } from './itemPackingOptionService.js';
 import { mobilePushConfigured, queueMobileAlert } from './mobilePushService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_DISPATCH') =>
@@ -103,10 +104,17 @@ export async function createDispatch(actor, input, { session = null, salesOrderI
       itemId: requireId(row.itemId, 'item'), quantity: row.quantity,
       lotNo: text(row.lotNo, 120, 'stock lot', false),
       packingKey: text(row.packingKey, 180, 'packing key', false),
+      ...(salesOrderId && row.packingOptionId && { packingOptionId: row.packingOptionId,
+        packingOptionRevision: row.packingOptionRevision, choiceCode: row.choiceCode,
+        packingItemId: row.packingItemId, baseOnly: row.baseOnly,
+        unitsPerPack: row.unitsPerPack, packingLabel: row.packingLabel }),
     };
   });
   const ids = new Set(lines.map(row => row.itemId));
-  if (ids.size !== lines.length) throw fail('Use one line per item');
+  if (new Set(lines.map(dispatchLineKey)).size !== lines.length
+    || lines.some(line => !line.packingOptionId && lines.some(other => other !== line && other.itemId === line.itemId))) {
+    throw fail('Use one line per item and packing option');
+  }
   const warehouse = await Warehouse.exists({ companyId, _id: warehouseId, status: 'active' }).session(session);
   const assignee = await resolveAccessContext({ userId: assignedTo, companyId });
   const items = await ItemMaster.find({ companyId, _id: { $in: [...ids] }, status: 'active',
@@ -171,6 +179,18 @@ export async function getDispatch(actor, id, office, session) {
   return order;
 }
 
+function dispatchLineKey(row) {
+  return String(row.itemId) + ':' + String(row.packingOptionId || '');
+}
+
+function dispatchLineLotFilter(line) {
+  const lotNo = line.lotNo?.trim().toUpperCase();
+  const key = line.packingKey?.trim().toUpperCase();
+  const packing = line.packingOptionId ? dispatchPackingFilter(line)
+    : key ? { packingKey: key === 'UNPACKED' ? null : key } : {};
+  return { itemId: line.itemId, ...(lotNo ? { lotNo } : {}), ...packing };
+}
+
 export async function getDispatchLoadDetails(actor, id, office = false) {
   const saved = await getDispatch(actor, id, office);
   const order = saved.toObject();
@@ -179,20 +199,25 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
   const products = ItemMaster.find({ companyId, _id: { $in: order.lines.map(line => line.itemId) } })
     .select('name sku attributes baseUom').lean();
   let packing;
+  const pickPacksByLine = new Map();
   if (order.status === 'COMPLETED') {
     const transactions = await InventoryTransaction.find({ companyId, _id: { $in: order.transactionIds } })
-      .select('entries.allocations.lotId').lean();
+      .select('entries.allocations.lotId entries.allocations.lotNo entries.allocations.quantity').lean();
+    const byTransaction = new Map(transactions.map(row => [String(row._id), row]));
+    for (const [index, line] of order.lines.entries()) {
+      if (line.packingOptionId) {
+        const posted = byTransaction.get(String(order.transactionIds[index]));
+        pickPacksByLine.set(dispatchLineKey(line), posted?.entries.flatMap(entry => entry.allocations.map(
+          ({ lotNo, quantity }) => ({ lotNo, quantity }))) || []);
+      }
+    }
     const lots = transactions.flatMap(row => row.entries.flatMap(entry => entry.allocations.map(allocation => allocation.lotId)));
     packing = InventoryLot.find({ companyId, warehouseId, _id: { $in: lots } }).select('itemId packingLabel').lean();
   } else if (order.status === 'ASSIGNED') {
     packing = InventoryLot.aggregate([
       { $match: { companyId, warehouseId, status: 'OPEN', qualityStatus: 'AVAILABLE',
         processStatus: { $in: ['AVAILABLE', 'PACKED'] }, onHandQuantity: { $gt: 0 },
-        $or: order.lines.map(line => {
-          const key = line.packingKey?.trim().toUpperCase();
-          return { itemId: line.itemId, ...(line.lotNo ? { lotNo: line.lotNo.trim().toUpperCase() } : {}),
-            ...(key ? { packingKey: key === 'UNPACKED' ? null : key } : {}) };
-        }),
+        $or: order.lines.map(dispatchLineLotFilter),
       } },
       { $lookup: { from: InventoryBalance.collection.name, localField: '_id', foreignField: 'lotId', as: 'availableBalance',
         pipeline: [{ $match: { companyId, qualityStatus: 'AVAILABLE', available: { $gt: 0 } } }, { $limit: 1 }, { $project: { _id: 1 } }] } },
@@ -203,8 +228,13 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
   } else {
     packing = [];
   }
+  const plannedPacks = order.status === 'ASSIGNED' ? Promise.all(order.lines.map(async line => {
+    if (line.packingOptionId && !needsScan(line) && !isSingleBasePacking(line)) {
+      pickPacksByLine.set(dispatchLineKey(line), await plannedDispatchPacks(companyId, warehouseId, line));
+    }
+  })) : null;
   const [items, lots, claimStatus] = await Promise.all([products, packing,
-    order.status === 'ASSIGNED' ? inspectDispatchClaims(order, order.scans.map(scan => scan.serialId)) : null,
+    order.status === 'ASSIGNED' ? inspectDispatchClaims(order, order.scans.map(scan => scan.serialId)) : null, plannedPacks,
   ]);
   const byId = new Map(items.map(item => [String(item._id), item]));
   const packingByItem = new Map();
@@ -217,7 +247,8 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
     ...order,
     conflictingSerials: claimStatus ? order.scans.filter(scan => claimStatus.blocked.has(String(scan.serialId))).map(scan => scan.serialNo) : [],
     lines: order.lines.map(line => ({ ...line, product: byId.get(String(line.itemId)) || null,
-      packingLabels: [...(packingByItem.get(String(line.itemId)) || [])].sort(),
+      ...(pickPacksByLine.has(dispatchLineKey(line)) && { pickPacks: pickPacksByLine.get(dispatchLineKey(line)) }),
+      packingLabels: line.packingOptionId ? [line.packingLabel] : [...(packingByItem.get(String(line.itemId)) || [])].sort(),
     })),
   };
 }
@@ -289,13 +320,35 @@ export async function captureScan(actor, id, code, { summary = false } = {}) {
         qualityStatus: 'ACCEPTED', state: 'AVAILABLE' }, { $inc: { __v: 1 } }, { session, timestamps: false }).lean();
       if (!serial) throw fail('Accepted product serial was not found in this company', 404, 'DISPATCH_SERIAL_NOT_FOUND');
       const item = String(serial.itemId);
-      const line = order.lines.find(row => String(row.itemId) === item);
-      if (!line || !needsScan(line)) throw fail('This label is not required for the order', 409, 'WRONG_DISPATCH_ITEM');
-      if (order.scans.filter(row => String(row.itemId) === item).length >= line.quantity) {
+      const candidates = order.lines.filter(row => String(row.itemId) === item && needsScan(row));
+      let line = candidates[0];
+      if (line?.packingOptionId) {
+        const lot = await InventoryLot.findOne({ companyId: order.companyId, warehouseId: order.warehouseId,
+          _id: serial.lotId, status: 'OPEN', qualityStatus: 'AVAILABLE', onHandQuantity: { $gt: 0 },
+          processStatus: { $in: ['AVAILABLE', 'PACKED'] }, $or: candidates.map(dispatchLineLotFilter),
+        }).select('packingKey lotNo packagingComponents').session(session).lean();
+        // Only genuine single-roll base receipts can pass the lot filter without an OPT key.
+        line = null;
+        if (lot && String(serial.warehouseId) === String(order.warehouseId)) {
+          const eligible = candidates.filter(row => !row.lotNo || row.lotNo.toUpperCase() === lot.lotNo);
+          line = eligible.find(row => row.packingKey === lot.packingKey);
+          if (!line && lot.packingKey?.startsWith('PACK-')) {
+            const bagIds = new Set(lot.packagingComponents.filter(component => component.quantity === 1)
+              .map(component => String(component.itemId)));
+            const matches = eligible.filter(row => isSingleBasePacking(row)
+              && (!row.packingItemId || bagIds.has(String(row.packingItemId))));
+            const open = matches.filter(row => order.scans.filter(scan => dispatchLineKey(scan) === dispatchLineKey(row)).length < row.quantity);
+            line = open.find(row => row.packingItemId) || open[0] || matches[0];
+          }
+        }
+        if (!line) throw fail('This label belongs to another warehouse or packing choice.', 409, 'WRONG_DISPATCH_PACKING');
+      }
+      if (!line) throw fail('This label is not required for the order', 409, 'WRONG_DISPATCH_ITEM');
+      if (order.scans.filter(row => dispatchLineKey(row) === dispatchLineKey(line)).length >= line.quantity) {
         throw fail('The required quantity of this product is already scanned', 409, 'DISPATCH_LINE_FULL');
       }
       await reserveDispatchSerials(order, [serial._id], session);
-      order.scans.push({ serialId: serial._id, serialNo, itemId: serial.itemId, scannedBy: actor.userId });
+      order.scans.push({ serialId: serial._id, serialNo, itemId: serial.itemId, packingOptionId: line.packingOptionId, scannedBy: actor.userId });
       await order.save({ session });
       return scanResult(order, true, summary);
     });
@@ -332,11 +385,11 @@ export function dispatchIsFullyScanned(lines, scans) {
   for (const scan of scans) {
     if (serials.has(scan.serialNo)) return false;
     serials.add(scan.serialNo);
-    const item = String(scan.itemId);
+    const item = dispatchLineKey(scan);
     counts.set(item, (counts.get(item) || 0) + 1);
   }
   return lines.length > 0 && counts.size === required.length
-    && required.every(line => counts.get(String(line.itemId)) === line.quantity);
+    && required.every(line => counts.get(dispatchLineKey(line)) === line.quantity);
 }
 
 export async function completeDispatch(actor, id, { confirmUnserialized = false } = {}) {
@@ -364,10 +417,14 @@ export async function completeDispatch(actor, id, { confirmUnserialized = false 
         const result = await postIssueInSession(actor.companyId, actor.userId, {
           itemId: line.itemId, warehouseId: order.warehouseId, quantity: line.quantity,
           ...(line.lotNo ? { lotNo: line.lotNo } : {}),
-          ...(line.packingKey ? { packingKey: line.packingKey } : {}),
+          ...(!line.packingOptionId && line.packingKey ? { packingKey: line.packingKey } : {}),
           referenceType: 'DISPATCH_ORDER', referenceId: String(order._id),
-          idempotencyKey: `dispatch:${order._id}:${line.itemId}`,
-        }, session);
+          idempotencyKey: `dispatch:${order._id}:${line.itemId}` + (line.packingOptionId ? ':' + line.packingOptionId : ''),
+        }, session, line.packingOptionId ? {
+          packingFilter: dispatchPackingFilter(line),
+          wholePacks: !isSingleBasePacking(line),
+          serialIds: needsScan(line) ? order.scans.filter(scan => dispatchLineKey(scan) === dispatchLineKey(line)).map(scan => scan.serialId) : null,
+        } : undefined);
         transactions.push(result.transaction._id);
       }
       order.transactionIds = transactions;

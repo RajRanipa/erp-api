@@ -2,6 +2,16 @@ import mongoose from 'mongoose';
 
 const { Schema } = mongoose;
 
+export function effectiveRecipeFilter(companyId, outputItemId, when = new Date()) {
+  return {
+    companyId, outputItemId, status: 'ACTIVE',
+    $and: [
+      { $or: [{ effectiveFrom: null }, { effectiveFrom: { $lte: when } }] },
+      { $or: [{ effectiveTo: null }, { effectiveTo: { $gte: when } }] },
+    ],
+  };
+}
+
 const componentSchema = new Schema({
   itemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster', required: true },
   quantity: { type: Number, required: true, min: 0.000001 },

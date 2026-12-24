@@ -18,9 +18,11 @@ import ItemAttributeDefinition from '../models/ItemAttributeDefinition.js';
 import ItemClass from '../models/ItemClass.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
+import ItemPackingOption from '../models/ItemPackingOption.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import ProductionOrder from '../models/ProductionOrder.js';
+import SalesVoucher from '../models/SalesVoucher.js';
 
 dotenv.config();
 
@@ -61,12 +63,14 @@ const retiredCollections = Object.freeze([
 ]);
 
 const managedModels = Object.freeze([
+  SalesVoucher,
   CampaignOperationEntry,
   FurnaceFeed,
   ItemClass,
   ItemAttributeDefinition,
   ItemFamily,
   ItemMaster,
+  ItemPackingOption,
   InventoryAlertCheck,
   InventoryBalance,
   InventoryCostBalance,

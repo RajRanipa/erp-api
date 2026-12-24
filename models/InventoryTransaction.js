@@ -56,6 +56,17 @@ const inventoryTransactionSchema = new Schema({
   entries: { type: [entrySchema], required: true },
   totalValueIn: { type: Number, min: 0, default: 0 },
   totalValueOut: { type: Number, min: 0, default: 0 },
+  packing: { type: new Schema({
+    optionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption', required: true },
+    revision: { type: Number, required: true },
+    choiceCode: Number,
+    packingItemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster' },
+    baseOnly: Boolean,
+    label: String,
+    unitsPerPack: Number,
+    outerItemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster', default: null },
+    fingerprint: { type: String, required: true },
+  }, { _id: false }), default: undefined },
   processMetrics: {
     inputWeightKg: { type: Number, min: 0, default: null },
     outputWeightKg: { type: Number, min: 0, default: null },

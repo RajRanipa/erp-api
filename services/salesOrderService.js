@@ -10,6 +10,7 @@ import { formatShotName } from '../utils/displayName.js';
 import { AppError } from '../utils/errorHandler.js';
 import { createDispatch, validOrderQuantity, validateOrderLineQuantities } from './dispatchService.js';
 import { groupStockPacking, stockItemFilters } from './inventoryService.js';
+import { approvedPackingKey, resolvePackingOption, salesPackingOptions } from './itemPackingOptionService.js';
 import { queueMobileAlert } from './mobilePushService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_SALES_ORDER') => new AppError(message, { statusCode, code });
@@ -62,15 +63,20 @@ export async function findSalesItems(actor, search, { includeUnserialized = true
   const candidates = await ItemMaster.distinct('_id', { ...query, ...stockFilter });
   const groups = await groupStockPacking(companyId, candidates, { limit: 40 });
   if (!groups.length) return [];
-  const items = await ItemMaster.find({ ...query, _id: { $in: groups.map(row => row._id) } })
-    .select(`${itemDetails} familyId`)
-    .populate({ path: 'familyId', select: 'code name', match: { companyId } })
-    .lean();
+  const stockItemIds = groups.map(row => row._id);
+  const [packingByItem, items] = await Promise.all([
+    salesPackingOptions(companyId, stockItemIds),
+    ItemMaster.find({ ...query, _id: { $in: stockItemIds } }).select(`${itemDetails} familyId`)
+      .populate({ path: 'familyId', select: 'code name', match: { companyId } }).lean(),
+  ]);
   const byId = new Map(items.map(item => [String(item._id), item]));
   return groups.flatMap(({ _id, available, packingStock }) => {
     const item = byId.get(String(_id));
+    const packingOptions = packingByItem.get(String(_id));
+    if (packingOptions?.length === 0) return [];
     return item ? [{ ...item, name: formatShotName(item.name, item.familyId?.code),
       serialTracked: item.trackingPolicy?.serialTracked === true, available, packingStock,
+      packingOptions: packingOptions || [],
       packingLabels: [...new Set(packingStock.map(row => row.packing))] }] : [];
   });
 }
@@ -79,9 +85,13 @@ export function normalizeSalesOrder(input) {
   if (!Array.isArray(input.lines) || !input.lines.length || input.lines.length > 30) throw fail('Enter between 1 and 30 item lines.');
   const lines = input.lines.map(line => {
     if (!validOrderQuantity(line?.quantity)) throw fail('Enter a positive quantity for each item.');
-    return { itemId: id(line.itemId, 'item'), quantity: line.quantity };
+    const itemId = id(line.itemId, 'item');
+    if (line.packingOptionId == null && line.packingOptionRevision == null) return { itemId, quantity: line.quantity };
+    if (!Number.isSafeInteger(line.packingOptionRevision) || line.packingOptionRevision < 1) throw fail('Choose a current packing option.');
+    return { itemId, quantity: line.quantity, packingOptionId: id(line.packingOptionId, 'packing option'),
+      packingOptionRevision: line.packingOptionRevision };
   });
-  if (new Set(lines.map(line => line.itemId)).size !== lines.length) throw fail('This item is already on the order. Update the quantity on its existing line.', 400, 'DUPLICATE_SALES_ITEM');
+  if (new Set(lines.map(line => line.itemId + ':' + (line.packingOptionId || ''))).size !== lines.length) throw fail('This item and packing choice are already on the order. Update the existing quantity.', 400, 'DUPLICATE_SALES_ITEM');
   const customerId = input.customerId ? id(input.customerId, 'customer') : null;
   const newCustomerName = text(input.newCustomerName, 160, 'new customer name').normalize('NFC').replace(/\s+/g, ' ');
   if ((customerId && newCustomerName) || (!customerId && newCustomerName.length < 2)) throw fail('Choose an existing customer or enter a new customer name.');
@@ -104,12 +114,22 @@ export async function createSalesOrder(actor, input) {
       const existing = await SalesOrder.findOne(existingFilter).session(session);
       if (existing) return existing;
       const items = await ItemMaster.find({ companyId, ...eligibleItems, _id: { $in: data.lines.map(line => line.itemId) } }).select(itemDetails).session(session).lean();
-      if (items.length !== data.lines.length) throw fail('Choose active sellable stock items.');
+      if (items.length !== new Set(data.lines.map(line => line.itemId)).size) throw fail('Choose active sellable stock items.');
       const byId = new Map(items.map(item => [String(item._id), item]));
-      const lines = data.lines.map(line => {
+      const optionsByItem = await salesPackingOptions(companyId, items.map(item => item._id), session);
+      const lines = [];
+      for (const line of data.lines) {
+        let packing;
+        if (line.packingOptionId) {
+          const selected = await resolvePackingOption(companyId, line.itemId, line.packingOptionId, line.packingOptionRevision, session);
+          packing = { choiceCode: selected.choiceCode, packingLabel: selected.label, unitsPerPack: selected.unitsPerPack,
+            packingItemId: selected.packingItemId, baseOnly: selected.baseOnly };
+        } else if (optionsByItem.has(line.itemId)) {
+          throw fail('Select an approved packing option for this item.', 409, 'SALES_PACKING_REQUIRED');
+        }
         const { name, sku, baseUom, attributes, trackingPolicy } = byId.get(line.itemId);
-        return { ...line, name, sku, baseUom, attributes, serialTracked: trackingPolicy?.serialTracked === true };
-      });
+        lines.push({ ...line, ...packing, name, sku, baseUom, attributes, serialTracked: trackingPolicy?.serialTracked === true });
+      }
       validateOrderLineQuantities(lines);
       let customer;
       if (data.customerId) {
@@ -151,7 +171,8 @@ async function decorate(actor, orders) {
   const [customers, dispatches] = await Promise.all([
     Party.find({ ...filter, _id: { $in: orders.map(order => order.customerId) } }).select(customerFields).lean(),
     DispatchOrder.find({ ...filter, _id: { $in: orders.map(order => order.dispatchOrderId).filter(Boolean) } })
-      .select('status vehicleNo completedAt transactionIds').lean(),
+      .select('status vehicleNo completedAt transactionIds' +
+        (actor.isOwner || actor.permissions?.some(p => ['sales:read', 'sales:post', 'sales:full'].includes(p)) ? ' salesInvoiceId' : '')).lean(),
   ]);
   const parties = new Map(customers.map(customer => [String(customer._id), customer]));
   const loads = new Map(dispatches.map(load => [String(load._id), load]));
@@ -210,7 +231,11 @@ export async function assignSalesDispatch(actor, orderId, input) {
       vehicleNo: text(input.vehicleNo, 32, 'vehicle number') || order.vehicleNo,
       reference: `${order.number} · ${customer.name}`.slice(0, 100),
       notes: [text(input.notes, 300, 'loading notes'), requested].filter(Boolean).join('\n').slice(0, 500),
-      lines: order.lines.map(line => ({ itemId: String(line.itemId), quantity: line.quantity })),
+      lines: order.lines.map(line => ({ itemId: String(line.itemId), quantity: line.quantity,
+        ...(line.packingOptionId && { packingOptionId: line.packingOptionId, packingOptionRevision: line.packingOptionRevision,
+          choiceCode: line.choiceCode, unitsPerPack: line.unitsPerPack, packingLabel: line.packingLabel,
+          packingItemId: line.packingItemId, baseOnly: line.baseOnly,
+          packingKey: approvedPackingKey(line.packingOptionId, line.packingOptionRevision) }) })),
     }, { session, salesOrderId: order._id, salesOrderNumber: order.number, customerName: customer.name });
     if (dispatch.status === 'CANCELLED') {
       throw fail('That dispatch was cancelled. Reopen the dispatch form to create a new assignment.', 409, 'SALES_DISPATCH_CANCELLED');

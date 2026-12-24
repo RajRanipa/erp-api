@@ -7,6 +7,13 @@ const line = new Schema({
   attributes: [Schema.Types.Mixed],
   quantity: { type: Number, required: true, min: 0.000001 },
   serialTracked: Boolean,
+  packingOptionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption' },
+  packingOptionRevision: Number,
+  packingItemId: ref('ItemMaster', false),
+  baseOnly: Boolean,
+  choiceCode: Number,
+  unitsPerPack: Number,
+  packingLabel: String,
 }, { _id: false });
 
 const order = new Schema({

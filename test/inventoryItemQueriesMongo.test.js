@@ -15,6 +15,7 @@ import ItemAttributeDefinition from '../models/ItemAttributeDefinition.js';
 import ItemClass from '../models/ItemClass.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
+import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import OperationsAlert from '../models/OperationsAlert.js';
 import '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
@@ -253,6 +254,15 @@ test('Inventory and Item Master read paths preserve their client contracts and a
         t.diagnostic(`${label}: docs examined ${before.executionStats.totalDocsExamined} → ${after.executionStats.totalDocsExamined}`);
       }
     });
+
+    // Production receipts use the SKU's approved base bag and real packaging stock.
+    const packagingClass = await insert(ItemClass, { companyId, code: 'PACKAGING', name: 'Packaging', status: 'active' });
+    await ItemMaster.updateOne({ _id: bag }, { $set: { itemClassId: packagingClass, catchMode: 'NONE',
+      'capabilities.inventory': true, 'capabilities.consumable': true } });
+    await ManufacturingRecipe.create({ companyId, outputItemId: roll, status: 'ACTIVE', outputUom: 'roll',
+      basisQuantity: 1, components: [{ itemId: bag, quantity: 1, uom: 'nos', stage: 'PACKING' }] });
+    await postReceipt(tenant, null, { itemId: bag, warehouseId, quantity: 5, unitCost: 1,
+      lotNo: 'PACKAGING-STOCK', idempotencyKey: 'packaging-stock' });
 
     await t.test('manual receipt reuses validated records and returns the original serial on retry', async () => {
       const input = {

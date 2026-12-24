@@ -6,9 +6,11 @@ import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemFamily from '../models/ItemFamily.js';
+import ItemPackingOption from '../models/ItemPackingOption.js';
+import { approvedPackingKey, dispatchPackingFilter, resolvePackingOption } from './itemPackingOptionService.js';
 import ItemClass from '../models/ItemClass.js';
 import ItemMaster from '../models/ItemMaster.js';
-import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
+import ManufacturingRecipe, { effectiveRecipeFilter } from '../models/ManufacturingRecipe.js';
 import Warehouse from '../models/Warehouse.js';
 import Campaign from '../models/Campaign.js';
 import Company from '../models/Company.js';
@@ -378,11 +380,23 @@ async function uniqueSerialBatch(count, session) {
   return [...output];
 }
 
+async function requireFinishedGoodBom(companyId, item, at, session) {
+  if (!item.capabilities?.manufacturable || !await ItemClass.exists({
+    _id: item.itemClassId, companyId, code: 'FINISHED_GOOD',
+  }).session(session)) return;
+  const when = validDateOrNull(at, 'manufacturedAt') || new Date();
+  const bom = await ManufacturingRecipe.exists(effectiveRecipeFilter(companyId, item._id, when)).session(session);
+  if (!bom) throw fail(
+    `An approved, effective BOM is required to post production of ${item.sku}. Open Items → BOMs.`,
+    409, 'FINISHED_GOOD_BOM_REQUIRED',
+  );
+}
+
 async function receiptLine(
   companyId,
   input,
   session,
-  { updateAccounting = true, skipSerials = false, gatewayPacking = null, checkedContext, onSerials } = {},
+  { updateAccounting = true, skipSerials = false, gatewayPacking = null, checkedContext, onSerials, newConversionOutput = false } = {},
 ) {
   const item = await loadContext(companyId, input.itemId, input.warehouseId, session, checkedContext);
   const quantity = positive(input.quantity, 'quantity');
@@ -397,6 +411,10 @@ async function receiptLine(
   }
   const processStatus = normalizeCode(input.processStatus) || 'AVAILABLE';
   const sourceType = normalizeCode(input.sourceType);
+  if (!checkedContext?.bomVerified && (newConversionOutput
+    || ['MANUAL_RECEIPT', 'PROD_GATEWAY', 'CAMPAIGN_OUTPUT'].includes(sourceType))) {
+    await requireFinishedGoodBom(companyId, item, input.manufacturedAt || input.effectiveAt, session);
+  }
   const preservePacking = sourceType === 'TRANSFER' && input.preservePacking === true;
   if (![
     'AVAILABLE',
@@ -717,7 +735,7 @@ async function debitIssueLot(companyId, item, input, lot, quantity, catchQuantit
   };
 }
 
-function untrackedRollStock(lot, liveSerials) {
+function untrackedRollStock(lot, liveSerials, catchUom = 'kg') {
   if (!liveSerials.length) {
     return { quantity: lot.onHandQuantity, catchQuantity: lot.onHandCatchQuantity, valid: true };
   }
@@ -728,7 +746,7 @@ function untrackedRollStock(lot, liveSerials) {
   const valid = quantity >= 0 && catchQuantity >= 0
     && (quantity === 0 ? catchQuantity === 0 : catchQuantity > 0)
     && liveSerials.every(serial => serial.baseQuantity === 1
-      && serial.catchUom === 'kg' && Number(serial.catchQuantity) > 0);
+      && serial.catchUom === catchUom && Number(serial.catchQuantity) > 0);
   return { quantity, catchQuantity, valid };
 }
 
@@ -737,8 +755,8 @@ async function readLiveRolls(companyId, lotId, session) {
     .select('baseQuantity catchQuantity catchUom').session(session).lean();
 }
 
-async function allocateIssueLots(companyId, item, input, quantity, session, protectChoppingSerials = false) {
-  const lots = InventoryLot.find(issueLotFilter(companyId, item, input))
+async function allocateIssueLots(companyId, item, input, quantity, session, protectChoppingSerials = false, packingFilter) {
+  const lots = InventoryLot.find({ ...issueLotFilter(companyId, item, input), ...packingFilter })
     .sort({ receivedAt: 1, _id: 1 })
     .select(issueLotFields)
     .session(session)
@@ -848,11 +866,125 @@ async function allocateScannedChoppingRolls(companyId, item, input, quantity, se
   return { allocations, serialIds };
 }
 
+// Prefer FIFO when a whole set of physical packs fits the order. A short pack can
+// also combine with other short packs, so a greedy-only selection is insufficient.
+function wholePacksForQuantity(lots, quantity) {
+  const eligible = lots.filter(lot => Number.isSafeInteger(lot.onHandQuantity)
+    && lot.onHandQuantity > 0 && lot.onHandQuantity <= quantity && !(lot.reservedQuantity > 0));
+  let remaining = quantity;
+  const fifo = [];
+  for (const lot of eligible) {
+    if (lot.onHandQuantity > remaining) continue;
+    fifo.push(lot);
+    remaining -= lot.onHandQuantity;
+    if (!remaining) return fifo;
+  }
+  const error = () => fail('Select stock whose whole physical pack counts add up to the ordered quantity.', 409, 'DISPATCH_WHOLE_PACKS_REQUIRED');
+  if (eligible.reduce((sum, lot) => sum + lot.onHandQuantity, 0) < quantity) throw error();
+
+  const packSizes = new Map();
+  for (const lot of eligible) {
+    const size = lot.onHandQuantity;
+    if (!packSizes.has(size)) packSizes.set(size, []);
+    packSizes.get(size).push(lot);
+  }
+  // Group equal-size lots in powers of two so the search is independent of
+  // the number of identical packs. Keep the oldest lots when consuming a size.
+  const reachable = new Map([[0, null]]);
+  for (const [size, group] of packSizes) {
+    let available = Math.min(group.length, Math.floor(quantity / size));
+    for (let batch = 1; available > 0; batch *= 2) {
+      const count = Math.min(batch, available);
+      available -= count;
+      for (const previous of [...reachable.keys()]) {
+        const total = previous + size * count;
+        if (total > quantity || reachable.has(total)) continue;
+        reachable.set(total, { previous, size, count });
+        if (total === quantity) {
+          const counts = new Map();
+          for (let current = quantity; current; ) {
+            const step = reachable.get(current);
+            counts.set(step.size, (counts.get(step.size) || 0) + step.count);
+            current = step.previous;
+          }
+          return [...counts].flatMap(([packSize, needed]) => packSizes.get(packSize).slice(0, needed));
+        }
+      }
+    }
+  }
+  throw error();
+}
+
+async function readDispatchPackLots(companyId, item, input, quantity, packingFilter, session) {
+  const filter = { ...issueLotFilter(companyId, item, input), ...packingFilter };
+  const lots = await InventoryLot.find(filter).select(issueLotFields + ' reservedQuantity')
+    .sort({ receivedAt: 1, _id: 1 }).session(session || null).lean();
+  return wholePacksForQuantity(lots, quantity);
+}
+
+export async function plannedDispatchPacks(companyId, warehouseId, line) {
+  try {
+    const lots = await readDispatchPackLots(companyId, { _id: line.itemId }, { warehouseId }, line.quantity, dispatchPackingFilter(line));
+    return lots.map(lot => ({ lotNo: lot.lotNo, quantity: lot.onHandQuantity }));
+  } catch (error) {
+    if (error.code === 'DISPATCH_WHOLE_PACKS_REQUIRED') return [];
+    throw error;
+  }
+}
+
+async function allocateDispatchPacks(companyId, item, input, quantity, session, dispatch) {
+  const lots = await readDispatchPackLots(companyId, item, input, quantity, dispatch.packingFilter, session);
+  const allocations = [];
+  for (const lot of lots) {
+    allocations.push(await debitIssueLot(companyId, item, input, lot, lot.onHandQuantity, lot.onHandCatchQuantity, session));
+  }
+  return { allocations };
+}
+
+// Scoped sales dispatches consume the actual barcode lots, including their measured weight.
+async function allocateDispatchSerials(companyId, item, input, quantity, session, dispatch) {
+  const serials = await InventorySerial.find({ companyId, itemId: item._id, warehouseId: input.warehouseId,
+    state: 'AVAILABLE', qualityStatus: 'ACCEPTED', _id: { $in: dispatch.serialIds } })
+    .select('lotId baseQuantity catchQuantity catchUom').session(session).lean();
+  if (serials.length !== quantity || serials.some(row => row.baseQuantity !== 1)) {
+    throw fail('A scanned label changed. Review the dispatch.', 409, 'DISPATCH_SERIAL_UNAVAILABLE');
+  }
+  const byLot = new Map();
+  for (const serial of serials) {
+    const key = String(serial.lotId);
+    if (!byLot.has(key)) byLot.set(key, []);
+    byLot.get(key).push(serial);
+  }
+  const allocations = [];
+  for (const [lotId, rows] of byLot) {
+    const lot = await InventoryLot.findOne({ ...issueLotFilter(companyId, item, input),
+      ...dispatch.packingFilter, _id: lotId, onHandQuantity: { $gte: rows.length } }).select(issueLotFields).session(session).lean();
+    if (!lot) throw fail('The scanned lot no longer matches the order packing or available quantity.', 409, 'WRONG_DISPATCH_PACKING');
+    if (dispatch.wholePacks && rows.length !== lot.onHandQuantity) {
+      throw fail('Scan every unit of this physical pack, or choose a pack containing the required count.', 409, 'DISPATCH_WHOLE_PACKS_REQUIRED');
+    }
+    const hasWeight = lot.onHandCatchQuantity != null;
+    if (hasWeight && rows.some(row => row.catchQuantity == null || row.catchUom !== item.catchUom)) {
+      throw fail('A scanned label is missing its stock weight. Review the lot.', 409, 'DISPATCH_SERIAL_WEIGHT_MISSING');
+    }
+    const weight = hasWeight ? roundQuantity(rows.reduce((total, row) => total + row.catchQuantity, 0)) : null;
+    if (hasWeight && (weight > lot.onHandCatchQuantity + EPSILON ||
+      (rows.length === lot.onHandQuantity && Math.abs(weight - lot.onHandCatchQuantity) > EPSILON))) {
+      throw fail('The scanned weights disagree with the stock lot.', 409, 'DISPATCH_SERIAL_WEIGHT_MISMATCH');
+    }
+    allocations.push(await debitIssueLot(companyId, item, input, lot, rows.length, weight, session, hasWeight));
+  }
+  const sold = await InventorySerial.updateMany({ companyId, _id: { $in: dispatch.serialIds }, state: 'AVAILABLE',
+    qualityStatus: 'ACCEPTED' }, { $set: { state: 'SOLD' }, $inc: { __v: 1 } }, { session });
+  if (sold.matchedCount !== quantity) throw fail('A scanned label changed. Review the dispatch.', 409, 'DISPATCH_SERIAL_UNAVAILABLE');
+  return { allocations, serialIds: dispatch.serialIds };
+}
+
 async function issueLine(
   companyId,
   input,
   session,
-  { updateAccounting = true, checkedContext, chopping = false } = {},
+  { updateAccounting = true, checkedContext, chopping = false, allocatedContents, dispatch } = {},
 ) {
   const item = await loadContext(companyId, input.itemId, input.warehouseId, session, checkedContext);
   const quantity = positive(input.quantity, 'quantity');
@@ -865,10 +997,15 @@ async function issueLine(
   });
   const accountingUnitCost = Number(balance.movingAverageCost || 0);
   const value = roundMoney(quantity * accountingUnitCost);
-  const { allocations, serialIds } = chopping && input.serialNos !== undefined
-    ? await allocateScannedChoppingRolls(companyId, item, input, quantity, session)
-    : { allocations: await allocateIssueLots(companyId, item, input, quantity, session,
-      chopping && serialTracked(item) && normalizeCode(input.qualityStatus) === 'REJECTED') };
+  let contents = allocatedContents;
+  if (!contents) {
+    if (dispatch?.serialIds) contents = await allocateDispatchSerials(companyId, item, input, quantity, session, dispatch);
+    else if (dispatch?.wholePacks) contents = await allocateDispatchPacks(companyId, item, input, quantity, session, dispatch);
+    else if (chopping && input.serialNos !== undefined) contents = await allocateScannedChoppingRolls(companyId, item, input, quantity, session);
+    else contents = { allocations: await allocateIssueLots(companyId, item, input, quantity, session,
+      chopping && serialTracked(item) && normalizeCode(input.qualityStatus) === 'REJECTED', dispatch?.packingFilter) };
+  }
+  const { allocations, serialIds } = contents;
   const catchQuantity = allocations.some(allocation => allocation.catchQuantity !== null)
     ? roundQuantity(allocations.reduce(
       (total, allocation) => total + Number(allocation.catchQuantity || 0),
@@ -902,7 +1039,7 @@ async function issueLine(
   };
 }
 
-async function createPostedTransaction(companyId, actorId, input, entries, session, { reversalOf } = {}) {
+async function createPostedTransaction(companyId, actorId, input, entries, session, { reversalOf, packing } = {}) {
   const totalValueIn = roundMoney(entries
     .filter(entry => entry.direction === 'IN')
     .reduce((total, entry) => total + entry.value, 0));
@@ -925,6 +1062,7 @@ async function createPostedTransaction(companyId, actorId, input, entries, sessi
     totalValueOut,
     processMetrics: input.processMetrics || undefined,
     reversalOf,
+    packing,
     createdBy: actorId,
   }], { session });
   queueInventoryTransactionAlerts(session, transaction);
@@ -1033,6 +1171,11 @@ export async function postManualProductionReceipt(companyId, actorId, input = {}
         'MANUAL_PRODUCTION_REASON_REQUIRED',
       );
     }
+    const referenceType = receiptMode === 'GATEWAY_FALLBACK' ? 'GATEWAY_FALLBACK' : 'MANUAL_PRODUCTION';
+    if (await ItemFamily.exists({ _id: item.familyId, companyId, code: 'BLANKET' }).session(session)) {
+      return packedBlanketReceipt(companyId, actorId, { ...input, receiptMode }, session,
+        'MANUAL_RECEIPT', referenceType);
+    }
     const entry = await receiptLine(companyId, {
       ...input,
       sourceType: 'MANUAL_RECEIPT',
@@ -1043,9 +1186,7 @@ export async function postManualProductionReceipt(companyId, actorId, input = {}
     return createPostedTransaction(companyId, actorId, {
       ...input,
       type: 'RECEIPT',
-      referenceType: receiptMode === 'GATEWAY_FALLBACK'
-        ? 'GATEWAY_FALLBACK'
-        : 'MANUAL_PRODUCTION',
+      referenceType,
     }, [entry], session);
   });
   return withReceiptSerials(result, companyId);
@@ -1105,8 +1246,7 @@ export const eligibleGatewayPlasticBagItems = (items = []) => items.filter(item 
   && item?.capabilities?.consumable
   && normalizeCode(item?.baseUom) === 'NOS');
 
-// Keep the company predicate on every join. A missing reference must not
-// remove its parent BOM and accidentally select the no-BOM fallback.
+// Keep missing references visible so BOM validation can report an invalid component.
 function packingCodeLookup(companyId, model, field) {
   return [
     { $lookup: {
@@ -1154,32 +1294,65 @@ function packingRecipeLookup(companyId) {
   } };
 }
 
-function fallbackBagLookup(companyId) {
-  // Resolve at most two items from the indexed family, and only if the
-  // blanket has no active BOM. Two matches are enough to detect ambiguity.
-  return { $lookup: {
-    from: ItemFamily.collection.name,
-    let: { noRecipe: { $eq: [{ $size: '$recipes' }, 0] } },
-    pipeline: [
-      { $match: { companyId, code: 'PLASTIC_BAG', $expr: '$$noRecipe' } },
-      { $lookup: {
-        from: ItemMaster.collection.name,
-        localField: '_id',
-        foreignField: 'familyId',
-        pipeline: [
-          { $match: { companyId, status: 'active', baseUom: 'nos',
-            'capabilities.inventory': true, 'capabilities.consumable': true } },
-          ...packingCodeLookup(companyId, ItemClass, 'itemClassId'),
-          { $match: { 'itemClassId.code': 'PACKAGING' } },
-          { $limit: 2 },
-          { $project: { sku: 1, name: 1, baseUom: 1, catchUom: 1 } },
-        ],
-        as: 'items',
-      } },
-      { $project: { items: 1 } },
-    ],
-    as: 'fallback',
-  } };
+export function blanketBagForReceipt(recipe, sku, manufacturedAt) {
+  if (!recipe) throw fail(
+    `An active BOM with the exact Plastic Bag is required for Blanket ${sku}. Open Items → BOMs.`,
+    409, 'FINISHED_GOOD_BOM_REQUIRED',
+  );
+  if (
+    (recipe.effectiveFrom && manufacturedAt < new Date(recipe.effectiveFrom))
+    || (recipe.effectiveTo && manufacturedAt > new Date(recipe.effectiveTo))
+  ) {
+    throw fail(
+      'The active Blanket BOM is not effective at the PLC manufacture time',
+      409,
+      'GATEWAY_BLANKET_RECIPE_NOT_EFFECTIVE',
+    );
+  }
+  // A lookup returns each item only once. Preserve the quantity of
+  // every BOM line, including multiple lines for the same packing item.
+  const byId = new Map(recipe.items.map(item => [String(item._id), item]));
+  const packingComponents = recipe.components.map(component => ({
+    ...component, itemId: byId.get(String(component.itemId)),
+  }));
+  if (packingComponents.some(component => !component.itemId?.familyId)) {
+    throw fail('Packing component or its family was not found for this company',
+      409, 'GATEWAY_PLASTIC_BAG_COMPONENT_INVALID');
+  }
+  const plasticComponents = packingComponents.filter(component =>
+    component.itemId.familyId.code === 'PLASTIC_BAG');
+  if (!plasticComponents.length) {
+    throw fail(
+      'The active Blanket BOM must contain a PLASTIC_BAG component at the PACKING stage',
+      409,
+      'GATEWAY_PLASTIC_BAG_COMPONENT_REQUIRED',
+    );
+  }
+  if (new Set(plasticComponents.map(component => String(component.itemId._id))).size !== 1
+    || plasticComponents.some(component => component.itemId.baseUom !== 'nos'
+    || component.itemId?.status !== 'active'
+    || !component.itemId?.capabilities?.inventory
+    || !component.itemId?.capabilities?.consumable
+    || component.itemId?.itemClassId?.code !== 'PACKAGING')) {
+    throw fail(
+      'The Blanket BOM must use one active, stock-tracked Plastic Bag SKU counted in nos',
+      409,
+      'GATEWAY_PLASTIC_BAG_COMPONENT_INVALID',
+    );
+  }
+  const plasticPerRoll = roundQuantity(plasticComponents.reduce(
+    (total, component) => total + Number(component.quantity || 0) / Number(recipe.basisQuantity),
+    0,
+  ));
+  if (!Number.isFinite(plasticPerRoll) || Math.abs(plasticPerRoll - 1) > EPSILON) {
+    throw fail(
+      'The active Blanket BOM must consume exactly one Plastic Bag per roll',
+      409,
+      'GATEWAY_PLASTIC_BAG_QUANTITY_INVALID',
+      { configuredPerRoll: plasticPerRoll },
+    );
+  }
+  return plasticComponents[0].itemId;
 }
 
 async function gatewayPackingContext(company, input, session) {
@@ -1207,7 +1380,6 @@ async function gatewayPackingContext(company, input, session) {
     { $project: { searchText: 0, searchTokens: 0, statusHistory: 0 } },
     ...packingCodeLookup(companyId, ItemFamily, 'familyId'),
     packingRecipeLookup(companyId),
-    fallbackBagLookup(companyId),
     { $lookup: {
       from: Warehouse.collection.name,
       pipeline: [
@@ -1234,164 +1406,64 @@ async function gatewayPackingContext(company, input, session) {
       'GATEWAY_PACKING_ITEM_INVALID',
     );
   }
-  const { recipes, fallback, warehouses: active, companies, campaigns, ...blanket } = row;
+  const { recipes, warehouses: active, companies, campaigns, ...blanket } = row;
   if (!warehouseIds.every(id => active.some(warehouse => id.equals(warehouse._id)))) {
     throw fail('Active Warehouse was not found', 404, 'WAREHOUSE_NOT_FOUND');
   }
-  return { blanket, recipe: recipes[0], eligibleItems: fallback[0]?.items ?? [],
+  return { blanket, recipe: recipes[0],
     trace: { company: companies[0], campaign: campaigns[0] } };
+}
+
+async function packedBlanketReceipt(companyId, actorId, input, session, sourceType, referenceType, onSerials) {
+  const { blanket, recipe, trace } = await gatewayPackingContext(companyId, input, session);
+  const quantity = positive(input.quantity, 'quantity');
+  enforceWholeUnit(blanket, quantity);
+  const manufacturedAt = validDateOrNull(input.manufacturedAt, 'manufacturedAt') || new Date();
+  const bag = blanketBagForReceipt(recipe, blanket.sku, manufacturedAt);
+  const normalizedComponents = [{ itemId: bag._id, quantity: 1, uom: bag.baseUom }];
+  const packingLabel = 'Plastic Bag';
+  // Keep the stock key of existing one-bag lots for sales and dispatch.
+  const packingKey = `PACK-${crypto.createHash('sha256')
+    .update(`plastic bag|${bag._id}:1`).digest('hex').slice(0, 20).toUpperCase()}`;
+  const bagIssue = await issueLine(companyId, {
+    itemId: bag._id, warehouseId: input.packagingWarehouseId || input.warehouseId,
+    quantity, qualityStatus: 'AVAILABLE',
+  }, session, { checkedContext: { item: bag, warehouseVerified: true } });
+  const packagingValue = bagIssue.value;
+  const baseOutputValue = roundMoney(quantity * nonNegative(input.unitCost ?? 0, 'unitCost'));
+  const packedLotNo = input.lotNo
+    ? `${normalizeCode(input.lotNo).slice(0, 96)}-PB`
+    : undefined;
+  const receipt = await receiptLine(companyId, {
+    ...input,
+    quantity,
+    lotNo: packedLotNo,
+    unitCost: roundMoney((baseOutputValue + packagingValue) / quantity),
+    qualityStatus: 'AVAILABLE',
+    processStatus: 'PACKED',
+    sourceType,
+  }, session, {
+    // This exact item was validated above using the same MongoDB session.
+    checkedContext: { item: blanket, warehouseVerified: true, trace, bomVerified: true },
+    onSerials,
+    gatewayPacking: {
+      packingLabel,
+      packingKey,
+      packagingComponents: normalizedComponents,
+    },
+  });
+  return createPostedTransaction(companyId, actorId, {
+    ...input,
+    type: 'CONVERSION',
+    referenceType,
+  }, [bagIssue, receipt], session);
 }
 
 export async function postGatewayPackedBlanketReceipt(companyId, actorId, input = {}, timings) {
   let freshSerials;
-  const result = await idempotentPost(companyId, input.idempotencyKey, async session => {
-    const { blanket, recipe, eligibleItems, trace } = await gatewayPackingContext(companyId, input, session);
-    const quantity = positive(input.quantity, 'quantity');
-    enforceWholeUnit(blanket, quantity);
-    const manufacturedAt = validDateOrNull(input.manufacturedAt, 'manufacturedAt') || new Date();
-    let normalizedComponents;
-    const checkedItems = new Map();
-    if (recipe) {
-      if (
-        (recipe.effectiveFrom && manufacturedAt < new Date(recipe.effectiveFrom))
-        || (recipe.effectiveTo && manufacturedAt > new Date(recipe.effectiveTo))
-      ) {
-        throw fail(
-          'The active Blanket BOM is not effective at the PLC manufacture time',
-          409,
-          'GATEWAY_BLANKET_RECIPE_NOT_EFFECTIVE',
-        );
-      }
-      // A lookup returns each item only once. Preserve the quantity of
-      // every BOM line, including multiple lines for the same packing item.
-      const byId = new Map(recipe.items.map(item => [String(item._id), item]));
-      const packingComponents = recipe.components.map(component => ({
-        ...component, itemId: byId.get(String(component.itemId)),
-      }));
-      if (packingComponents.some(component => !component.itemId?.familyId)) {
-        throw fail('Packing component or its family was not found for this company',
-          409, 'GATEWAY_PLASTIC_BAG_COMPONENT_INVALID');
-      }
-      const plasticComponents = packingComponents.filter(component =>
-        component.itemId.familyId.code === 'PLASTIC_BAG');
-      if (!plasticComponents.length) {
-        throw fail(
-          'The active Blanket BOM must contain a PLASTIC_BAG component at the PACKING stage',
-          409,
-          'GATEWAY_PLASTIC_BAG_COMPONENT_REQUIRED',
-        );
-      }
-      if (plasticComponents.some(component =>
-        component.itemId?.status !== 'active'
-        || !component.itemId?.capabilities?.inventory
-        || !component.itemId?.capabilities?.consumable
-        || component.itemId?.itemClassId?.code !== 'PACKAGING')) {
-        throw fail(
-          'Gateway Plastic Bag components must be active, inventory-enabled consumable Packaging Items',
-          409,
-          'GATEWAY_PLASTIC_BAG_COMPONENT_INVALID',
-        );
-      }
-      const plasticPerRoll = roundQuantity(plasticComponents.reduce(
-        (total, component) => total + Number(component.quantity || 0) / Number(recipe.basisQuantity),
-        0,
-      ));
-      if (Math.abs(plasticPerRoll - 1) > EPSILON) {
-        throw fail(
-          'The active Blanket BOM must consume exactly one Plastic Bag per roll',
-          409,
-          'GATEWAY_PLASTIC_BAG_QUANTITY_INVALID',
-          { configuredPerRoll: plasticPerRoll },
-        );
-      }
-      const grouped = new Map();
-      for (const component of plasticComponents) {
-        const itemId = String(component.itemId._id);
-        const perRoll = Number(component.quantity) / Number(recipe.basisQuantity);
-        checkedItems.set(itemId, component.itemId);
-        grouped.set(itemId, {
-          quantity: roundQuantity((grouped.get(itemId)?.quantity || 0) + perRoll),
-          item: component.itemId,
-        });
-      }
-      normalizedComponents = [...grouped.entries()]
-        .map(([itemId, value]) => ({
-          itemId,
-          quantity: value.quantity,
-          uom: value.item.baseUom,
-        }))
-        .sort((left, right) => String(left.itemId).localeCompare(String(right.itemId)));
-    } else {
-      if (!eligibleItems.length) {
-        throw fail(
-          'Create one active inventory-enabled PLASTIC_BAG Item in nos before gateway stock can post',
-          409,
-          'GATEWAY_PLASTIC_BAG_ITEM_REQUIRED',
-        );
-      }
-      if (eligibleItems.length > 1) {
-        throw fail(
-          'Multiple active PLASTIC_BAG Items are available. Configure an active Blanket BOM to select one',
-          409,
-          'GATEWAY_PLASTIC_BAG_ITEM_AMBIGUOUS',
-        );
-      }
-      normalizedComponents = [{
-        itemId: eligibleItems[0]._id,
-        quantity: 1,
-        uom: eligibleItems[0].baseUom,
-      }];
-      checkedItems.set(String(eligibleItems[0]._id), eligibleItems[0]);
-    }
-    const packingLabel = 'Plastic Bag';
-    const packingKey = `PACK-${crypto.createHash('sha256')
-      .update(`${packingLabel.toLowerCase()}|${normalizedComponents
-        .map(row => `${row.itemId}:${row.quantity}`).join('|')}`)
-      .digest('hex').slice(0, 20).toUpperCase()}`;
-    const entries = [];
-    for (const component of normalizedComponents) {
-      entries.push(await issueLine(companyId, {
-        itemId: component.itemId,
-        warehouseId: input.packagingWarehouseId || input.warehouseId,
-        quantity: roundQuantity(component.quantity * quantity),
-        qualityStatus: 'AVAILABLE',
-      }, session, { checkedContext: {
-        item: checkedItems.get(String(component.itemId)), warehouseVerified: true,
-      } }));
-    }
-    const packagingValue = roundMoney(entries.reduce(
-      (total, entry) => total + Number(entry.value || 0),
-      0,
-    ));
-    const baseOutputValue = roundMoney(quantity * nonNegative(input.unitCost ?? 0, 'unitCost'));
-    const packedLotNo = input.lotNo
-      ? `${normalizeCode(input.lotNo).slice(0, 96)}-PB`
-      : undefined;
-    const receipt = await receiptLine(companyId, {
-      ...input,
-      quantity,
-      lotNo: packedLotNo,
-      unitCost: roundMoney((baseOutputValue + packagingValue) / quantity),
-      qualityStatus: 'AVAILABLE',
-      processStatus: 'PACKED',
-      sourceType: 'PROD_GATEWAY',
-    }, session, {
-      // This exact item was validated above using the same MongoDB session.
-      checkedContext: { item: blanket, warehouseVerified: true, trace },
-      onSerials: serials => { freshSerials = serials; },
-      gatewayPacking: {
-        packingLabel,
-        packingKey,
-        packagingComponents: normalizedComponents,
-      },
-    });
-    entries.push(receipt);
-    return createPostedTransaction(companyId, actorId, {
-      ...input,
-      type: 'CONVERSION',
-      referenceType: 'PROD_GATEWAY_PACKED_BLANKET',
-    }, entries, session);
-  }, timings);
+  const result = await idempotentPost(companyId, input.idempotencyKey, session =>
+    packedBlanketReceipt(companyId, actorId, input, session, 'PROD_GATEWAY',
+      'PROD_GATEWAY_PACKED_BLANKET', serials => { freshSerials = serials; }), timings);
   return withReceiptSerials(result, companyId, { includeQualityStatus: true, freshSerials });
 }
 
@@ -1434,11 +1506,12 @@ export async function postIssueInSession(
   actorId,
   input = {},
   session,
+  dispatch,
 ) {
   if (!session) throw fail('A MongoDB session is required', 500, 'SESSION_REQUIRED');
   const existing = await findExisting(companyId, input.idempotencyKey, session);
   if (existing) return { transaction: existing, duplicate: true };
-  const entry = await issueLine(companyId, input, session);
+  const entry = await issueLine(companyId, input, session, { dispatch });
   const transaction = await createPostedTransaction(companyId, actorId, {
     ...input,
     type: 'ISSUE',
@@ -1578,6 +1651,30 @@ export async function postTransfer(companyId, actorId, input = {}) {
         qualityStatus: sourceLot.qualityStatus,
         processStatus: sourceLot.processStatus,
       }, session, { updateAccounting: false, skipSerials: true });
+      if (sourceLot.packingKey?.startsWith('OPT-')) {
+        if (sourceLot.onHandQuantity > EPSILON || sourceLot.reservedQuantity > 0) {
+          throw fail('Transfer a complete unreserved physical pack', 409, 'PACK_CONTENTS_INCOMPLETE');
+        }
+        const packItem = await loadContext(companyId, issue.itemId, input.fromWarehouseId, session);
+        if (serialTracked(packItem)) {
+          const serials = await InventorySerial.find({
+            companyId, itemId: issue.itemId, warehouseId: input.fromWarehouseId, lotId: allocation.lotId,
+            state: 'AVAILABLE', qualityStatus: 'ACCEPTED',
+          }).select('_id').session(session).lean();
+          const serialIds = serials.map(row => row._id);
+          if (serialIds.length !== allocation.quantity
+            || await DispatchSerialClaim.exists({ companyId, _id: { $in: serialIds } }).session(session)
+            || await DispatchOrder.exists({ companyId, status: 'ASSIGNED', 'scans.serialId': { $in: serialIds } }).session(session)) {
+            throw fail('The pack contents are missing or already reserved for dispatch', 409, 'PACK_SERIAL_UNAVAILABLE');
+          }
+          const moved = await InventorySerial.updateMany({ companyId, lotId: allocation.lotId, _id: { $in: serialIds } }, {
+            $set: { lotId: receipt.lotId, warehouseId: input.toWarehouseId, bin: receipt.bin }, $inc: { __v: 1 },
+          }, { session });
+          if (moved.matchedCount !== serialIds.length) throw fail('A pack serial changed during transfer', 409, 'PACK_SERIAL_CONFLICT');
+          receipt.serialIds = serialIds;
+          issue.serialIds = [...(issue.serialIds || []), ...serialIds];
+        }
+      }
       entries.push(receipt);
     }
     return createPostedTransaction(companyId, actorId, {
@@ -1601,6 +1698,15 @@ export async function postConversion(companyId, actorId, input = {}, { chopping 
     }
     const inputValue = roundMoney(entries.reduce((total, entry) => total + entry.value, 0));
     const outputQuantities = input.outputs.map(output => positive(output.quantity, 'output.quantity'));
+    const netProduced = new Map();
+    for (const entry of entries) {
+      const key = String(entry.itemId);
+      netProduced.set(key, (netProduced.get(key) || 0) - entry.quantity);
+    }
+    input.outputs.forEach((output, index) => {
+      const key = String(output.itemId);
+      netProduced.set(key, (netProduced.get(key) || 0) + outputQuantities[index]);
+    });
     const allocationWeights = input.outputs.map((output, index) => {
       const weight = output.costAllocationWeight === undefined
         ? outputQuantities[index]
@@ -1625,7 +1731,7 @@ export async function postConversion(companyId, actorId, input = {}, { chopping 
         parentLotIds: entries
           .filter(entry => entry.direction === 'OUT')
           .flatMap(entry => entry.allocations.map(allocation => allocation.lotId)),
-      }, session));
+      }, session, { newConversionOutput: netProduced.get(String(output.itemId)) > EPSILON }));
     }
     let processMetrics;
     if (input.captureWeightYield) {
@@ -1670,11 +1776,273 @@ export async function postConversion(companyId, actorId, input = {}, { chopping 
   return result;
 }
 
+async function allocatePackContents(companyId, item, input, quantity, session) {
+  const { serialNos, sourceLotNo } = input;
+  const filter = issueLotFilter(companyId, item, {
+    warehouseId: input.warehouseId,
+    lotNo: sourceLotNo,
+  });
+  let serials = [];
+  if (serialTracked(item)) {
+    if (serialNos.length !== quantity || serialNos.some(no => !isValidInventorySerial(no))
+      || new Set(serialNos).size !== serialNos.length) {
+      throw fail('Scan a different valid serial for each unit in this pack', 400, 'PACK_SERIALS_REQUIRED');
+    }
+    serials = await InventorySerial.find({
+      companyId, itemId: item._id, warehouseId: input.warehouseId, serialNo: { $in: serialNos },
+      state: 'AVAILABLE', qualityStatus: 'ACCEPTED', baseQuantity: 1,
+    }).select('lotId catchQuantity catchUom').session(session).lean();
+    if (serials.length !== quantity) throw fail('One or more serials are unavailable for this item and warehouse', 409, 'PACK_SERIAL_UNAVAILABLE');
+    const serialIds = serials.map(row => row._id);
+    if (await DispatchSerialClaim.exists({ companyId, _id: { $in: serialIds } }).session(session)
+      || await DispatchOrder.exists({ companyId, status: 'ASSIGNED', 'scans.serialId': { $in: serialIds } }).session(session)) {
+      throw fail('A selected unit is already assigned to dispatch', 409, 'PACK_SERIAL_RESERVED');
+    }
+    filter._id = { $in: serials.map(row => row.lotId) };
+  } else if (!sourceLotNo || serialNos.length) {
+    throw fail('Enter the source lot number for lot-tracked stock', 400, 'PACK_SOURCE_LOT_REQUIRED');
+  }
+  const lots = await InventoryLot.find(filter)
+    .select(`${issueLotFields} reservedQuantity originalQuantity packingKey packingLabel packagingComponents campaignId expiresAt manufacturedAt`)
+    .session(session).lean();
+  if (!lots.length || (serials.length && lots.length !== new Set(serials.map(s => String(s.lotId))).size)) {
+    throw fail('The selected units are outside the available source lot or warehouse', 409, 'PACK_LOT_UNAVAILABLE');
+  }
+  const selectedByLot = new Map();
+  for (const row of serials) {
+    const key = String(row.lotId);
+    if (!selectedByLot.has(key)) selectedByLot.set(key, []);
+    selectedByLot.get(key).push(row);
+  }
+  const optionKeys = lots.map(lot => /^OPT-([A-F0-9]{24})-\d+$/.exec(lot.packingKey || '')?.[1]).filter(Boolean);
+  const outerByPackingKey = new Map();
+  if (optionKeys.length) {
+    const sourceOptions = await ItemPackingOption.find({ companyId, itemId: item._id, _id: { $in: optionKeys } })
+      .select('choiceCode revision baseOnly outerItemId history').session(session).lean();
+    for (const option of sourceOptions) {
+      for (const version of [option, ...(option.history || [])]) {
+        const baseOnly = version.baseOnly ?? (option.choiceCode === 10);
+        outerByPackingKey.set(approvedPackingKey(option._id, version.revision), baseOnly ? null : version.outerItemId ?? undefined);
+      }
+    }
+  }
+  const allocations = [];
+  for (const lot of lots) {
+    const selected = selectedByLot.get(String(lot._id)) || [];
+    const count = serials.length ? selected.length : quantity;
+    if (lot.reservedQuantity > 0 || count > lot.onHandQuantity) {
+      throw fail('The source lot has insufficient unreserved stock', 409, 'PACK_LOT_UNAVAILABLE');
+    }
+    // A fresh scan can only group loose or base-bagged units. Opening an
+    // existing outer pack requires the operator to identify that physical lot.
+    const baseBag = lot.packingKey?.startsWith('OPT-') ? outerByPackingKey.get(lot.packingKey) === null
+      : lot.packingLabel === 'Plastic Bag' && lot.packagingComponents.length > 0;
+    const hasOuter = lot.processStatus === 'PACKED' && !baseBag;
+    if (hasOuter !== input.repack || (input.repack && !sourceLotNo)) {
+      throw fail(input.repack ? 'Select an existing outer pack by its source lot number'
+        : 'To open a closed pack, select Replace an existing outer pack and enter its lot number', 409, 'PACK_SOURCE_MISMATCH');
+    }
+    const sharedBag = baseBag && lot.packagingComponents.reduce((sum, row) => sum + row.quantity, 0) < 1 - EPSILON;
+    if ((hasOuter || sharedBag) && lot.packingKey?.startsWith('OPT-') && count !== lot.onHandQuantity) {
+      throw fail('Repack all remaining contents of the existing pack together', 409, 'PACK_CONTENTS_INCOMPLETE');
+    }
+    if (!input.repack && lot.packingKey === input.outputPackingKey) {
+      throw fail('These units are already in the selected approved packing', 409, 'PACK_ALREADY_CLOSED');
+    }
+    let catchQuantity = lot.onHandCatchQuantity == null ? null
+      : roundQuantity(lot.onHandCatchQuantity * count / lot.onHandQuantity);
+    if (serials.length && item.catchMode !== 'NONE' && item.catchUom) {
+      const live = await readLiveRolls(companyId, lot._id, session);
+      if (selected.some(row => row.catchUom !== item.catchUom || !(row.catchQuantity > 0))
+        || !untrackedRollStock(lot, live, item.catchUom).valid) {
+        throw fail('Reconcile the lot quantity and individual serial weights before packing', 409, 'PACK_LOT_WEIGHT_MISMATCH');
+      }
+      catchQuantity = roundQuantity(selected.reduce((total, row) => total + row.catchQuantity, 0));
+    }
+    allocations.push(await debitIssueLot(companyId, item, input, lot, count, catchQuantity, session, serials.length > 0));
+  }
+  return { allocations, serialIds: serials.map(row => row._id), lots, outerByPackingKey };
+}
+
+async function innerPackingComponents(companyId, itemId, session) {
+  const recipe = await ManufacturingRecipe.findOne(effectiveRecipeFilter(companyId, itemId)).select('basisQuantity components').session(session).lean();
+  if (!recipe) throw fail('An active effective BOM is required to pack loose stock', 409, 'PACK_BOM_REQUIRED');
+  const lines = recipe.components.filter(row => row.stage === 'PACKING');
+  const bags = await ItemMaster.find({ companyId, _id: { $in: lines.map(row => row.itemId) } })
+    .populate({ path: 'familyId', select: 'code', match: { companyId } })
+    .populate({ path: 'itemClassId', select: 'code', match: { companyId } }).session(session).lean();
+  const eligible = new Set(eligibleGatewayPlasticBagItems(bags).map(row => String(row._id)));
+  if (bags.some(row => row.familyId?.code === 'PLASTIC_BAG' && !eligible.has(String(row._id)))) {
+    throw fail('The BOM references a plastic bag that is no longer available for packing', 409, 'PACK_BASE_BAG_INVALID');
+  }
+  return lines.filter(row => eligible.has(String(row.itemId))).map(row => ({
+    itemId: row.itemId, quantity: row.quantity / recipe.basisQuantity, uom: 'nos',
+  }));
+}
+
+function addPackComponent(totals, itemId, quantity) {
+  const key = String(itemId);
+  totals.set(key, roundQuantity((totals.get(key) || 0) + quantity));
+}
+
+async function packMaterials(companyId, item, option, contents, session) {
+  const toIssue = new Map();
+  const contentsByMaterial = new Map();
+  const isBlanket = await ItemFamily.exists({ companyId, _id: item.familyId, code: 'BLANKET' }).session(session);
+  const bagFamily = await ItemFamily.findOne({ companyId, code: 'PLASTIC_BAG' }).select('_id').session(session).lean();
+  const componentIds = contents.lots.flatMap(lot => (lot.packagingComponents || []).map(row => row.itemId));
+  const bagIds = bagFamily && componentIds.length ? await ItemMaster.distinct('_id', {
+    companyId, _id: { $in: componentIds }, familyId: bagFamily._id,
+  }).session(session) : [];
+  const existingBags = new Set(bagIds.map(String));
+  let looseBagComponents;
+  for (const [index, lot] of contents.lots.entries()) {
+    const quantity = contents.allocations[index].quantity;
+    const packed = Boolean(lot.packingKey) || lot.processStatus === 'PACKED';
+    let inner;
+    if (packed) {
+      // Carry the actual inner material from the source lot, including older
+      // sizes that differ from today's BOM. Discarded outer stock gets no credit.
+      const components = lot.packagingComponents || [];
+      inner = components.filter(row => existingBags.has(String(row.itemId)));
+      const outerId = contents.outerByPackingKey.get(lot.packingKey);
+      const outerBag = outerId && inner.find(row => String(row.itemId) === String(outerId));
+      if (outerBag) {
+        // Component quantities are per finished unit. Recover the actual original
+        // pack count, even after a short pack or a round-trip warehouse transfer.
+        const closure = await InventoryTransaction.findOne({ companyId, idempotencyKey: `approved-pack:${lot.lotNo.slice(3)}` })
+          .select('entries.direction entries.quantity').session(session).lean();
+        const packedUnits = closure?.entries.find(entry => entry.direction === 'IN')?.quantity;
+        if (!(packedUnits > 0) || outerBag.quantity < 1 / packedUnits - EPSILON) {
+          throw fail('The original packing record is missing its outer bag or pack count.', 409, 'PACK_SOURCE_MISMATCH');
+        }
+        const retained = outerBag.quantity - 1 / packedUnits;
+        inner = inner.filter(row => row !== outerBag);
+        if (retained > EPSILON) inner.push({ ...outerBag, quantity: retained });
+      }
+    } else {
+      looseBagComponents ??= await innerPackingComponents(companyId, item._id, session);
+      inner = looseBagComponents;
+      for (const row of inner) addPackComponent(toIssue, row.itemId, quantity * row.quantity);
+    }
+    const bagsPerUnit = inner.reduce((sum, row) => sum + row.quantity, 0);
+    if (isBlanket && Math.abs(bagsPerUnit - 1) > 0.000001) {
+      throw fail(packed ? 'The source lot does not document one inner plastic bag per unit. Reconcile its packing record.'
+        : 'Set one plastic bag per unit at the PACKING stage of the active BOM.', 409, 'PACK_BASE_BAG_REQUIRED');
+    }
+    if (option.baseOnly && bagsPerUnit <= 0) {
+      throw fail('Plastic bag only requires a documented inner plastic bag on the source lot or its BOM.', 409, 'PACK_BASE_BAG_REQUIRED');
+    }
+    if (option.baseOnly && option.packingItemId && inner.some(row => String(row.itemId) !== String(option.packingItemId))) {
+      throw fail('The selected plastic bag SKU differs from the bag recorded on this stock or its BOM.', 409, 'PACK_BASE_BAG_MISMATCH');
+    }
+    for (const row of inner) addPackComponent(contentsByMaterial, row.itemId, row.quantity * quantity);
+  }
+  // BOM rates are per finished unit. A short closing pack still consumes a
+  // whole physical bag (e.g. three loose strips each at one tenth of a bag).
+  for (const [materialId, count] of toIssue) {
+    if (isBlanket && !Number.isInteger(count)) throw fail(
+      'The Blanket BOM must identify a whole plastic bag SKU for each roll', 409, 'PACK_BASE_BAG_INVALID');
+    const wholeBags = Math.ceil(roundQuantity(count));
+    addPackComponent(contentsByMaterial, materialId, wholeBags - count);
+    toIssue.set(materialId, wholeBags);
+  }
+  if (option.outerItemId) {
+    addPackComponent(toIssue, option.outerItemId, 1);
+    addPackComponent(contentsByMaterial, option.outerItemId, 1);
+  }
+  return { toIssue, contentsByMaterial };
+}
+
+export async function postApprovedPacking(companyId, actorId, input = {}) {
+  const packNo = normalizeCode(input.packNo);
+  if (!/^[A-Z0-9][A-Z0-9./_-]{0,79}$/.test(packNo)) {
+    throw fail('Enter the unique reference printed or written on this physical pack (up to 80 characters)', 400, 'PACK_REFERENCE_REQUIRED');
+  }
+  const quantity = Number(input.quantity);
+  if (!Number.isSafeInteger(quantity) || quantity < 1) throw fail('Enter the actual whole-unit count in the pack', 400, 'PACK_COUNT_REQUIRED');
+  if (input.serialNos != null && (!Array.isArray(input.serialNos) || input.serialNos.some(value => typeof value !== 'string'))) {
+    throw fail('Provide the serial numbers as a list of scanned codes', 400, 'PACK_SERIALS_REQUIRED');
+  }
+  const serialNos = (input.serialNos || []).map(id => id.trim()).sort();
+  const sourceLotNo = normalizeCode(input.sourceLotNo);
+  const destinationBin = normalizeOptional(input.destinationBin);
+  const packagingWarehouseId = input.packagingWarehouseId || input.warehouseId;
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
+    String(input.itemId), String(input.optionId), Number(input.revision), String(input.warehouseId),
+    String(packagingWarehouseId), sourceLotNo, destinationBin, input.repack === true, quantity, serialNos,
+  ])).digest('hex');
+  const idempotencyKey = `approved-pack:${packNo}`;
+  const result = await idempotentPost(companyId, idempotencyKey, async session => {
+    const option = await resolvePackingOption(companyId, input.itemId, input.optionId, input.revision, session);
+    if (quantity > option.unitsPerPack) throw fail('Actual unit count exceeds this approved packing capacity', 400, 'PACK_CAPACITY_EXCEEDED');
+    const item = await loadContext(companyId, input.itemId, input.warehouseId, session);
+    const lotNo = `PK-${packNo}`;
+    if (await InventoryLot.exists({ companyId, itemId: item._id, warehouseId: input.warehouseId, lotNo }).session(session)) {
+      throw fail('This pack number is already in use as a stock lot', 409, 'PACK_REFERENCE_IN_USE');
+    }
+    const source = { itemId: item._id, warehouseId: input.warehouseId, sourceLotNo, outputPackingKey: approvedPackingKey(option._id, option.revision), repack: input.repack === true, quantity, serialNos };
+    const contents = await allocatePackContents(companyId, item, source, quantity, session);
+    const issue = await issueLine(companyId, source, session, { updateAccounting: false, allocatedContents: contents });
+    // Packing moves the actual lot contents within the same SKU. Carry their
+    // physical cost and capitalize only the newly issued packaging.
+    issue.value = roundMoney(contents.allocations.reduce((sum, allocation) => sum + allocation.value, 0));
+    issue.unitCost = roundMoney(issue.value / quantity);
+    const bins = new Set(contents.lots.map(lot => lot.bin || null));
+    if (bins.size > 1 && !destinationBin) throw fail('Enter the destination bin for this pack from multiple bins', 400, 'PACK_DESTINATION_BIN_REQUIRED');
+    const { toIssue, contentsByMaterial } = await packMaterials(companyId, item, option, contents, session);
+    const entries = [issue];
+    let packagingValue = 0;
+    for (const [materialId, count] of toIssue) {
+      const entry = await issueLine(companyId, { itemId: materialId, warehouseId: packagingWarehouseId, quantity: count,
+        referenceType: 'APPROVED_PACKING', referenceId: packNo }, session);
+      entries.push(entry);
+      packagingValue = roundMoney(packagingValue + entry.value);
+    }
+    const campaigns = new Set(contents.lots.map(lot => String(lot.campaignId || '')));
+    const expires = contents.lots.map(lot => lot.expiresAt).filter(Boolean).sort((a, b) => a - b);
+    const receipt = await receiptLine(companyId, {
+      itemId: item._id, warehouseId: input.warehouseId, quantity, catchQuantity: issue.catchQuantity,
+      allowMissingCatchQuantity: issue.catchQuantity == null, lotNo,
+      bin: destinationBin || contents.lots[0].bin, campaignId: campaigns.size === 1 ? contents.lots[0].campaignId : null,
+      expiresAt: expires[0], parentLotIds: contents.allocations.map(row => row.lotId),
+      unitCost: (issue.value + packagingValue) / quantity, processStatus: 'PACKED',
+      sourceType: 'APPROVED_PACKING', sourceId: packNo,
+    }, session, { updateAccounting: false, skipSerials: true, gatewayPacking: {
+      packingKey: approvedPackingKey(option._id, option.revision),
+      packingLabel: `${option.label} · ${option.unitsPerPack} ${item.baseUom}/pack`,
+      packagingComponents: [...contentsByMaterial].map(([itemId, count]) => ({ itemId, quantity: count / quantity, uom: 'nos' })),
+    } });
+    if (contents.serialIds.length) {
+      const moved = await InventorySerial.updateMany({ companyId, _id: { $in: contents.serialIds }, state: 'AVAILABLE',
+        lotId: { $in: contents.allocations.map(row => row.lotId) } }, {
+        $set: { lotId: receipt.lotId, bin: receipt.bin }, $inc: { __v: 1 },
+      }, { session });
+      if (moved.matchedCount !== quantity) throw fail('The selected units changed while packing', 409, 'PACK_SERIAL_CONFLICT');
+      receipt.serialIds = contents.serialIds;
+    }
+    if (packagingValue) await addAccountingValue(companyId, item._id, 0, packagingValue, session);
+    return createPostedTransaction(companyId, actorId, {
+      type: 'CONVERSION', idempotencyKey, referenceType: 'APPROVED_PACKING', referenceId: packNo,
+    }, [...entries, receipt], session, { packing: {
+      optionId: option._id, revision: option.revision, label: option.label, choiceCode: option.choiceCode,
+      packingItemId: option.packingItemId, baseOnly: option.baseOnly,
+      unitsPerPack: option.unitsPerPack, outerItemId: option.outerItemId, fingerprint,
+    } });
+  });
+  if (result.transaction.packing?.fingerprint !== fingerprint) throw fail(
+    'This physical pack reference already has a different posting. Check its stock movement.', 409, 'PACK_REFERENCE_IN_USE');
+  return result;
+}
+
 export async function postBlanketPacking(companyId, actorId, input = {}) {
   return idempotentPost(companyId, input.idempotencyKey, async session => {
     objectId(input.itemId, 'itemId');
     objectId(input.warehouseId, 'warehouseId');
     const quantity = positive(input.quantity, 'quantity');
+    if (await ItemPackingOption.exists({ companyId, itemId: input.itemId }).session(session)) {
+      throw fail('Use an approved packing option for this item', 409, 'APPROVED_PACKING_REQUIRED');
+    }
     const packingLabel = String(input.packingLabel || '').replace(/\s+/g, ' ').trim();
     if (!packingLabel || packingLabel.length > 180) {
       throw fail(

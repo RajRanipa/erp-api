@@ -12,12 +12,20 @@ const line = new Schema({
   serialTracked: Boolean,
   lotNo: String,
   packingKey: String,
+  packingOptionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption' },
+  packingOptionRevision: Number,
+  packingItemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster' },
+  baseOnly: Boolean,
+  choiceCode: Number,
+  unitsPerPack: Number,
+  packingLabel: String,
 }, { _id: false });
 
 const scan = new Schema({
   serialId: ref('InventorySerial'),
   itemId: ref('ItemMaster'),
   serialNo: { type: String, required: true },
+  packingOptionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption' },
   scannedBy: ref('User'),
   at: { type: Date, default: Date.now },
 }, { _id: false });
@@ -29,6 +37,9 @@ const order = new Schema({
   createdBy: ref('User'),
   salesOrderId: { type: Schema.Types.ObjectId, ref: 'SalesOrder' },
   salesOrderNumber: String,
+  salesInvoiceId: { type: Schema.Types.ObjectId, ref: 'SalesVoucher' },
+  billingHistory: [{ invoiceId: { type: Schema.Types.ObjectId, ref: 'SalesVoucher' },
+    action: { type: String, enum: ['LINK', 'RELEASE'] }, at: Date, by: { type: Schema.Types.ObjectId, ref: 'User' } }],
   customerName: String,
   reference: { type: String, required: true },
   vehicleNo: { type: String, required: true },
@@ -44,6 +55,7 @@ const order = new Schema({
 order.index({ companyId: 1, assignedTo: 1, status: 1, createdAt: -1 });
 order.index({ companyId: 1, createdAt: -1 });
 order.index({ companyId: 1, status: 1, 'scans.serialId': 1 }, { partialFilterExpression: { status: 'ASSIGNED' } });
+order.index({ companyId: 1, salesInvoiceId: 1 }, { unique: true, partialFilterExpression: { salesInvoiceId: { $type: 'objectId' } } });
 
 // The built-in unique _id index protects cross-order dispatch even if optional
 // application indexes are unavailable. The key is the immutable serial record ID.

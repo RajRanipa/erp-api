@@ -1,3 +1,4 @@
+import { listItemMasters } from '../services/itemMasterService.js';
 import {
   inventorySummary,
   inventoryReceiptContext,
@@ -14,6 +15,7 @@ import {
   postConversion,
   postIssue,
   postBlanketPacking,
+  postApprovedPacking,
   postManualProductionReceipt,
   postOpeningStockAdjustment,
   transitionLotProcess,
@@ -185,6 +187,25 @@ export const createInventoryTransfer = (req, res) =>
 
 export const createInventoryConversion = (req, res) =>
   post(req, res, postConversion, 'Inventory conversion posted');
+
+export async function getPackingProducts(req, res) {
+  try {
+    const companyId = companyIdFromRequest(req);
+    const query = { limit: 40, search: req.query.search, searchMode: 'picker', view: 'picker',
+      status: 'active', inventory: 'true', manufacturable: 'true' };
+    const [finished, strips] = await Promise.all([
+      listItemMasters(companyId, { ...query, itemClassCode: 'FINISHED_GOOD' }),
+      listItemMasters(companyId, { ...query, familyCode: 'MODULE_STRIP' }),
+    ]);
+    const unique = new Map([...finished.data, ...strips.data].map(item => [String(item._id), item]));
+    return sendSuccess(res, { data: [...unique.values()] });
+  } catch (error) {
+    return handleError(res, error, req);
+  }
+}
+
+export const createApprovedPacking = (req, res) =>
+  post(req, res, postApprovedPacking, 'Pack posted');
 
 export const createBlanketPacking = (req, res) =>
   post(req, res, postBlanketPacking, 'Blanket packing posted');

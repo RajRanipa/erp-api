@@ -4,12 +4,12 @@ import { isAbsolute } from 'node:path';
 import mongoose from 'mongoose';
 
 const collections = Object.freeze([
-  'itemmasters', 'manufacturingrecipes', 'productionorders',
+  'itemmasters', 'manufacturingrecipes', 'itempackingoptions', 'productionorders',
   'inventorybalances', 'inventorycostbalances', 'inventorylots',
   'inventoryserials', 'inventorytransactions', 'productionblanketrolls',
   'gatewayingestbatches', 'campaigns', 'campaignoperationentries', 'furnacefeeds', 'goodsreceipts', 'purchaseorders',
   'purchaseinvoices', 'purchasereturns', 'documentsequences',
-  'salesorders', 'dispatchorders', 'dispatchserialclaims',
+  'salesorders', 'dispatchorders', 'dispatchserialclaims', 'salesvouchers', 'salesbooks', 'salessubmissions',
   'mobilepushevents', 'operationsalerts', 'inventoryalertchecks',
   // Also clear retained legacy business records, if this local copy has them.
   'items', 'categories', 'producttypes', 'temperatures', 'densities', 'dimensions',

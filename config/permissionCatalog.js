@@ -53,6 +53,11 @@ export const PERMISSION_CATALOG = [
   define('dispatch:execute', 'Load and complete assigned dispatch orders'),
   define('salesorders:submit', 'Submit and view own sales orders'),
   define('salesorders:manage', 'Review company sales orders'),
+  define('sales:read', 'View sales vouchers, reports and customer balances'),
+  define('sales:post', 'Post invoices, payments and sales adjustments'),
+  define('sales:reverse', 'Reverse sales vouchers'),
+  define('sales:gst', 'Submit sales documents for IRN and e-way bills'),
+  define('sales:close', 'Close sales accounting periods'),
 
   define('warehouses:read', 'View warehouses'),
   define('warehouses:create', 'Create warehouses'),

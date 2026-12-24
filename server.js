@@ -26,6 +26,7 @@ import itemMasterRoutes from './routes/itemMasterRoutes.js';
 import inventoryRoutes from './routes/inventoryRoutes.js';
 import dispatchRoutes from './routes/dispatchRoutes.js';
 import salesOrderRoutes from './routes/salesOrderRoutes.js';
+import salesRoutes from './routes/salesRoutes.js';
 import manufacturingRoutes from './routes/manufacturingRoutes.js';
 import companyRoutes from './routes/companyRoutes.js'
 import uploadRoutes from './routes/uploadRoutes.js';
@@ -116,6 +117,7 @@ app.use('/api/dispatch', dispatchRoutes);
 app.use('/api/mobile/push-device', mobilePushRoutes);
 app.use('/api/mobile/order-work', mobileOrderWorkRoutes);
 app.use('/api/sales-orders', salesOrderRoutes);
+app.use('/api/sales', salesRoutes);
 app.use('/api/manufacturing', manufacturingRoutes);
 app.use('/api/company', companyRoutes);
 app.use('/api/uploads', uploadRoutes);

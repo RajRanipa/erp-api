@@ -1,6 +1,27 @@
 import { ingestBlanketBatch } from "../services/gatewayProductionService.js";
 import { AppError, handleError } from "../utils/errorHandler.js";
 import { sendSuccess } from "../utils/apiResponse.js";
+import ItemMaster from "../models/ItemMaster.js";
+import { listPackingOptions } from "../services/itemPackingOptionService.js";
+
+export async function gatewayPackingOptions(req, res) {
+  try {
+    const companyId = process.env.GATEWAY_COMPANY_ID;
+    if (!companyId) throw new AppError("Gateway company is not configured.", { statusCode: 503, code: "GATEWAY_NOT_CONFIGURED" });
+    const sku = req.params.sku.trim().toUpperCase();
+    const item = await ItemMaster.findOne({ companyId, sku, status: 'active' }).select('_id sku baseUom').lean();
+    if (!item) throw new AppError("Active product SKU was not found.", { statusCode: 404, code: "ITEM_MASTER_NOT_FOUND" });
+    const { options } = await listPackingOptions(companyId, item._id);
+    const available = options.filter(option => option.active && option.materialAvailable);
+    return sendSuccess(res, { data: { sku: item.sku, baseUom: item.baseUom, options: available.map(option => ({
+      packingOptionId: option._id, revision: option.revision, choiceCode: option.choiceCode,
+      label: option.label, unitsPerPack: option.unitsPerPack, outerSku: option.outerItemId?.sku ?? null,
+      packingSku: option.packingItemId?.sku ?? option.outerItemId?.sku ?? null, baseOnly: option.baseOnly,
+    })) } });
+  } catch (error) {
+    return handleError(res, error, req);
+  }
+}
 
 export async function ingestBlanketProduction(req, res) {
   const startedAt = performance.now();

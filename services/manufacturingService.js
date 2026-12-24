@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
+import ItemPackingOption from '../models/ItemPackingOption.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
@@ -96,17 +97,15 @@ async function validateBlanketPlasticPacking(
     );
   }
   const itemById = new Map(componentItems.map(item => [String(item._id), item]));
-  const plasticPerRoll = recipeComponents.reduce((total, component) => {
-    const item = itemById.get(String(component.itemId));
-    if (
-      normalizeCode(component.stage || 'RELEASE') !== 'PACKING'
-      || String(item?.familyId) !== String(plasticBagFamily._id)
-    ) return total;
-    return total + Number(component.quantity || 0) / basisQuantity;
-  }, 0);
-  if (Math.abs(plasticPerRoll - 1) > 1e-9) {
+  const plasticLines = recipeComponents.filter(component =>
+    normalizeCode(component.stage) === 'PACKING'
+    && String(itemById.get(String(component.itemId))?.familyId) === String(plasticBagFamily._id));
+  const plasticPerRoll = plasticLines.reduce((total, component) => total + Number(component.quantity) / basisQuantity, 0);
+  if (new Set(plasticLines.map(component => String(component.itemId))).size !== 1
+    || plasticLines.some(component => itemById.get(String(component.itemId))?.baseUom !== 'nos')
+    || Math.abs(plasticPerRoll - 1) > 1e-9) {
     throw fail(
-      'A Blanket BOM must consume exactly one PLASTIC_BAG at PACKING for every output roll',
+      'Select one PLASTIC_BAG SKU in nos at PACKING and allow exactly one bag per Blanket roll',
       409,
       'BLANKET_PLASTIC_BAG_REQUIRED',
       { configuredPerRoll: Number(plasticPerRoll.toFixed(6)) },
@@ -156,9 +155,11 @@ async function validateBomComponents(companyId, output, input, basisQuantity, se
       'BOARD_RAW_MATERIAL_REQUIRED',
     );
   }
-  if (output.familyId?.code === 'BOARD' && !stages.has('PACKING')) {
+  if (output.familyId?.code === 'BOARD' && !stages.has('PACKING') && !await ItemPackingOption.exists({
+    companyId, itemId: output._id, active: true, outerItemId: { $ne: null },
+  }).session(session)) {
     throw fail(
-      'A Board BOM requires at least one packing material and its quantity',
+      'Configure an outer packing option on this Board or add its packing material to the BOM',
       409,
       'BOARD_PACKING_MATERIAL_REQUIRED',
     );
@@ -716,7 +717,7 @@ export async function packBoardLot(companyId, orderId, actorId, input = {}) {
   const existing = await existingInventoryAction(companyId, actionKey);
   if (existing) {
     const packed = existing.entries.find(entry =>
-      entry.direction === 'IN' && entry.processStatus === 'PACKED'
+      entry.direction === 'IN' && ['PACKED', 'AVAILABLE'].includes(entry.processStatus)
     );
     order.outputLotIds = order.outputLotIds
       .filter(id => String(id) !== String(input.lotId));
@@ -777,9 +778,9 @@ export async function packBoardLot(companyId, orderId, actorId, input = {}) {
       warehouseId: lot.warehouseId,
       bin: lot.bin,
       quantity: lot.onHandQuantity,
-      lotNo: `${lot.lotNo}-PK`,
+      lotNo: `${lot.lotNo}-${packingLines.length ? 'PK' : 'FG'}`,
       qualityStatus: 'AVAILABLE',
-      processStatus: 'PACKED',
+      processStatus: packingLines.length ? 'PACKED' : 'AVAILABLE',
       costAllocationWeight: 1,
     }],
   });

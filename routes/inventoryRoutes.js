@@ -2,6 +2,8 @@ import express from 'express';
 import {
   createInventoryConversion,
   createBlanketPacking,
+  createApprovedPacking,
+  getPackingProducts,
   createInventoryIssue,
   createInventoryReceipt,
   createOpeningStockAdjustment,
@@ -19,6 +21,7 @@ import {
   rejectInventoryLot,
   rejectInventorySerial,
 } from '../controllers/inventoryController.js';
+import { getItemPackingOptions } from '../controllers/itemPackingOptionController.js';
 import auth, { roleAuth } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -50,6 +53,9 @@ router.post(
 router.post('/issues', roleAuth('inventory:issue'), createInventoryIssue);
 router.post('/transfers', roleAuth('inventory:transfer'), createInventoryTransfer);
 router.post('/conversions', roleAuth('inventory:repack'), createInventoryConversion);
+router.get('/packing-options/:id', roleAuth('inventory:repack'), getItemPackingOptions);
+router.get('/packing-products', roleAuth('inventory:repack'), getPackingProducts);
+router.post('/packings', roleAuth('inventory:repack'), createApprovedPacking);
 router.post('/blanket-packings', roleAuth('inventory:repack'), createBlanketPacking);
 router.post('/lots/:id/reject', roleAuth('inventory:adjust'), rejectInventoryLot);
 

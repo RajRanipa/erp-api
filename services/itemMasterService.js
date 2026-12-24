@@ -11,6 +11,7 @@ import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
+import ItemPackingOption from '../models/ItemPackingOption.js';
 import ProductionOrder from '../models/ProductionOrder.js';
 import { AppError } from '../utils/errorHandler.js';
 import { formatDisplayName, formatShotName, formatUserForDisplay } from '../utils/displayName.js';
@@ -609,6 +610,14 @@ export async function getItemMasterEditContext(companyId, itemId) {
 
 const deletionDependencyChecks = Object.freeze([
   {
+    code: 'ITEM_PACKING_OPTIONS',
+    label: 'Item packing options',
+    count: (companyId, itemId) => ItemPackingOption.countDocuments({
+      companyId, $or: [{ itemId }, { packingItemId: itemId }, { outerItemId: itemId },
+        { 'history.packingItemId': itemId }, { 'history.outerItemId': itemId }],
+    }),
+  },
+  {
     code: 'INVENTORY_TRANSACTIONS',
     label: 'Posted inventory transactions',
     count: (companyId, itemId) => InventoryTransaction.countDocuments({
@@ -677,9 +686,9 @@ const deletionDependencyChecks = Object.freeze([
   },
 ]);
 
-export async function assessItemMasterDeletion(companyId, itemId) {
+export async function assessItemMasterDeletion(companyId, itemId, includePackingVersion = false) {
   const item = await ItemMaster.findOne({ _id: itemId, companyId })
-    .select('_id sku name status')
+    .select(includePackingVersion ? '_id sku name status +packingWriteVersion' : '_id sku name status')
     .lean();
   if (!item) throw fail('Item was not found', 404, 'ITEM_MASTER_NOT_FOUND');
 
@@ -713,7 +722,9 @@ export async function assessItemMasterDeletion(companyId, itemId) {
 }
 
 export async function deleteItemMaster(companyId, itemId, confirmation) {
-  const assessment = await assessItemMasterDeletion(companyId, itemId);
+  const assessment = await assessItemMasterDeletion(companyId, itemId, true);
+  const packingVersion = assessment.item.packingWriteVersion ?? null;
+  delete assessment.item.packingWriteVersion;
   const suppliedConfirmation = String(confirmation || '').trim().toUpperCase();
   if (suppliedConfirmation !== assessment.item.sku) {
     throw fail(
@@ -735,6 +746,7 @@ export async function deleteItemMaster(companyId, itemId, confirmation) {
     _id: assessment.item._id,
     companyId,
     status: { $ne: 'active' },
+    packingWriteVersion: packingVersion,
   });
   if (result.deletedCount !== 1) {
     throw fail(
@@ -772,15 +784,19 @@ const ITEM_LIST_VIEWS = new Map([
   ['picker', 'sku name description familyId itemClassId attributes baseUom catchUom catchMode nominalFactor trackingPolicy capabilities minimumStock status'],
 ]);
 
-export async function listItemMasters(companyId, query = {}) {
+export async function listItemMasters(companyId, query = {}, eligibilityFilter = {}) {
   const limit = Math.min(Math.max(Number(query.limit) || 25, 1), 100);
-  const filter = { companyId };
+  const filter = { ...eligibilityFilter, companyId };
   if (query.cursor) {
     if (!mongoose.isValidObjectId(query.cursor)) throw fail('Invalid cursor', 400, 'INVALID_CURSOR');
-    filter._id = { $lt: query.cursor };
+    filter._id = { ...filter._id, $lt: query.cursor };
   }
   if (query.familyId) filter.familyId = query.familyId;
   if (query.itemClassId) filter.itemClassId = query.itemClassId;
+  if (query.brandType) {
+    if (!['plain', 'branded'].includes(query.brandType)) throw fail('Invalid packing brand type', 400, 'INVALID_BRAND_TYPE');
+    filter.attributes = { $elemMatch: { code: 'brand_type', normalizedValue: query.brandType } };
+  }
   if (query.serialTracked === 'true') filter['trackingPolicy.serialTracked'] = true;
   for (const capability of [
     'inventory',

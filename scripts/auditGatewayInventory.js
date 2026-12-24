@@ -10,6 +10,7 @@ import {
   resolveGatewayItem,
   resolveGatewayWarehouseId,
 } from '../services/gatewayInventoryService.js';
+import { blanketBagForReceipt } from '../services/inventoryService.js';
 import { resolveGatewayDimensions } from '../utils/gatewayDimensions.js';
 
 dotenv.config();
@@ -28,17 +29,16 @@ try {
     Campaign.findOne({ companyId, status: 'RUNNING' }).select('_id name').lean(),
     ItemFamily.find({
       companyId,
-      code: { $in: [...Object.values(GATEWAY_PRODUCT_FAMILY), 'MODULE_STRIP', 'PLASTIC_BAG'] },
       status: 'active',
     }).select('_id code').lean(),
     ItemMaster.find({
       companyId,
       'capabilities.inventory': true,
     }).select(
-      '_id familyId sku name status attributes baseUom catchUom trackingPolicy capabilities',
-    ).lean(),
+      '_id familyId itemClassId sku name status attributes baseUom catchUom trackingPolicy capabilities',
+    ).populate({ path: 'itemClassId', select: 'code', match: { companyId } }).lean(),
     ManufacturingRecipe.find({ companyId, status: 'ACTIVE' })
-      .select('outputItemId components')
+      .select('outputItemId components basisQuantity effectiveFrom effectiveTo')
       .lean(),
     ProductionBlanketRoll.find({ companyId })
       .sort({ at: -1, _id: -1 })
@@ -48,13 +48,6 @@ try {
   ]);
   const familyCodeById = new Map(families.map(family => [String(family._id), family.code]));
   const itemById = new Map(items.map(item => [String(item._id), item]));
-  const plasticBagItems = items.filter(item => (
-    familyCodeById.get(String(item.familyId)) === 'PLASTIC_BAG'
-    && item.status === 'active'
-    && item.baseUom === 'nos'
-    && item.capabilities?.inventory === true
-    && item.capabilities?.consumable === true
-  ));
   const configuredItems = items
     .filter(item => familyCodeById.has(String(item.familyId)))
     .map(item => ({
@@ -104,28 +97,27 @@ try {
       message: resolved.message,
     });
   }
-  const blanketItemIds = new Set(
-    mappings
-      .filter(mapping => mapping.familyCode === 'BLANKET' && mapping.status === 'RESOLVED')
-      .map(mapping => String(mapping.itemId)),
-  );
-  const recipePackedBlanketIds = new Set(
-    recipes
-      .filter(recipe => blanketItemIds.has(String(recipe.outputItemId)))
-      .filter(recipe => recipe.components.some(component => {
-        const item = itemById.get(String(component.itemId));
-        return component.stage === 'PACKING'
-          && familyCodeById.get(String(item?.familyId)) === 'PLASTIC_BAG'
-          && item?.status === 'active'
-          && item?.baseUom === 'nos'
-          && item?.capabilities?.inventory === true
-          && item?.capabilities?.consumable === true;
-      }))
-      .map(recipe => String(recipe.outputItemId)),
-  );
-  const blanketPackingReady = [...blanketItemIds].every(itemId => (
-    recipePackedBlanketIds.has(itemId) || plasticBagItems.length === 1
-  ));
+  const now = new Date();
+  const activeBoms = new Map(recipes.map(recipe => [String(recipe.outputItemId), recipe]));
+  const missingBoms = [];
+  const invalidBlanketBoms = [];
+  for (const item of items) {
+    if (!item.capabilities?.manufacturable || item.status !== 'active' || item.itemClassId?.code !== 'FINISHED_GOOD') continue;
+    const recipe = activeBoms.get(String(item._id));
+    if (!recipe || recipe.effectiveFrom > now || (recipe.effectiveTo && recipe.effectiveTo < now)) missingBoms.push(item.sku);
+    if (familyCodeById.get(String(item.familyId)) !== 'BLANKET') continue;
+    const components = recipe?.components.filter(row => row.stage === 'PACKING');
+    const materials = (components || []).map(row => itemById.get(String(row.itemId))).filter(Boolean)
+      .map(material => ({ ...material, familyId: familyCodeById.has(String(material.familyId))
+        ? { code: familyCodeById.get(String(material.familyId)) } : null }));
+    try {
+      blanketBagForReceipt(recipe && { ...recipe, components, items: materials }, item.sku, now);
+    } catch (error) {
+      if (!error.statusCode) throw error;
+      invalidBlanketBoms.push({ sku: item.sku, reason: error.message });
+    }
+  }
+  const blanketPackingReady = invalidBlanketBoms.length === 0;
   console.log(JSON.stringify({
     gatewayCompanyId: companyId,
     warehouseReady: Boolean(warehouseId),
@@ -134,19 +126,13 @@ try {
     runningCampaign: campaign,
     inventoryRuntime: 'CURRENT_ONLY',
     configuredItems,
-    mandatoryPlasticBagPacking: {
-      ready: blanketPackingReady,
-      eligibleFallbackItems: plasticBagItems.map(item => ({
-        itemId: item._id,
-        sku: item.sku,
-        name: item.name,
-      })),
-      blanketItemsWithActivePackingRecipe: [...recipePackedBlanketIds],
-    },
+    finishedGoodsMissingEffectiveBom: missingBoms,
+    mandatoryPlasticBagPacking: { ready: blanketPackingReady, invalidBlanketBoms },
     recentSpecificationMappings: mappings,
     ready: Boolean(warehouseId)
       && Boolean(campaign)
       && blanketPackingReady
+      && missingBoms.length === 0
       && mappings.every(mapping => ['RESOLVED', 'NOT_APPLICABLE'].includes(mapping.status)),
   }, null, 2));
 } finally {
