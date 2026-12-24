@@ -13,6 +13,31 @@ const objectId = (value) => (
   mongoose.isValidObjectId(value) ? new mongoose.Types.ObjectId(value) : null
 );
 
+export function migrateLegacyBomPermissions() {
+  // Each role receives only the BOM actions its production grants previously allowed.
+  // Updating the version with the grants makes retries safe after an administrator revokes access.
+  const oldGrants = [
+    ['production:read', ['bom:read']],
+    ['production:create', ['bom:create', 'bom:update']],
+    ['production:update', ['bom:activate']],
+  ];
+  const permissions = { $ifNull: ['$permissions', []] };
+  const bomGrants = oldGrants.map(([key, grants]) => ({
+    $cond: [
+      { $or: [{ $in: [key, permissions] }, { $in: ['production:full', permissions] }] },
+      grants,
+      [],
+    ],
+  }));
+  return Role.updateMany({ isOwner: { $ne: true }, permissionSchemaVersion: { $exists: false } }, [
+    { $set: {
+      permissions: { $setUnion: [permissions, ...bomGrants] },
+      permissionSchemaVersion: 1,
+      __v: { $add: [{ $ifNull: ['$__v', 0] }, 1] },
+    } },
+  ]);
+}
+
 export async function syncPermissionCatalog({ count = true } = {}) {
   const desired = PERMISSION_CATALOG.map(({ key, label, description, module }) => ({
     key, label, description, module, status: 'active', system: true,

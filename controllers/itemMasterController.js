@@ -291,7 +291,7 @@ export async function listMasterItems(req, res) {
     const companyId = companyIdFromRequest(req);
     const { data, meta } = await listItemMasters(companyId, req.query);
     const includeBomStatus = req.query.view === 'catalog' && req.query.includeBomStatus === 'true'
-      && (req.user.isOwner || permissionImplies(req.user.permissions, 'production:read'));
+      && (req.user.isOwner || permissionImplies(req.user.permissions, 'bom:read'));
     return sendSuccess(res, {
       data: includeBomStatus ? await withCatalogBomStatus(companyId, data) : data,
       meta,

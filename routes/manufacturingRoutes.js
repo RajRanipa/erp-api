@@ -6,7 +6,10 @@ import {
   createChoppingBatch,
   createManufacturingOrder,
   createManufacturingRecipe,
+  deleteManufacturingRecipe,
+  getBomItemOptions,
   getManufacturingBoms,
+  getOrderBomOptions,
   getManufacturingOrder,
   getManufacturingOrders,
   getManufacturingRecipe,
@@ -24,18 +27,29 @@ import {
   updateManufacturingRecipe,
 } from '../controllers/manufacturingController.js';
 import auth, { roleAuth } from '../middleware/authMiddleware.js';
+import { permissionImplies } from '../services/accessControlService.js';
 
 const router = express.Router();
+const pickBomItems = (req, res, next) => {
+  const { isOwner, permissions } = req.user;
+  if (isOwner || permissionImplies(permissions, 'bom:create') || permissionImplies(permissions, 'bom:update')) {
+    return next();
+  }
+  return res.status(403).json({ code: 'INSUFFICIENT_PERMISSION', message: 'BOM draft editing access is required.' });
+};
 
 router.use(auth);
-router.get('/boms', roleAuth('production:read'), getManufacturingBoms);
-router.get('/recipes', roleAuth('production:read'), getManufacturingRecipes);
-router.post(['/boms', '/recipes'], roleAuth('production:create'), createManufacturingRecipe);
-router.get(['/boms/:id', '/recipes/:id'], roleAuth('production:read'), getManufacturingRecipe);
-router.patch(['/boms/:id', '/recipes/:id'], roleAuth('production:create'), updateManufacturingRecipe);
-router.patch(['/boms/:id/activate', '/recipes/:id/activate'], roleAuth('production:update'), activateManufacturingRecipe);
+router.get('/boms', roleAuth('bom:read'), getManufacturingBoms);
+router.get('/recipes', roleAuth('bom:read'), getManufacturingRecipes);
+router.post(['/boms', '/recipes'], roleAuth('bom:create'), createManufacturingRecipe);
+router.get('/boms/item-options', pickBomItems, getBomItemOptions);
+router.get(['/boms/:id', '/recipes/:id'], roleAuth('bom:read'), getManufacturingRecipe);
+router.patch(['/boms/:id', '/recipes/:id'], roleAuth('bom:update'), updateManufacturingRecipe);
+router.patch(['/boms/:id/activate', '/recipes/:id/activate'], roleAuth('bom:activate'), activateManufacturingRecipe);
+router.delete(['/boms/:id', '/recipes/:id'], roleAuth('bom:delete'), deleteManufacturingRecipe);
 router.get('/orders', roleAuth('production:read'), getManufacturingOrders);
 router.post('/orders', roleAuth('production:create'), createManufacturingOrder);
+router.get('/orders/bom-options', roleAuth('production:create'), getOrderBomOptions);
 router.get('/orders/:id', roleAuth('production:read'), getManufacturingOrder);
 router.post('/orders/:id/release', roleAuth('production:update'), releaseManufacturingOrder);
 router.post('/orders/:id/board/draw', roleAuth('production:update'), createBoardDraw);

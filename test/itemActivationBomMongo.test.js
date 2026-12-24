@@ -5,9 +5,10 @@ import ItemClass from '../models/ItemClass.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ManufacturingRecipe, { effectiveRecipeFilter } from '../models/ManufacturingRecipe.js';
+import ProductionOrder from '../models/ProductionOrder.js';
 import '../models/User.js';
 import { transitionItemMaster } from '../services/itemMasterService.js';
-import { activateRecipe, createRecipe } from '../services/manufacturingService.js';
+import { activateRecipe, createRecipe, deleteDraftRecipe, listOrderBomOptions } from '../services/manufacturingService.js';
 
 test('active finished goods can receive BOM drafts while the existing effective revision stays in use', {
   skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1',
@@ -50,6 +51,19 @@ test('active finished goods can receive BOM drafts while the existing effective 
     await activateRecipe(companyId, replacementId, null);
     assert.ok((await effectiveBom())._id.equals(replacementId));
     assert.equal((await ManufacturingRecipe.findById(firstId)).status, 'OBSOLETE');
+    await assert.rejects(deleteDraftRecipe(companyId, firstId), { code: 'RECIPE_NOT_DRAFT' });
+    await assert.rejects(deleteDraftRecipe(companyId, replacementId), { code: 'RECIPE_NOT_DRAFT' });
+    const draftId = await createRecipe(companyId, null, { ...definition, bomId: firstId });
+    const options = await listOrderBomOptions(companyId, { outputFamilyCode: 'BLANKET', status: 'DRAFT' });
+    assert.deepEqual(options.map(row => String(row._id)), [String(replacementId)]);
+    assert.equal(options[0].components, undefined);
+    assert.equal(options[0].notes, undefined);
+    const order = await ProductionOrder.collection.insertOne({ companyId, recipeId: draftId });
+    await assert.rejects(deleteDraftRecipe(companyId, draftId), { code: 'BOM_REVISION_IN_USE' });
+    await ProductionOrder.collection.deleteOne({ _id: order.insertedId });
+    await deleteDraftRecipe(companyId, draftId);
+    assert.equal(await ManufacturingRecipe.exists({ _id: draftId }), null);
+    assert.ok((await effectiveBom())._id.equals(replacementId));
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

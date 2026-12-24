@@ -42,6 +42,12 @@ export const PERMISSION_CATALOG = [
   define('items:delete', 'Delete items'),
   define('items:status:update', 'Change item status'),
 
+  define('bom:read', 'View BOMs'),
+  define('bom:create', 'Create draft BOMs'),
+  define('bom:update', 'Edit draft BOMs'),
+  define('bom:activate', 'Activate BOMs'),
+  define('bom:delete', 'Delete draft BOMs'),
+
   define('inventory:read', 'View inventory'),
   define('inventory:receipt', 'Post manual production receipts'),
   define('inventory:issue', 'Issue inventory'),

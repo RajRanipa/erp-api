@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import mongoose from 'mongoose';
 import { getInventoryStock } from '../controllers/inventoryController.js';
+import { listMasterItems } from '../controllers/itemMasterController.js';
+import { getBomItemOptions } from '../controllers/manufacturingController.js';
 import Campaign from '../models/Campaign.js';
 import Company from '../models/Company.js';
 import InventoryBalance from '../models/InventoryBalance.js';
@@ -261,6 +263,24 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       'capabilities.inventory': true, 'capabilities.consumable': true } });
     await ManufacturingRecipe.create({ companyId, outputItemId: roll, status: 'ACTIVE', outputUom: 'roll',
       basisQuantity: 1, components: [{ itemId: bag, quantity: 1, uom: 'nos', stage: 'PACKING' }] });
+    await t.test('catalog includes BOM status only for BOM readers', async () => {
+      const res = { status() { return this; }, json(payload) { return payload; } };
+      const query = { view: 'catalog', search: 'blanket', includeBomStatus: 'true' };
+      for (const permission of ['bom:read', 'production:read']) {
+        const { data } = await listMasterItems({ user: { companyId, permissions: ['items:read', permission] }, query }, res);
+        const item = data.find(row => row.sku === 'ROLL-01');
+        if (permission === 'bom:read') assert.equal(item.bomStatus, 'ACTIVE');
+        else assert.equal(Object.hasOwn(item, 'bomStatus'), false);
+      }
+    });
+    await t.test('BOM material and output pickers enforce eligible items', async () => {
+      const res = { status() { return this; }, json(payload) { return payload; } };
+      for (const [kind, expected] of [['output', roll], ['component', bag]]) {
+        const query = { kind, status: 'archived', consumable: 'false', manufacturable: 'false', view: 'catalog' };
+        const { data } = await getBomItemOptions({ user: { companyId }, query }, res);
+        assert.deepEqual(data.map(row => row._id.toString()), [expected.toString()]);
+      }
+    });
     await postReceipt(tenant, null, { itemId: bag, warehouseId, quantity: 5, unitCost: 1,
       lotNo: 'PACKAGING-STOCK', idempotencyKey: 'packaging-stock' });
 

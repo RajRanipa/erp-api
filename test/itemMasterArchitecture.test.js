@@ -20,6 +20,9 @@ test('item picker tokenizes SKUs and combines name, temperature and dimensions',
   assert.deepEqual(itemPickerSearchTokens('ORE-001 Blanket 1260 3650x610x50 1260'),
     ['ore', '001', 'blanket', '1260', '3650', '610', '50']);
   assert.deepEqual(itemPickerSearchTokens('PLAN-1X2'), ['plan', '1x2']);
+  assert.deepEqual(itemPickerSearchTokens('HD 33x38'), ['hd', '33', '38']);
+  assert.deepEqual(itemPickerSearchTokens('LD 33 × 38 in'), ['ld', '33', '38', 'in']);
+  assert.deepEqual(itemPickerSearchTokens('28.5x42.25'), ['28', '5', '42', '25']);
   assert.deepEqual(itemPickerSearchTokens(' × / '), []);
 });
 
@@ -69,6 +72,34 @@ test('all packaging families are stocked and consumed in whole numbers', () => {
       { baseUom: 'nos' },
       `${family.code} must use nos without a catch UOM`,
     );
+  }
+});
+
+test('Plastic Bag identity uses grade and inch dimensions and preserves older bag identities', () => {
+  const bag = ITEM_FAMILY_CATALOG.find(entry => entry.code === 'PLASTIC_BAG');
+  const family = {
+    ...bag,
+    itemClassId: { code: 'PACKAGING' },
+    attributeRules: bag.attributes.map(({ attributeCode, ...rule }, displayOrder) => ({
+      ...rule,
+      displayOrder,
+      attributeId: { ...ITEM_ATTRIBUTE_CATALOG.find(entry => entry.code === attributeCode), _id: id(), status: 'active' },
+    })),
+  };
+  const normalize = attributes => normalizeItemAttributes(family, attributes);
+  const legacy = attributes => normalizeItemAttributes(family, attributes, undefined, { allowLegacyPacking: true });
+  assert.equal(legacy({}).fingerprint, 'family-default');
+  assert.equal(legacy({ grade: 'HD' }).fingerprint, 'grade=hd');
+
+  const specification = { grade: 'LD', bag_width_in: '33.500', bag_length_in: 38 };
+  const item = normalize(specification);
+  assert.deepEqual(item.attributes.map(row => row.displayValue), ['LD', '33.5 in', '38 in']);
+  assert.equal(item.fingerprint, normalize({ ...specification, grade: 'ld', bag_width_in: 33.5 }).fingerprint);
+  for (const change of [{ grade: 'custom grade' }, { bag_width_in: 33.25 }, { bag_length_in: 38.0625 }]) {
+    assert.notEqual(item.fingerprint, normalize({ ...specification, ...change }).fingerprint);
+  }
+  for (const change of [{ bag_width_in: 0 }, { bag_length_in: -2 }]) {
+    assert.throws(() => normalize({ ...specification, ...change }), { code: 'INVALID_PACKAGING_SKU_SPEC' });
   }
 });
 

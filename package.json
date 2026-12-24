@@ -16,6 +16,7 @@
     "reset:testing-data": "node scripts/resetTestingData.js",
     "import:items": "node scripts/importItemMaster.js",
     "export:items": "node scripts/exportItemMaster.js",
+    "migrate:packaging-skus": "node scripts/migratePackagingSkus.js",
     "serials:backfill": "node scripts/importSerialBackfill.js",
     "audit:party-module": "node scripts/migratePartyModule.js",
     "migrate:party-module": "node scripts/migratePartyModule.js --apply",

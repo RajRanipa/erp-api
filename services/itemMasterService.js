@@ -19,6 +19,7 @@ import {
   buildFinishedGoodsSku, finishedGoodsSpecWidths, finishedGoodsTemperature,
   usesFinishedGoodsSku, validateFinishedGoodsSkuNumber,
 } from './finishedGoodsSku.js';
+import { buildPackagingSku, isPackagingDimension, isPackagingSkuField, packagingDimensionValue, usesPackagingSku } from './packagingSku.js';
 
 const EDITABLE_STATUSES = new Set(['draft', 'returned']);
 const DIMENSION_CODES = new Set(['length', 'width', 'thickness']);
@@ -92,7 +93,10 @@ const valueFromInput = (values, code) => {
 
 const isDimensionDefinition = definition => definition.dataType === 'number' && DIMENSION_CODES.has(definition.code);
 
-function attributeValidation(definition) {
+function attributeValidation(definition, family) {
+  if (usesPackagingSku(family) && isPackagingDimension(family.code, definition.code)) {
+    return { ...definition.validation, min: family.code === 'BOX' ? 0 : definition.validation?.min, precision: null };
+  }
   if (!isDimensionDefinition(definition)) return definition.validation;
   const validation = definition.validation || {};
   return { ...validation, min: Math.max(1, Math.ceil(validation.min ?? 1)), precision: 0 };
@@ -256,10 +260,11 @@ async function loadFamily(companyId, familyId) {
   return family;
 }
 
-export function normalizeItemAttributes(family, suppliedValues = {}, savedDimensions = new Map()) {
+export function normalizeItemAttributes(family, suppliedValues = {}, savedDimensions = new Map(), { allowLegacyPacking = false } = {}) {
   const attributes = [];
   const identity = [];
   const structuredSku = usesFinishedGoodsSku(family);
+  const packagingSku = usesPackagingSku(family);
   if (structuredSku) {
     const configured = new Set(family.attributeRules?.map(rule => rule.attributeId?.code));
     for (const field of Object.keys(finishedGoodsSpecWidths)) {
@@ -281,7 +286,14 @@ export function normalizeItemAttributes(family, suppliedValues = {}, savedDimens
     const rawValue = valueFromInput(suppliedValues, definition.code) ?? rule.defaultValue;
     const specified = rawValue !== null && rawValue !== undefined && rawValue !== '';
     let typed;
-    if (specified && isDimensionDefinition(definition)) {
+    const savedWovenMillimetres = allowLegacyPacking && family.code === 'WOVEN_BAG' && ['width', 'length'].includes(definition.code);
+    if (specified && packagingSku && (isPackagingDimension(family.code, definition.code) || savedWovenMillimetres)) {
+      const canonical = packagingDimensionValue(definition.code, rawValue);
+      const validation = savedWovenMillimetres ? { ...definition.validation, precision: null } : attributeValidation(definition, family);
+      typed = normalizeTypedValue({ ...definition, validation }, canonical);
+      typed.normalizedValue = canonical;
+      typed.displayValue = `${canonical} ${definition.unit}`;
+    } else if (specified && isDimensionDefinition(definition)) {
       typed = normalizeDimension(definition, rawValue, structuredSku, savedDimensions.get(definition.code));
     } else if (structuredSku && specified && definition.code === 'classification_temperature' && definition.dataType === 'select') {
       const temperature = String(finishedGoodsTemperature(rawValue));
@@ -293,7 +305,7 @@ export function normalizeItemAttributes(family, suppliedValues = {}, savedDimens
       typed = normalizeTypedValue(definition, rawValue);
     }
     if (!typed) {
-      if (rule.required) {
+      if (rule.required && !(allowLegacyPacking && packagingSku && isPackagingSkuField(family.code, definition.code))) {
         throw fail(`${definition.label} is required`, 400, 'REQUIRED_ATTRIBUTE_MISSING', {
           field: definition.code,
         });
@@ -323,9 +335,13 @@ const generatedSku = (family, fingerprint) => {
   return `${normalizeMasterCode(family.skuPrefix || family.code)}-${digest}`;
 };
 
-function itemIdentityFields(family, { sku, name, attributes, fingerprint }) {
-  const searchValues = [sku, name, family.name,
+export function itemSearchFields(sku, name, familyName, attributes) {
+  const searchValues = [sku, name, familyName,
     ...attributes.flatMap(attribute => [attribute.displayValue, attribute.normalizedValue])];
+  return { searchText: searchValues.join(' ').toLowerCase(), searchTokens: searchPrefixes(searchValues) };
+}
+
+function itemIdentityFields(family, { sku, name, attributes, fingerprint }) {
   return {
     familyId: family._id,
     itemClassId: family.itemClassId._id,
@@ -333,8 +349,7 @@ function itemIdentityFields(family, { sku, name, attributes, fingerprint }) {
     name,
     attributes,
     attributeFingerprint: fingerprint,
-    searchText: searchValues.join(' ').toLowerCase(),
-    searchTokens: searchPrefixes(searchValues),
+    ...itemSearchFields(sku, name, family.name, attributes),
     baseUom: family.uomPolicy.baseUom,
     catchUom: family.uomPolicy.catchUom || null,
     catchMode: family.uomPolicy.catchMode || 'NONE',
@@ -345,7 +360,8 @@ function itemIdentityFields(family, { sku, name, attributes, fingerprint }) {
 }
 
 function itemSku(family, attributes, fingerprint, suppliedSku, existingItem = null) {
-  if (!usesFinishedGoodsSku(family)) {
+  const packaging = usesPackagingSku(family);
+  if (!packaging && !usesFinishedGoodsSku(family)) {
     return existingItem && (suppliedSku === undefined || suppliedSku === existingItem.sku) ? existingItem.sku
       : normalizeMasterCode(suppliedSku) || (existingItem ? '' : generatedSku(family, fingerprint));
   }
@@ -355,9 +371,10 @@ function itemSku(family, attributes, fingerprint, suppliedSku, existingItem = nu
   if (unchangedIdentity && (suppliedSku === undefined || suppliedSku === existingItem.sku)) return existingItem.sku;
 
   const specs = Object.fromEntries(attributes.map(attribute => [attribute.code, attribute.normalizedValue]));
-  const sku = buildFinishedGoodsSku(family.code, specs);
+  const sku = packaging ? buildPackagingSku(family.code, specs) : buildFinishedGoodsSku(family.code, specs);
   if (suppliedSku && suppliedSku !== existingItem?.sku && normalizeMasterCode(suppliedSku) !== sku) {
-    throw fail(`The finished-good SKU for these specifications is ${sku}`, 400, 'FINISHED_GOOD_SKU_MISMATCH', { sku });
+    throw fail(`The ${packaging ? 'packaging' : 'finished-good'} SKU for these specifications is ${sku}`, 400,
+      packaging ? 'PACKAGING_SKU_MISMATCH' : 'FINISHED_GOOD_SKU_MISMATCH', { sku });
   }
   return sku;
 }
@@ -394,7 +411,7 @@ function formSchemaFromSetup({ familiesById, attributesById }, familyId) {
     capabilities: family.capabilities,
     uomPolicy: family.uomPolicy,
     trackingPolicy: family.trackingPolicy,
-    structuredSku: usesFinishedGoodsSku(family),
+    structuredSku: usesFinishedGoodsSku(family) || usesPackagingSku(family),
     attributes: [...(family.attributeRules || [])]
       .sort((left, right) => left.displayOrder - right.displayOrder)
       .map(rule => {
@@ -409,20 +426,20 @@ function formSchemaFromSetup({ familiesById, attributesById }, familyId) {
         return {
           id: definition._id,
           code: definition.code,
-          label: definition.label,
+          label: family.code === 'BOX' && definition.code === 'thickness' ? 'Height / Thickness' : definition.label,
           description: definition.description,
           dataType: definition.dataType,
           unit: definition.unit,
           referenceModel: definition.referenceModel,
           referenceFamilyCode: definition.referenceFamilyCode,
           allowedValues: definition.allowedValues,
-          validation: attributeValidation(definition),
+          validation: attributeValidation(definition, family),
           required: rule.required,
           identity: rule.identity,
           searchable: rule.searchable,
           defaultValue: rule.defaultValue,
         };
-      }),
+      }).filter(attribute => family.code !== 'WOVEN_BAG' || !['width', 'length'].includes(attribute.code)),
   };
 }
 
@@ -434,7 +451,7 @@ export async function familyFormSchema(companyId, familyId) {
 }
 
 export function prepareItemMasterPayload(companyId, actorId, family, input = {}, { preserveLegacySku = false } = {}) {
-  const { attributes, fingerprint } = normalizeItemAttributes(family, input.attributes);
+  const { attributes, fingerprint } = normalizeItemAttributes(family, input.attributes, undefined, { allowLegacyPacking: preserveLegacySku });
   const legacySku = preserveLegacySku && !usesFinishedGoodsSku(family) ? String(input.sku || '') : null;
   if (legacySku !== null && !/^[A-Z0-9][A-Z0-9_-]{0,99}$/.test(legacySku)) {
     throw fail('The saved legacy SKU is invalid', 400, 'INVALID_LEGACY_SKU');
@@ -464,7 +481,7 @@ export async function createItemMaster(companyId, actorId, input = {}) {
     return populatedItemQuery(ItemMaster.findById(created._id));
   } catch (error) {
     if (error?.code === 11000) {
-      if (usesFinishedGoodsSku(family) && error.keyPattern?.sku) {
+      if ((usesFinishedGoodsSku(family) || usesPackagingSku(family)) && error.keyPattern?.sku) {
         throw fail(`SKU ${payload.sku} already belongs to an Item. The format cannot distinguish two Items with the same encoded specifications.`,
           409, 'DUPLICATE_ITEM_MASTER', { sku: payload.sku });
       }
@@ -507,7 +524,19 @@ export async function updateItemMaster(companyId, itemId, actorId, input = {}) {
     ? new Map(item.attributes.filter(attribute => DIMENSION_CODES.has(attribute.code))
       .map(attribute => [attribute.code, attribute]))
     : undefined;
-  const { attributes, fingerprint } = normalizeItemAttributes(family, suppliedAttributes, savedDimensions);
+  const samePackagingFamily = usesPackagingSku(family) && String(family._id) === String(item.familyId);
+  // Old woven bags stored length and width in mm. Keep those on unrelated edits, until an inch size is supplied.
+  let values = suppliedAttributes;
+  if (samePackagingFamily && family.code === 'WOVEN_BAG'
+    && !valueFromInput(values, 'bag_width_in') && !valueFromInput(values, 'bag_length_in')) {
+    const legacy = item.attributes.filter(row => row.code === 'width' || row.code === 'length');
+    if (legacy.length) {
+      values = Array.isArray(values) ? [...values, ...legacy] : {
+        ...Object.fromEntries(legacy.map(row => [row.code, row.normalizedValue])), ...values,
+      };
+    }
+  }
+  const { attributes, fingerprint } = normalizeItemAttributes(family, values, savedDimensions, { allowLegacyPacking: samePackagingFamily });
   const name = input.name === undefined ? item.name : formatDisplayName(normalizeWhitespace(input.name));
   if (!name) throw fail('Item name is required', 400, 'ITEM_NAME_REQUIRED');
   const sku = itemSku(family, attributes, fingerprint, input.sku, item);
@@ -536,7 +565,7 @@ export async function updateItemMaster(companyId, itemId, actorId, input = {}) {
     return populatedItemQuery(ItemMaster.findById(item._id));
   } catch (error) {
     if (error?.code === 11000) {
-      if (usesFinishedGoodsSku(family) && error.keyPattern?.sku) {
+      if ((usesFinishedGoodsSku(family) || usesPackagingSku(family)) && error.keyPattern?.sku) {
         throw fail(`SKU ${sku} already belongs to another Item. The format cannot distinguish two Items with the same encoded specifications.`,
           409, 'DUPLICATE_ITEM_MASTER', { sku });
       }
@@ -759,7 +788,12 @@ export async function deleteItemMaster(companyId, itemId, confirmation) {
 }
 
 export function itemPickerSearchTokens(search) {
-  return [...new Set(normalizeTextValue(search).replace(/\b(\d+)\s*x\s*(\d+)\s*x\s*(\d+)\b/g, '$1 $2 $3')
+  // Split standalone dimensions while preserving SKU segments such as PLAN-1X2.
+  const text = normalizeTextValue(search).replace(
+    /(?<![\w.-])\d+(?:\.\d+)?(?:\s*[x×]\s*\d+(?:\.\d+)?){1,2}(?![\w-])/g,
+    size => size.replace(/[x×]/g, ' '),
+  );
+  return [...new Set(text
     .split(/[^a-z0-9°]+/)
     .filter(Boolean).map(token => token.slice(0, 24)))].slice(0, 10);
 }

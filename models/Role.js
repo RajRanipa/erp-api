@@ -20,6 +20,7 @@ const RoleSchema = new Schema(
     name: { type: String, required: true, trim: true, maxlength: 80 },
     description: { type: String, trim: true, maxlength: 300, default: '' },
     permissions: { type: [String], default: [] },
+    permissionSchemaVersion: { type: Number, default: 1, select: false },
     rank: { type: Number, min: 1, max: 100, default: 20 },
     isSystem: { type: Boolean, default: false },
     isOwner: { type: Boolean, default: false },

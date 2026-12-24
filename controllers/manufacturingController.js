@@ -4,11 +4,13 @@ import {
   advanceBoardLot,
   createProductionOrder,
   createRecipe,
+  deleteDraftRecipe,
   drawBoard,
   getProductionOrder,
   getRecipe,
   inspectBoardLot,
   listBomGroups,
+  listOrderBomOptions,
   listProductionOrders,
   listRecipes,
   packBoardLot,
@@ -17,6 +19,7 @@ import {
   updateRecipe,
 } from '../services/manufacturingService.js';
 import { sendCreated, sendSuccess } from '../utils/apiResponse.js';
+import { listItemMasters } from '../services/itemMasterService.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
 import { findMixingMaterialItems, listMixingWarehouses } from '../services/campaignOperationsService.js';
 import {
@@ -50,6 +53,10 @@ const execute = handler => async (req, res) => {
 };
 
 const legacyBomResponse = req => ({ legacy: req.path.toLowerCase().startsWith('/recipes') });
+const bomIdFromRequest = req => {
+  if (!mongoose.isObjectIdOrHexString(req.params.id)) throw fail('Invalid BOM revision ID', 400, 'INVALID_BOM_ID');
+  return req.params.id;
+};
 
 export const createManufacturingRecipe = execute(async (req, res) => {
   const companyId = companyIdFromRequest(req);
@@ -62,7 +69,7 @@ export const createManufacturingRecipe = execute(async (req, res) => {
 
 export const activateManufacturingRecipe = execute(async (req, res) => {
   const companyId = companyIdFromRequest(req);
-  const id = await activateRecipe(companyId, req.params.id, actorIdFromRequest(req));
+  const id = await activateRecipe(companyId, bomIdFromRequest(req), actorIdFromRequest(req));
   return sendSuccess(res, {
     data: await getRecipe(companyId, id, legacyBomResponse(req)),
     message: 'BOM activated',
@@ -71,16 +78,21 @@ export const activateManufacturingRecipe = execute(async (req, res) => {
 
 export const updateManufacturingRecipe = execute(async (req, res) => {
   const companyId = companyIdFromRequest(req);
-  const id = await updateRecipe(companyId, req.params.id, actorIdFromRequest(req), req.body);
+  const id = await updateRecipe(companyId, bomIdFromRequest(req), actorIdFromRequest(req), req.body);
   return sendSuccess(res, {
     data: await getRecipe(companyId, id, legacyBomResponse(req)),
     message: 'BOM draft updated',
   });
 });
 
+export const deleteManufacturingRecipe = execute(async (req, res) => {
+  await deleteDraftRecipe(companyIdFromRequest(req), bomIdFromRequest(req));
+  return sendSuccess(res, { message: 'Draft BOM deleted' });
+});
+
 export const getManufacturingRecipe = execute(async (req, res) =>
   sendSuccess(res, {
-    data: await getRecipe(companyIdFromRequest(req), req.params.id, legacyBomResponse(req)),
+    data: await getRecipe(companyIdFromRequest(req), bomIdFromRequest(req), legacyBomResponse(req)),
   }));
 
 export const getManufacturingBoms = execute(async (req, res) =>
@@ -88,6 +100,21 @@ export const getManufacturingBoms = execute(async (req, res) =>
 
 export const getManufacturingRecipes = execute(async (req, res) =>
   sendSuccess(res, { data: await listRecipes(companyIdFromRequest(req), req.query, { legacy: true }) }));
+
+export const getBomItemOptions = execute(async (req, res) => {
+  const { kind, search, limit, cursor } = req.query;
+  if (kind !== 'output' && kind !== 'component') throw fail('Select an output or component item picker.', 400, 'INVALID_BOM_PICKER');
+  const filters = kind === 'output'
+    ? { manufacturable: 'true', status: 'approved,active,blocked' }
+    : { consumable: 'true', status: 'active' };
+  const { data, meta } = await listItemMasters(companyIdFromRequest(req), {
+    ...filters, search, searchMode: 'picker', view: 'picker', limit, cursor,
+  });
+  return sendSuccess(res, { data, meta });
+});
+
+export const getOrderBomOptions = execute(async (req, res) =>
+  sendSuccess(res, { data: await listOrderBomOptions(companyIdFromRequest(req), req.query) }));
 
 export const createManufacturingOrder = execute(async (req, res) =>
   sendCreated(res, {

@@ -46,5 +46,5 @@ test('the Item Master payload generates the code and stores the exact temperatur
   const packaging = { ...family, code: 'PLASTIC_BAG', skuPrefix: 'PACK-PB', itemClassId: { _id: id(), code: 'PACKAGING' }, attributeRules: [] };
   const preserved = prepareItemMasterPayload(id(), null, packaging, { name: 'Bag', sku: 'PACK_PB-LEGACY' }, { preserveLegacySku: true });
   assert.equal(preserved.sku, 'PACK_PB-LEGACY');
-  assert.match(prepareItemMasterPayload(id(), null, packaging, { name: 'Bag' }).sku, /^PACK_PB-[A-F0-9]{10}$/);
+  assert.throws(() => prepareItemMasterPayload(id(), null, packaging, { name: 'Bag' }), { code: 'INVALID_PACKAGING_SKU_SPEC' });
 });

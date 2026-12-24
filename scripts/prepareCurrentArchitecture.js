@@ -23,6 +23,7 @@ import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import ProductionOrder from '../models/ProductionOrder.js';
 import SalesVoucher from '../models/SalesVoucher.js';
+import { prepareItemMasterPayload } from '../services/itemMasterService.js';
 
 dotenv.config();
 
@@ -291,6 +292,38 @@ async function removeObsoleteIndexes(db, collectionNames, result) {
   }
 }
 
+// OCFL confirmed the specifications of this existing stock item. Its ID is environment-specific.
+async function migrateOcflPlasticBag() {
+  const companyId = '6909ab791eb1036890994ff4';
+  const legacySku = 'ITEM_PLA_001';
+  const item = await ItemMaster.findOne({ companyId, sku: legacySku })
+    .select('sku name familyId itemClassId attributes __v').lean();
+  if (!item) return { updated: 0 };
+
+  const family = await ItemFamily.findOne({ _id: item.familyId, companyId, code: 'PLASTIC_BAG' })
+    .populate('itemClassId').populate('attributeRules.attributeId').lean();
+  if (family?.itemClassId?.code !== 'PACKAGING' || !item.itemClassId.equals(family.itemClassId._id)) {
+    throw new Error(`${legacySku} must belong to the Plastic Bag packaging family before migration.`);
+  }
+  const { sku, attributes, attributeFingerprint, searchText, searchTokens } = prepareItemMasterPayload(
+    companyId, null, family, { name: item.name, attributes: { grade: 'HD', bag_width_in: 33, bag_length_in: 48 } },
+  );
+  for (const saved of item.attributes || []) {
+    const expected = attributes.find(attribute => attribute.code === saved.code);
+    if (!expected || expected.normalizedValue !== saved.normalizedValue || (expected.unit ?? null) !== (saved.unit ?? null)) {
+      throw new Error(`Review ${legacySku}: its saved ${saved.code} conflicts with HD 33 × 48 in.`);
+    }
+  }
+
+  const result = await ItemMaster.updateOne({ _id: item._id, companyId, sku: legacySku, __v: item.__v ?? null }, {
+    $set: { sku, attributes, attributeFingerprint, searchText, searchTokens }, $inc: { __v: 1 },
+  }, { runValidators: true });
+  if (!result.matchedCount && !await ItemMaster.exists({ _id: item._id, companyId, sku, attributeFingerprint })) {
+    throw new Error(`${legacySku} changed during deployment. Retry the migration with the current item.`);
+  }
+  return { updated: result.modifiedCount, oldSku: legacySku, sku, itemId: item._id };
+}
+
 await mongoose.connect(mongoUri, { autoIndex: false });
 
 try {
@@ -398,6 +431,7 @@ try {
       await model.syncIndexes();
       result.indexesSynchronized.push(model.collection.collectionName);
     }
+    result.ocflPlasticBag = await migrateOcflPlasticBag();
   }
 
   console.log(JSON.stringify(result, null, 2));

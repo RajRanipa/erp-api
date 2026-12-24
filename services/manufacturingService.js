@@ -260,7 +260,6 @@ async function withCurrentBomDraft(companyId, recipeId, write) {
       throw fail('Only the current draft BOM revision can be changed', 409, 'RECIPE_NOT_DRAFT');
     }
     await write(draft, output, session);
-    await draft.save({ session });
     return draft._id;
   });
 }
@@ -272,6 +271,7 @@ export async function updateRecipe(companyId, recipeId, actorId, input = {}) {
     }
     const fields = await bomDraftFields(companyId, output, input, session, draft.toObject());
     draft.set({ ...fields, updatedBy: actorId });
+    await draft.save({ session });
   });
 }
 
@@ -290,6 +290,16 @@ export async function activateRecipe(companyId, recipeId, actorId) {
     );
     draft.status = 'ACTIVE';
     draft.updatedBy = actorId;
+    await draft.save({ session });
+  });
+}
+
+export async function deleteDraftRecipe(companyId, recipeId) {
+  return withCurrentBomDraft(companyId, recipeId, async (draft, output, session) => {
+    if (await ProductionOrder.exists({ companyId, recipeId: draft._id }).session(session)) {
+      throw fail('A production order uses this BOM revision.', 409, 'BOM_REVISION_IN_USE');
+    }
+    await draft.deleteOne({ session });
   });
 }
 
@@ -322,20 +332,33 @@ async function outputFamilies(companyId, items) {
   return new Map(families.map(family => [String(family._id), family]));
 }
 
-export async function listRecipes(companyId, query = {}, { legacy = false } = {}) {
+export async function listRecipes(companyId, query = {}, { legacy = false, orderOptions = false } = {}) {
   const filter = await recipeFilter(companyId, query);
   if (!filter) return [];
-  const recipesQuery = withBomComponents(ManufacturingRecipe.find(filter))
-    .populate('outputItemId', bomItemFields)
-    .sort({ updatedAt: -1 })
-    .limit(200);
-  if (!legacy) recipesQuery.select('-code -name');
+  const recipesQuery = ManufacturingRecipe.find(filter).populate('outputItemId', bomItemFields)
+    .sort({ updatedAt: -1 }).limit(200);
+  if (orderOptions) {
+    recipesQuery.select('outputItemId revision');
+  } else {
+    withBomComponents(recipesQuery);
+    if (!legacy) recipesQuery.select('-code -name');
+  }
   const recipes = await recipesQuery.lean();
   const families = await outputFamilies(companyId, recipes.map(row => row.outputItemId));
   return recipes.map(recipe => {
     const family = families.get(String(recipe.outputItemId?.familyId));
     return { ...recipe, outputFamilyCode: family?.code ?? null, outputFamilyName: family?.name ?? null };
   });
+}
+
+export function listOrderBomOptions(companyId, { outputFamilyCode, outputItemId } = {}) {
+  if (typeof outputFamilyCode !== 'string' || !outputFamilyCode.trim()) {
+    throw fail('Choose an output family for the production order.', 400, 'OUTPUT_FAMILY_REQUIRED');
+  }
+  if (outputItemId != null && !mongoose.isObjectIdOrHexString(outputItemId)) {
+    throw fail('Select a valid output item for the production order.', 400, 'INVALID_OUTPUT_ITEM');
+  }
+  return listRecipes(companyId, { status: 'ACTIVE', outputFamilyCode, outputItemId }, { orderOptions: true });
 }
 
 export async function getRecipe(companyId, recipeId, { legacy = false } = {}) {
