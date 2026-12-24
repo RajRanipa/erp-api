@@ -14,7 +14,7 @@ import { AppError } from '../utils/errorHandler.js';
 import { resolveGatewayDimensions } from '../utils/gatewayDimensions.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
 import { gatewayFailureResult, gatewayRecoveryFields } from './gatewayRecoveryPolicy.js';
-import { gatewayPackingSelection } from './itemPackingOptionService.js';
+import { gatewayHmiPackingSelection, gatewayPackingSelection } from './itemPackingOptionService.js';
 
 export { GATEWAY_SIZE_CODE_MAP } from '../utils/gatewayDimensions.js';
 
@@ -439,7 +439,10 @@ export async function postGatewayInventory(input, resolution) {
   const receiptItemId = result.transaction.entries.find(entry => entry.direction === 'IN')?.itemId;
   let selection = input.packingSelection;
   if (selection?.status === 'PENDING') {
-    selection = await gatewayPackingSelection(input.companyId, receiptItemId, input.packingChoiceCode, input.unitsPerPack);
+    selection = input.packingTypeCode != null
+      ? await gatewayHmiPackingSelection(input.companyId, receiptItemId, input.packingTypeCode, input.unitsPerPack,
+        result.transaction.entries.filter(entry => entry.direction === 'OUT').map(entry => entry.itemId))
+      : await gatewayPackingSelection(input.companyId, receiptItemId, input.packingChoiceCode, input.unitsPerPack);
     const saved = await ProductionBlanketRoll.updateOne({
       companyId: input.companyId, _id: input.productionId, 'packingSelection.status': 'PENDING',
     }, { $set: { packingSelection: selection } });
@@ -475,7 +478,8 @@ export async function postGatewayInventory(input, resolution) {
     duplicate: result.duplicate,
     packingGroupStatus,
     packingGroupError,
-    unmatchedPackingChoice: Boolean(shouldAutoPack && result.transaction.recipeId && unmatchedChoice),
+    unmatchedPackingChoice: Boolean(shouldAutoPack && result.transaction.recipeId
+      && (unmatchedChoice || packingGroupStatus === 'REVIEW_REQUIRED')),
     basePackingNeedsReview: result.transaction.basePackingNeedsReview,
     message: null,
   };
@@ -562,6 +566,7 @@ export async function postAndLinkGatewayInventory({ document, warehouseId, lease
         sizeCode: document.sizeCode,
         dimensions: document.dimensions,
         packingChoiceCode: document.packingChoiceCode,
+        packingTypeCode: document.packingTypeCode,
         unitsPerPack: document.unitsPerPack,
         packingSelection: document.packingSelection,
         packingGroupId: document.packingGroupId,

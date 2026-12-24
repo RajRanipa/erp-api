@@ -15,6 +15,7 @@ export async function gatewayPackingOptions(req, res) {
     const available = options.filter(option => option.active && option.materialAvailable);
     return sendSuccess(res, { data: { sku: item.sku, baseUom: item.baseUom, options: available.map(option => ({
       packingOptionId: option._id, revision: option.revision, choiceCode: option.choiceCode,
+      hmiPackingType: option.hmiSelectable ? option.hmiPackingType : null,
       label: option.label, unitsPerPack: option.unitsPerPack, outerSku: option.outerItemId?.sku ?? null,
       packingSku: option.packingItemId?.sku ?? option.outerItemId?.sku ?? null, baseOnly: option.baseOnly,
     })) } });

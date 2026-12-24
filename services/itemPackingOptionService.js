@@ -16,6 +16,14 @@ const legacyChoices = new Map([
   [31, { label: 'Plain woven bag', family: 'WOVEN_BAG', brand: 'plain' }],
   [32, { label: 'Branded woven bag', family: 'WOVEN_BAG', brand: 'branded' }],
 ]);
+// Values displayed by TL_Packing_Type on the weighing HMI. Type 1 means
+// the single roll already has its BOM packing and needs no outer option.
+const hmiPackingTypes = [
+  { value: 2, label: 'Woven Bag – Branded', family: 'WOVEN_BAG', brand: 'branded' },
+  { value: 3, label: 'Woven Bag – Plain', family: 'WOVEN_BAG', brand: 'plain' },
+  { value: 4, label: 'Box – Branded', family: 'BOX', brand: 'branded' },
+  { value: 5, label: 'Box – Plain', family: 'BOX', brand: 'plain' },
+];
 const materialFields = 'sku name familyId itemClassId status capabilities baseUom attributes';
 const fail = (message, code, statusCode = 400) => new AppError(message, { statusCode, code });
 const stale = () => fail('The packing option changed. Reload the item and review its current revision.', 'PACKING_OPTION_STALE', 409);
@@ -73,6 +81,11 @@ function activePackagingItem(material) {
   return material?.status === 'active' && material.itemClassId?.code === 'PACKAGING' && Boolean(material.familyId);
 }
 
+function matchesHmiMaterial(type, material) {
+  const brand = material?.attributes?.find(attribute => attribute.code === 'brand_type')?.normalizedValue;
+  return stockMaterial(material) && material.familyId?.code === type.family && brand === type.brand;
+}
+
 function present(option, material) {
   const baseOnly = isBase(option);
   const inheritsBomBag = baseOnly && !selectedMaterial(option);
@@ -81,7 +94,7 @@ function present(option, material) {
   const label = material?.name ? [material.name, material.sku].filter(Boolean).join(' · ')
     : inheritsBomBag ? legacyChoices.get(10).label : legacy?.label || 'Unavailable packaging item';
   const { history, ...fields } = option;
-  return { ...fields, baseOnly, label,
+  return { ...fields, hmiPackingType: option.hmiPackingType ?? null, baseOnly, label,
     packingItemId: material || null, outerItemId: baseOnly ? null : material || null,
     materialFamily: material?.familyId?.code || legacy?.family || null,
     brandType: material?.attributes?.find(attribute => attribute.code === 'brand_type')?.normalizedValue || null,
@@ -133,6 +146,25 @@ export async function gatewayPackingSelection(companyId, itemId, choiceCode, uni
   return { status: 'REVIEW_REQUIRED', itemId };
 }
 
+export async function gatewayHmiPackingSelection(companyId, itemId, hmiPackingType, unitsPerPack, issuedItemIds) {
+  if (hmiPackingType === 1 && unitsPerPack === 1) {
+    return { status: 'MATCHED', itemId, hmiPackingType, baseOnly: true };
+  }
+  const review = { status: 'REVIEW_REQUIRED', itemId };
+  const type = hmiPackingTypes.find(entry => entry.value === hmiPackingType);
+  if (!type || !Number.isInteger(unitsPerPack) || unitsPerPack < 1 || unitsPerPack > 32767) return review;
+  const rows = await ItemPackingOption.find({ companyId, itemId, hmiPackingType, unitsPerPack, active: true }).limit(2).lean();
+  if (rows.length !== 1 || isBase(rows[0])) return review;
+  const [option] = await withMaterials(companyId, rows);
+  if (!matchesHmiMaterial(type, option.packingItemId)) return review;
+  const materialId = idOf(option.packingItemId);
+  // A retry can follow a BOM revision. Prefer the original receipt's issues.
+  const baseMaterials = issuedItemIds ?? await bomMaterialIds(companyId, itemId);
+  if (baseMaterials.some(id => sameId(id, materialId))) return review;
+  return { status: 'MATCHED', itemId, hmiPackingType, choiceCode: option.choiceCode, packingOptionId: option._id,
+    revision: option.revision, packingItemId: materialId, baseOnly: false };
+}
+
 export function approvedPackingKey(optionId, revision) {
   return `OPT-${optionId}-${revision}`.toUpperCase();
 }
@@ -153,12 +185,15 @@ export function dispatchPackingFilter(line) {
 export async function listPackingOptions(companyId, itemId) {
   await packingOutput(companyId, itemId);
   const rows = await ItemPackingOption.find({ companyId, itemId }).sort({ choiceCode: 1, unitsPerPack: 1 }).lean();
-  if (!rows.length) return { options: [] };
+  if (!rows.length) return { options: [], hmiPackingTypes };
   const [options, components] = await Promise.all([withMaterials(companyId, rows), bomMaterialIds(companyId, itemId)]);
   const used = new Set(components.map(String));
-  return { options: options.map(option => ({ ...option,
-    selectable: option.selectable && !used.has(String(idOf(option.packingItemId))),
-  })) };
+  return { hmiPackingTypes, options: options.map(option => {
+    const selectable = option.selectable && !used.has(String(idOf(option.packingItemId)));
+    const type = hmiPackingTypes.find(entry => entry.value === option.hmiPackingType);
+    return { ...option, selectable,
+      hmiSelectable: Boolean(option.active && selectable && type && matchesHmiMaterial(type, option.packingItemId)) };
+  }) };
 }
 
 export async function listPackingMaterials(companyId, itemId, { search, limit, cursor } = {}) {
@@ -183,8 +218,19 @@ function newChoiceCode(rows, packingItemId, unitsPerPack) {
   return rows.reduce((max, row) => Math.max(max, row.choiceCode), 99) + 1;
 }
 
+function readHmiPackingType(value, unitsPerPack) {
+  if (value === null) return null;
+  const code = integer(value, 1, 'HMI packing type');
+  if (!hmiPackingTypes.some(type => type.value === code)) {
+    throw fail('Select an outer packing type from the HMI list.', 'INVALID_PACKING_OPTION');
+  }
+  if (unitsPerPack > 32767) throw fail('HMI pack capacity must fit a PLC INT (1–32767).', 'INVALID_PACKING_OPTION');
+  return code;
+}
+
 export async function savePackingOption(companyId, actorId, itemId, input = {}) {
   const unitsPerPack = integer(input.unitsPerPack, 1, 'Units per pack');
+  const requestedHmiType = input.hmiPackingType === undefined ? undefined : readHmiPackingType(input.hmiPackingType, unitsPerPack);
   const revision = integer(input.expectedRevision, 0, 'Expected revision');
   const { active } = input;
   if (typeof active !== 'boolean') throw fail('Active must be true or false', 'INVALID_PACKING_OPTION');
@@ -206,6 +252,7 @@ export async function savePackingOption(companyId, actorId, itemId, input = {}) 
     }
     const materialId = legacyCode ? input.outerItemId || null : input.packingItemId || selectedMaterial(current);
     const material = materialId ? await itemQuery(companyId, materialId, session, true) : null;
+    const hmiPackingType = requestedHmiType === undefined ? current?.hmiPackingType ?? null : requestedHmiType;
     // New choices are additional packaging. Retiring a historical base option preserves its meaning.
     const baseOnly = !active && current && isBase(current);
     const inBom = materialId && (await bomMaterialIds(companyId, itemId, session)).some(id => sameId(id, materialId));
@@ -229,6 +276,17 @@ export async function savePackingOption(companyId, actorId, itemId, input = {}) 
       }
       if (inBom) throw fail('This packaging item is already included in the product BOM.',
         'PACKING_MATERIAL_IN_BOM', 409);
+      if (hmiPackingType !== null) {
+        const type = hmiPackingTypes.find(entry => entry.value === hmiPackingType);
+        if (!type || !matchesHmiMaterial(type, material)) {
+          throw fail('Select an active packaging SKU matching the HMI family and branding, stocked and consumed in nos.',
+            'PACKING_MATERIAL_MISMATCH', 409);
+        }
+        if (sameCapacity.some(row => row.active && row.hmiPackingType === hmiPackingType && !sameId(row._id, current?._id))) {
+          throw fail('This product already has an active option with the same HMI packing type and capacity.',
+            'HMI_PACKING_OPTION_DUPLICATE', 409);
+        }
+      }
     } else if (!current || !sameId(materialId, selectedMaterial(current))) {
       throw fail('Disable an existing option with its current packaging item', 'INVALID_PACKING_OPTION');
     }
@@ -241,17 +299,18 @@ export async function savePackingOption(companyId, actorId, itemId, input = {}) 
       return { ...option, selectable: option.selectable && !inBom };
     };
     if (current && sameId(selectedMaterial(current), materialId) && current.active === active && isBase(current) === baseOnly
+      && (current.hmiPackingType ?? null) === hmiPackingType
       && (revision === current.revision || revision + 1 === current.revision)) return response(current);
     if (current ? current.revision !== revision : revision !== 0) throw stale();
 
-    const changes = { packingItemId: materialId, outerItemId: baseOnly ? null : materialId, baseOnly, active, updatedBy: actorId };
+    const changes = { packingItemId: materialId, outerItemId: baseOnly ? null : materialId, baseOnly, active, hmiPackingType, updatedBy: actorId };
     if (!current) {
       const choiceCode = legacyCode || newChoiceCode(rows, materialId, unitsPerPack);
       const [created] = await ItemPackingOption.create([{ companyId, itemId, unitsPerPack, choiceCode, ...changes }], { session });
       return response(created.toObject());
     }
     const previous = { revision, packingItemId: selectedMaterial(current), outerItemId: current.outerItemId,
-      baseOnly: isBase(current), active: current.active, updatedBy: current.updatedBy, updatedAt: current.updatedAt };
+      hmiPackingType: current.hmiPackingType ?? null, baseOnly: isBase(current), active: current.active, updatedBy: current.updatedBy, updatedAt: current.updatedAt };
     const saved = await ItemPackingOption.findOneAndUpdate({ companyId, _id: current._id, revision }, {
       $set: changes, $inc: { revision: 1 }, $push: { history: previous },
     }, { session, new: true }).lean();
@@ -260,7 +319,7 @@ export async function savePackingOption(companyId, actorId, itemId, input = {}) 
   });
 }
 
-export async function resolvePackingOption(companyId, itemId, optionId, revision, session) {
+export async function resolvePackingOption(companyId, itemId, optionId, revision, session, expectedHmiType) {
   const row = await ItemPackingOption.findOne({
     companyId, itemId: requireId(itemId, 'finished item'), _id: requireId(optionId, 'packing option ID'),
     revision: integer(revision, 1, 'Packing option revision'), active: true,
@@ -271,6 +330,12 @@ export async function resolvePackingOption(companyId, itemId, optionId, revision
   const materialId = selectedMaterial(row);
   const material = materialId ? await itemQuery(companyId, materialId, session) : null;
   const option = present(row, material);
+  if (expectedHmiType != null) {
+    if (row.hmiPackingType !== expectedHmiType || option.baseOnly) throw stale();
+    const type = hmiPackingTypes.find(entry => entry.value === expectedHmiType);
+    if (!type || !matchesHmiMaterial(type, material)) throw fail('The outer SKU no longer matches this HMI packing type.',
+      'PACKING_MATERIAL_MISMATCH', 409);
+  }
   if (!option.materialAvailable) throw fail('Check the selected packaging SKU, its current family, active status and inventory consumption in nos before posting.',
     'PACKING_MATERIAL_MISMATCH', 409);
   return { ...option, packingItemId: materialId, outerItemId: option.baseOnly ? null : materialId };

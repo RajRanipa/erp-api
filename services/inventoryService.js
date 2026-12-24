@@ -1998,7 +1998,8 @@ export async function postApprovedPacking(companyId, actorId, input = {}, gatewa
   ])).digest('hex');
   const idempotencyKey = `approved-pack:${packNo}`;
   const result = await idempotentPost(companyId, idempotencyKey, async session => {
-    const option = await resolvePackingOption(companyId, input.itemId, input.optionId, input.revision, session);
+    const option = await resolvePackingOption(companyId, input.itemId, input.optionId, input.revision, session,
+      gatewaySelection?.hmiPackingType);
     if (gatewaySelection && (option.baseOnly || !option.outerItemId || quantity !== option.unitsPerPack
       || option.choiceCode !== gatewaySelection.choiceCode
       || String(option.outerItemId) !== String(gatewaySelection.packingItemId))) {

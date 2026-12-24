@@ -12,8 +12,11 @@ const review = message => new AppError(message, { statusCode: 409, code: 'GATEWA
 async function closeGroup(scope, rows, first) {
   const n = first.unitsPerPack;
   const option = first.packingSelection;
+  const choiceCode = first.packingTypeCode == null ? first.packingChoiceCode : option?.choiceCode;
   if (!option?.packingItemId || !option.packingOptionId || option.baseOnly !== false ||
-    !Number.isInteger(n) || n < 1 || n > 32767) throw review('Check the HMI outer packing option and pack size.');
+    !Number.isInteger(choiceCode) || !Number.isInteger(n) || n < 1 || n > 32767) {
+    throw review('Check the HMI outer packing option and pack size.');
+  }
   const slots = new Set();
   for (const row of rows) {
     if (!Number.isInteger(row.packingMemberNo) || row.packingMemberNo < 1 || row.packingMemberNo > n || slots.has(row.packingMemberNo)) {
@@ -21,7 +24,7 @@ async function closeGroup(scope, rows, first) {
     }
     slots.add(row.packingMemberNo);
     if (row.productCode !== 1 || row.scaleNo !== 1 || row.statusOk !== true || row.unitsPerPack !== n
-      || row.packingChoiceCode !== first.packingChoiceCode || row.batchNo !== first.batchNo
+      || row.packingTypeCode !== first.packingTypeCode || row.packingChoiceCode !== first.packingChoiceCode || row.batchNo !== first.batchNo
       || !sameId(row.campaign, first.campaign)) throw review('The rolls have different batches, campaigns or packing settings.');
     if (row.packingGroupStatus === 'REVIEW_REQUIRED') throw review(row.packingGroupError || 'Review the packing selection on this group.');
     if (row.basePackingNeedsReview) throw review('Confirm the inner plastic bag in Inventory before closing this pack.');
@@ -30,7 +33,7 @@ async function closeGroup(scope, rows, first) {
     if (row.inventoryStatus !== 'POSTED' || !sameId(row.itemId, first.itemId)
       || selected?.status !== 'MATCHED' || !sameId(selected.itemId, row.itemId) || selected.baseOnly !== false
       || !sameId(selected.packingOptionId, option.packingOptionId) || selected.revision !== option.revision
-      || !sameId(selected.packingItemId, option.packingItemId)) {
+      || selected.choiceCode !== option.choiceCode || !sameId(selected.packingItemId, option.packingItemId)) {
       throw review('The rolls do not share one finished SKU and approved outer packing revision.');
     }
   }
@@ -68,12 +71,12 @@ async function closeGroup(scope, rows, first) {
   const { transaction, duplicate } = await postApprovedPacking(scope.companyId, null, {
     packNo: `GW-${reference}`, itemId: first.itemId, warehouseId, quantity: n, serialNos,
     optionId: option.packingOptionId, revision: option.revision,
-  }, { choiceCode: first.packingChoiceCode, packingItemId: option.packingItemId, markClosed });
+  }, { choiceCode, hmiPackingType: first.packingTypeCode, packingItemId: option.packingItemId, markClosed });
   if (transaction.status === 'REVERSED') throw review('The packing transaction was reversed. Review the group in Inventory.');
   if (duplicate) {
     const packed = transaction.packing;
     if (transaction.status !== 'POSTED' || transaction.referenceType !== 'APPROVED_PACKING' ||
-      packed?.choiceCode !== first.packingChoiceCode || packed.unitsPerPack !== n || !sameId(packed.outerItemId, option.packingItemId)) {
+      packed?.choiceCode !== choiceCode || packed.unitsPerPack !== n || !sameId(packed.outerItemId, option.packingItemId)) {
       throw review('The existing packing transaction does not match the recorded outer material and capacity.');
     }
     await markClosed(transaction._id);
@@ -102,7 +105,7 @@ export async function processGatewayPackingGroup(now = new Date()) {
   const rows = await ProductionBlanketRoll.find(scope)
     .limit(Math.max(1, Math.min(32767, first.unitsPerPack || 1)) + 1)
     .select('campaign productCode statusOk scaleNo batchNo itemId inventoryPosted inventoryStatus inventoryTransactionId inventorySerialNo inventorySerialId'
-      + ' basePackingNeedsReview unitsPerPack packingChoiceCode packingSelection packingMemberNo packingGroupStatus packingGroupError').lean();
+      + ' basePackingNeedsReview unitsPerPack packingTypeCode packingChoiceCode packingSelection packingMemberNo packingGroupStatus packingGroupError').lean();
   try {
     const { wait } = await closeGroup(scope, rows, first);
     if (wait) {

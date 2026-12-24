@@ -584,17 +584,18 @@ test('gateway commits packing and serial before returning one recoverable Code 1
 
     const box = (await ItemMaster.collection.insertOne({
       ...common, sku: 'TWO-ROLL-BOX', name: 'Corrugated Box', familyId: await family('BOX'),
+      attributes: [{ code: 'brand_type', normalizedValue: 'plain' }],
       baseUom: 'nos', capabilities: { inventory: true, consumable: true },
     })).insertedId;
     const boxOption = await savePackingOption(companyId, null, roll, {
-      packingItemId: box, unitsPerPack: 2, expectedRevision: 0, active: true,
+      packingItemId: box, hmiPackingType: 5, unitsPerPack: 2, expectedRevision: 0, active: true,
     });
     await postReceipt(companyId, null, { itemId: box, warehouseId: warehouse._id, quantity: 2,
       unitCost: 4, lotNo: 'BOXES', idempotencyKey: 'two-roll-box-stock' });
     const weighRoll = async (groupId, member, weight) => {
       const recordId = `${groupId}-${member}`;
       const [result] = await sendBatch(recordId, [{
-        ...record(recordId, 1, groupId), weight, packingChoiceCode: boxOption.choiceCode,
+        ...record(recordId, 1, groupId), weight, packingTypeCode: 5,
         unitsPerPack: 2, packingGroupId: groupId, packingMemberNo: member,
       }]);
       return result;
@@ -608,6 +609,10 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     const packingStock = async () => Promise.all([otherBag, box].map(async itemId =>
       (await InventoryLot.findOne({ companyId, warehouseId: warehouse._id, itemId }).lean()).onHandQuantity));
     const firstSerial = checkLabel(await weighRoll('BOX-ACTIVE', 1, 12.1), 12.1);
+    const firstWeighing = await ProductionBlanketRoll.findOne({ companyId, recordId: 'BOX-ACTIVE-1' }).lean();
+    assert.equal(firstWeighing.packingTypeCode, 5);
+    assert.equal(firstWeighing.packingSelection.choiceCode, boxOption.choiceCode);
+    assert.equal(String(firstWeighing.packingSelection.packingItemId), String(box));
     await processGatewayPackingGroup();
     assert.deepEqual(await packingStock(), [3, 2], 'one bag issued while waiting for roll two');
     const secondSerial = checkLabel(await weighRoll('BOX-ACTIVE', 2, 12.6), 12.6);
@@ -639,6 +644,28 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.deepEqual(await packingStock(), [0, 0], 'the original group closes with one approved box');
     assert.equal(await ProductionBlanketRoll.countDocuments({ companyId, packingGroupId: 'BOX-DRAFT', packingGroupStatus: 'CLOSED' }), 2);
     assert.deepEqual((await weighRoll('BOX-DRAFT', 2, 12.4)).printJob, correctedSecond.printJob);
+
+    // Ordinary bag-only production needs no configured packing option for its BOM bag.
+    // An unknown outer choice still labels the roll and charges only the BOM.
+    await ItemPackingOption.updateMany({ companyId, itemId: roll, choiceCode: 10 }, { active: false });
+    await postReceipt(companyId, null, { itemId: otherBag, warehouseId: warehouse._id, quantity: 2,
+      unitCost: 20, lotNo: 'ALTERNATE-BAGS', idempotencyKey: 'hmi-base-stock' });
+    const [bagOnly, unknown] = await sendBatch('hmi-base-and-unmatched', [
+      { ...record('hmi-plastic-only', 1, 'BASE'), weight: 12.0, packingTypeCode: 1, unitsPerPack: 1 },
+      { ...record('hmi-unknown-outer', 1, 'BASE'), weight: 12.5, packingTypeCode: 99, unitsPerPack: 2 },
+    ]);
+    checkLabel(bagOnly, 12.0);
+    checkLabel(unknown, 12.5);
+    const baseRow = await ProductionBlanketRoll.findOne({ companyId, recordId: 'hmi-plastic-only' }).lean();
+    assert.equal(baseRow.packingSelection.baseOnly, true);
+    assert.equal(baseRow.packingSelection.status, 'MATCHED');
+    assert.ok(!baseRow.packingChoiceAlertPending);
+    const unknownRow = await ProductionBlanketRoll.findOne({ companyId, recordId: 'hmi-unknown-outer' }).lean();
+    assert.equal(unknownRow.packingSelection.status, 'REVIEW_REQUIRED');
+    assert.equal(unknownRow.packingChoiceAlertPending, true);
+    await queuePendingGatewayPackingChoiceAlerts();
+    assert.ok(await OperationsAlert.exists({ companyId, source: 'packing', body: /HMI code 99 and units per pack 2/ }));
+    assert.deepEqual(await packingStock(), [0, 0]);
 
     // Before the BOM hold was introduced, a loose receipt might already have
     // committed just before the gateway process stopped, leaving its weighing unlinked.

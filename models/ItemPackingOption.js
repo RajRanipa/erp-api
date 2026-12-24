@@ -2,8 +2,11 @@ import mongoose from 'mongoose';
 
 const { Schema } = mongoose;
 const itemRef = { type: Schema.Types.ObjectId, ref: 'ItemMaster', default: null };
+// An unset HMI type keeps the option available for manual packing and sales.
+const hmiPackingType = { type: Number, enum: [2, 3, 4, 5], default: null };
 const priorRevision = new Schema({
   revision: { type: Number, required: true },
+  hmiPackingType,
   packingItemId: itemRef,
   baseOnly: Boolean,
   outerItemId: itemRef,
@@ -17,6 +20,7 @@ const schema = new Schema({
   itemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster', required: true, immutable: true },
   choiceCode: { type: Number, required: true, immutable: true },
   unitsPerPack: { type: Number, required: true, immutable: true, min: 1, validate: Number.isSafeInteger },
+  hmiPackingType,
   packingItemId: itemRef,
   baseOnly: Boolean,
   outerItemId: itemRef,
@@ -28,6 +32,11 @@ const schema = new Schema({
 
 schema.index({ companyId: 1, itemId: 1, choiceCode: 1, unitsPerPack: 1 },
   { unique: true, name: 'uniq_item_packing_choice_capacity' });
+
+schema.index({ companyId: 1, itemId: 1, hmiPackingType: 1, unitsPerPack: 1 }, {
+  unique: true, partialFilterExpression: { active: true, hmiPackingType: { $type: 'number' } },
+  name: 'uniq_active_item_hmi_packing_capacity',
+});
 
 // Existing installations retain their option IDs and numeric gateway index.
 schema.index({ companyId: 1, itemId: 1, packingItemId: 1, unitsPerPack: 1 },

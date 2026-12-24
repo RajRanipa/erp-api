@@ -24,7 +24,7 @@ const PRODUCTION_ROW_FIELDS = (
   + 'itemId inventoryStatus inventoryLastError inventorySerialNo createdAt updatedAt'
 );
 const PRODUCTION_RECORD_FIELDS = PRODUCTION_ROW_FIELDS
-  + ' basePackingNeedsReview packingChoiceCode unitsPerPack packingSelection.status packingGroupId packingMemberNo packingGroupStatus packingGroupError';
+  + ' basePackingNeedsReview packingTypeCode packingChoiceCode unitsPerPack packingSelection.status packingGroupId packingMemberNo packingGroupStatus packingGroupError';
 const PRODUCTION_ITEM_FIELDS = 'sku name familyId attributes baseUom catchUom';
 const PRODUCTION_FAMILY_FIELDS = 'code name';
 const PRODUCTION_SORT = { at: 1, _id: 1 };

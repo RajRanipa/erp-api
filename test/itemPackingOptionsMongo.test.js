@@ -15,7 +15,7 @@ import Party from '../models/Party.js';
 import Role from '../models/Role.js';
 import Membership from '../models/Membership.js';
 import User from '../models/User.js';
-import { listPackingMaterials, listPackingOptions, savePackingOption, resolvePackingOption, approvedPackingKey } from '../services/itemPackingOptionService.js';
+import { listPackingMaterials, listPackingOptions, savePackingOption, resolvePackingOption, approvedPackingKey, gatewayHmiPackingSelection, gatewayPackingSelection } from '../services/itemPackingOptionService.js';
 import { deleteItemMaster, listItemMasters } from '../services/itemMasterService.js';
 import { createSalesOrder, findSalesItems, assignSalesDispatch } from '../services/salesOrderService.js';
 import { captureScan, completeDispatch, removeDispatchScan, getDispatchLoadDetails } from '../services/dispatchService.js';
@@ -78,6 +78,72 @@ test('packing mappings, revision-pinned sales, scanned or bulk dispatch and sour
       const matched = await listItemMasters(companyId, { familyCode:'BOX', brandType:'plain', view:'picker',status:'active' });
       const options = matched.data;
       assert.deepEqual(options.map(o => String(o._id)).sort(),[plain,largerBox].map(String).sort());
+    });
+    await t.test('HMI resolves only explicit per-SKU and capacity assignments, or one roll in its BOM bag', async () => {
+      const output = id(), wovenBranded = id();
+      await ItemMaster.collection.insertMany([itemRow(output,blanket,fg), itemRow(wovenBranded,woven,packaging,'branded')]);
+      const select = (type, capacity = 2) => gatewayHmiPackingSelection(companyId, output, type, capacity);
+      const draft = { expectedRevision: 0, unitsPerPack: 2, active: true };
+      const { hmiPackingTypes } = await listPackingOptions(companyId, output);
+      assert.deepEqual(hmiPackingTypes.map(type => type.value), [2,3,4,5]);
+      assert.equal((await select(1,1)).baseOnly, true);
+      assert.equal((await select(1)).status, 'REVIEW_REQUIRED');
+      assert.equal((await select(21)).status, 'REVIEW_REQUIRED');
+      await assert.rejects(save(output,{ ...draft, packingItemId: plain, hmiPackingType: 1 }), {code:'INVALID_PACKING_OPTION'});
+      await assert.rejects(save(output,{ ...draft, packingItemId: plain, hmiPackingType: 3 }), {code:'PACKING_MATERIAL_MISMATCH'});
+      await assert.rejects(save(output,{ ...draft, packingItemId: plain, hmiPackingType: 4 }), {code:'PACKING_MATERIAL_MISMATCH'});
+      const manual = await save(output, { ...draft, choiceCode: 21, outerItemId: plain });
+      assert.equal((await select(5)).status, 'REVIEW_REQUIRED');
+      assert.equal((await gatewayPackingSelection(companyId,output,21,2)).status, 'MATCHED');
+      const changes = { ...draft, optionId: manual._id, expectedRevision: manual.revision, hmiPackingType: 5 };
+      const assigned = await save(output, changes);
+      assert.equal((await save(output, changes)).revision, assigned.revision);
+      assert.equal(assigned.revision, 2);
+      assert.equal(assigned.choiceCode, 21);
+      const options = [{ hmiPackingType:5, material:plain, option:assigned }];
+      for (const [hmiPackingType, material] of [[2,wovenBranded],[3,wovenPlain],[4,branded]]) {
+        options.push({ hmiPackingType, material, option: await save(output, { ...draft, packingItemId:material, hmiPackingType }) });
+      }
+      for (const { hmiPackingType, material, option } of options) {
+        const match = await select(hmiPackingType);
+        assert.equal(match.status, 'MATCHED');
+        assert.equal(String(match.packingItemId), String(material));
+        assert.equal(String(match.packingOptionId), String(option._id));
+        assert.equal(match.choiceCode, option.choiceCode);
+        assert.equal(match.revision, option.revision);
+        assert.equal(match.hmiPackingType, hmiPackingType);
+        assert.equal(match.baseOnly, false);
+        assert.equal((await select(hmiPackingType,3)).status, 'REVIEW_REQUIRED');
+      }
+      const second = { ...draft, packingItemId:largerBox, hmiPackingType:5 };
+      await assert.rejects(save(output, second), {code:'HMI_PACKING_OPTION_DUPLICATE'});
+      assert.equal((await gatewayHmiPackingSelection(id(),output,5,2)).status, 'REVIEW_REQUIRED');
+      await save(output, { ...changes, active:false, expectedRevision:2 });
+      assert.equal((await select(5)).status,'REVIEW_REQUIRED');
+      const replacement = await save(output, second);
+      assert.equal(String((await select(5)).packingOptionId), String(replacement._id));
+      await save(output, { ...changes, optionId:replacement._id, expectedRevision:1, hmiPackingType:null });
+      assert.equal((await select(5)).status, 'REVIEW_REQUIRED');
+      const historic = await ItemPackingOption.findById(replacement._id).select('+history').lean();
+      assert.equal(historic.history[0].hmiPackingType, 5);
+      await save(output, { ...draft, optionId:manual._id, expectedRevision:3 });
+      assert.equal((await select(5)).hmiPackingType, 5);
+      assert.equal((await gatewayHmiPackingSelection(companyId,output,5,2,[plain])).status,'REVIEW_REQUIRED');
+      await activateBag(output, plain);
+      assert.equal((await select(5)).status, 'REVIEW_REQUIRED');
+      assert.equal((await gatewayHmiPackingSelection(companyId,output,5,2,[bomBag])).status,'MATCHED');
+      await ItemMaster.updateOne({_id:wovenBranded},{attributes:[{code:'brand_type',normalizedValue:'plain'}]});
+      assert.equal((await select(2)).status, 'REVIEW_REQUIRED');
+      const wovenOption = options.find(row => row.hmiPackingType === 2).option;
+      await assert.rejects(resolvePackingOption(companyId,output,wovenOption._id,wovenOption.revision,null,2),
+        {code:'PACKING_MATERIAL_MISMATCH'});
+      const displayed = await listPackingOptions(companyId,output);
+      assert.equal(displayed.options.find(row => row.hmiPackingType === 2).hmiSelectable, false);
+      assert.equal(displayed.options.find(row => row.hmiPackingType === 3).hmiSelectable, true);
+      const concurrent = await Promise.allSettled([plain,largerBox].map(packingItemId =>
+        save(board, {...draft, unitsPerPack:8, packingItemId, hmiPackingType:5})));
+      assert.equal(concurrent.filter(result => result.status === 'fulfilled').length, 1);
+      assert.equal(concurrent.find(result => result.status === 'rejected').reason.code, 'HMI_PACKING_OPTION_DUPLICATE');
     });
     await t.test('setup searches active packaging before pagination and preserves existing unavailable options', async () => {
       const output = id(), family = id();

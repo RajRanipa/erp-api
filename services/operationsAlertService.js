@@ -61,10 +61,10 @@ export function queuePendingGatewayBomAlerts() {
 
 export function queuePendingGatewayPackingChoiceAlerts() {
   return queuePendingGatewayItemAlerts('packingChoiceAlertPending',
-    { code: '$packingChoiceCode', capacity: '$unitsPerPack' }, ({ itemId, date, code, capacity }, sku) => ({
-      key: `unmatched-packing:${itemId}:${date}:${code ?? 'missing'}:${capacity ?? 'missing'}`, source: 'packing',
+    { code: '$packingChoiceCode', type: '$packingTypeCode', capacity: '$unitsPerPack' }, ({ itemId, date, code, type, capacity }, sku) => ({
+      key: `unmatched-packing:${itemId}:${date}:${type != null ? 'type-' + type : code ?? 'missing'}:${capacity ?? 'missing'}`, source: 'packing',
       title: 'HMI packing choice needs review',
-      body: `${sku} posted with its BOM packaging on ${date}. HMI code ${code ?? '(missing)'} and units per pack ${capacity ?? '(missing)'} had no matching packing option. Check Packing options in Item Master.`,
+      body: `${sku} posted with its BOM packaging on ${date}. HMI code ${type ?? code ?? '(missing)'} and units per pack ${capacity ?? '(missing)'} need review. Check the weighing and the item's packing options.`,
     }));
 }
 

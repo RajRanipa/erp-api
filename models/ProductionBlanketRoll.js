@@ -13,6 +13,8 @@ const PackingSelectionSchema = new Schema({
   packingOptionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption' },
   revision: Number,
   packingItemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster' },
+  choiceCode: Number,
+  hmiPackingType: Number,
   baseOnly: Boolean,
 }, { _id: false });
 
@@ -34,6 +36,7 @@ const ProductionBlanketRollSchema = new Schema(
       required() { return (this.productCode === 1 || this.productCode === 4) && this.dimensions == null; },
     },
     dimensions: { type: GatewayDimensionsSchema },
+    packingTypeCode: plcInt,
     packingChoiceCode: plcInt,
     unitsPerPack: plcInt,
     packingSelection: { type: PackingSelectionSchema },

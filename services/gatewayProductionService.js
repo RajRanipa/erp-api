@@ -52,17 +52,25 @@ async function runningCampaign(companyId) {
 
 function capturePackingChoice(record, scaleNo, productCode, statusOk) {
   if (scaleNo !== 1 || productCode !== 1 || !statusOk) return {};
-  const { packingChoiceCode, unitsPerPack } = record;
+  const { packingTypeCode, packingChoiceCode, unitsPerPack } = record;
+  const fromHmi = Object.hasOwn(record, 'packingTypeCode');
   const hasGroup = record.packingGroupId != null || record.packingMemberNo != null;
-  if (!hasGroup && (packingChoiceCode ?? 0) === 0 && (unitsPerPack ?? 0) === 0) return {};
+  if (!fromHmi && !hasGroup && (packingChoiceCode ?? 0) === 0 && (unitsPerPack ?? 0) === 0) return {};
   const isPlcInt = value => Number.isInteger(value) && value >= -32768 && value <= 32767;
-  const code = isPlcInt(packingChoiceCode) ? packingChoiceCode : undefined;
+  const code = fromHmi ? packingTypeCode : packingChoiceCode;
   const capacity = isPlcInt(unitsPerPack) ? unitsPerPack : undefined;
+  const validChoice = isPlcInt(code) && code > 0 && capacity > 0
+    && !(fromHmi && packingChoiceCode != null);
   const fields = {
-    packingChoiceCode: code,
+    ...(isPlcInt(packingTypeCode) && { packingTypeCode }),
+    ...(isPlcInt(packingChoiceCode) && { packingChoiceCode }),
     unitsPerPack: capacity,
-    packingSelection: { status: code > 0 && capacity > 0 ? 'PENDING' : 'REVIEW_REQUIRED' },
+    packingSelection: { status: validChoice ? 'PENDING' : 'REVIEW_REQUIRED' },
   };
+  if (fromHmi && code >= 2 && code <= 5 && !hasGroup) {
+    fields.packingGroupStatus = 'REVIEW_REQUIRED';
+    fields.packingGroupError = 'No pack group or roll position was captured for this outer packing choice.';
+  }
   if (hasGroup) {
     if (typeof record.packingGroupId === 'string' && record.packingGroupId.trim() && record.packingGroupId.length <= 80) {
       fields.packingGroupId = record.packingGroupId;
@@ -308,6 +316,7 @@ export async function ingestBlanketBatch({ companyId, payload }) {
         if (!existing) throw error;
         // A retry across a gateway upgrade may carry fields its original record never had.
         const differentSelection = existing.packingSelection && (!record.packingSelection
+          || existing.packingTypeCode !== record.packingTypeCode
           || existing.packingChoiceCode !== record.packingChoiceCode || existing.unitsPerPack !== record.unitsPerPack);
         const differentGroup = (existing.packingGroupId != null || existing.packingMemberNo != null)
           && (existing.packingGroupId !== record.packingGroupId || existing.packingMemberNo !== record.packingMemberNo);
