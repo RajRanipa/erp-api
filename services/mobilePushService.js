@@ -189,7 +189,7 @@ export function productionReportPushPayload(event, device, ttl) {
 }
 
 async function sendToDevices({ kind, companyId, userId, recipientIds, createdAt, tag, ttl, test = false, source,
-  notification, report }, send = sendFcm) {
+  notification, event }, send = sendFcm) {
   const devices = await MobilePushDevice.find({
     companyId, ...(kind === 'sales-submitted' ? { mobileEnabled: true }
       : { $or: [{ mobileEnabled: true }, { [kind]: true }] }),
@@ -202,7 +202,7 @@ async function sendToDevices({ kind, companyId, userId, recipientIds, createdAt,
   }).select('userId membershipId tokenVersion').lean();
   const active = new Map(logins.map(login => [String(login._id), login]));
   const contexts = new Map();
-  const delivered = new Set(report?.pushedDevices || []);
+  const delivered = new Set(event?.pushedDevices || []);
   let retry = false;
   let sent = 0;
   const alert = notification || alerts[kind] || {};
@@ -220,12 +220,12 @@ async function sendToDevices({ kind, companyId, userId, recipientIds, createdAt,
     const userId = String(device.userId);
     if (!contexts.has(userId)) contexts.set(userId, await resolveAccessContext({ companyId, userId }));
     if (!canReceive(contexts.get(userId), login, kind, source)) continue;
-    const fingerprint = report && createHash('sha256').update(device._id).digest('hex');
+    const fingerprint = event && createHash('sha256').update(device._id).digest('hex');
     if (fingerprint && delivered.has(fingerprint)) continue;
     try {
       // Data-only delivery lets the installed client draw the card in the background.
       // Older builds still receive a standard Firebase notification.
-      await send(report ? productionReportPushPayload(report, device, ttl) : device.orderCard === true ? {
+      await send(kind === 'productionReports' && event ? productionReportPushPayload(event, device, ttl) : device.orderCard === true ? {
         token: device._id, android, data: { format: 'erp-order-card-v1', kind, title, body, tag },
       } : {
         token: device._id, notification: { title, body },
@@ -233,7 +233,7 @@ async function sendToDevices({ kind, companyId, userId, recipientIds, createdAt,
           channel_id: 'erp_order_alerts', tag, icon: alert.icon || 'ic_erp_notification', visibility: 'PRIVATE',
         } },
       });
-      if (fingerprint) await OperationsAlert.updateOne({ _id: report._id, attempts: report.attempts }, {
+      if (fingerprint) await OperationsAlert.updateOne({ _id: event._id, attempts: event.attempts }, {
         $addToSet: { pushedDevices: fingerprint },
       });
       sent++;
@@ -252,11 +252,11 @@ async function sendToDevices({ kind, companyId, userId, recipientIds, createdAt,
 export const sendOperationsPush = (event, send) => event.source === 'production'
   ? (event.recipientIds?.length && event.reportShift && event.reportDate ? sendToDevices({
     kind: 'productionReports', source: 'production', companyId: event.companyId,
-    recipientIds: event.recipientIds, tag: String(event._id), ttl: 3600, report: event,
+    recipientIds: event.recipientIds, tag: String(event._id), ttl: 3600, event,
   }, send) : Promise.resolve({ sent: 0, retry: false })) : sendToDevices({
   kind: 'operations', source: event.source, companyId: event.companyId,
-  tag: String(event._id), ttl: 3600,
-  notification: { title: event.title, body: event.source === 'backend' ? event.body : event.source === 'gateway'
+  tag: String(event._id), ttl: 3600, event: ['bom', 'packing'].includes(event.source) ? event : undefined,
+  notification: { title: event.title, body: ['backend', 'bom', 'packing'].includes(event.source) ? event.body : event.source === 'gateway'
     ? 'Open Gateway Recovery to see the records that need attention.'
     : 'Sign in to the ERP or check your email for details.' },
 }, send);

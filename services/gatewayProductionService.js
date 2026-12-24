@@ -50,6 +50,35 @@ async function runningCampaign(companyId) {
   return Campaign.findOne({ companyId, status: 'RUNNING' }).select('_id').lean();
 }
 
+function capturePackingChoice(record, scaleNo, productCode, statusOk) {
+  if (scaleNo !== 1 || productCode !== 1 || !statusOk) return {};
+  const { packingChoiceCode, unitsPerPack } = record;
+  const hasGroup = record.packingGroupId != null || record.packingMemberNo != null;
+  if (!hasGroup && (packingChoiceCode ?? 0) === 0 && (unitsPerPack ?? 0) === 0) return {};
+  const isPlcInt = value => Number.isInteger(value) && value >= -32768 && value <= 32767;
+  const code = isPlcInt(packingChoiceCode) ? packingChoiceCode : undefined;
+  const capacity = isPlcInt(unitsPerPack) ? unitsPerPack : undefined;
+  const fields = {
+    packingChoiceCode: code,
+    unitsPerPack: capacity,
+    packingSelection: { status: code > 0 && capacity > 0 ? 'PENDING' : 'REVIEW_REQUIRED' },
+  };
+  if (hasGroup) {
+    if (typeof record.packingGroupId === 'string' && record.packingGroupId.trim() && record.packingGroupId.length <= 80) {
+      fields.packingGroupId = record.packingGroupId;
+    }
+    if (Number.isInteger(record.packingMemberNo) && record.packingMemberNo >= 1 && record.packingMemberNo <= capacity) {
+      fields.packingMemberNo = record.packingMemberNo;
+    }
+    if (!fields.packingGroupId || !fields.packingMemberNo || fields.packingSelection.status === 'REVIEW_REQUIRED') {
+      fields.packingGroupStatus = 'REVIEW_REQUIRED';
+      fields.packingGroupError = 'Check the HMI packing code, units per pack, group ID and roll position.';
+      if (fields.packingGroupId) fields.packingGroupNextAttemptAt = new Date();
+    }
+  }
+  return fields;
+}
+
 function validateRecord(record) {
   const recordId = String(record?.recordId || '').trim();
   const scaleNo = Number(record?.scaleNo);
@@ -89,10 +118,12 @@ function validateRecord(record) {
       code: 'INVALID_WEIGHT',
     });
   }
+  const statusOk = normalizeStatus(record?.status);
   return {
     recordId,
     scaleNo,
     productCode,
+    ...capturePackingChoice(record, scaleNo, productCode, statusOk),
     ...(productCode === MODULE_STRIP_PRODUCT_CODE ? { moduleStripCount: MODULE_STRIPS_PER_WEIGH } : {}),
     temperatureValue,
     densityValue,
@@ -100,7 +131,7 @@ function validateRecord(record) {
     weightKg,
     batchNo: String(record?.batchNo || '').trim(),
     at: safeDate(record?.at) || new Date(),
-    statusOk: normalizeStatus(record?.status),
+    statusOk,
   };
 }
 
@@ -268,13 +299,25 @@ export async function ingestBlanketBatch({ companyId, payload }) {
         updateCampaignSummary(campaignSummary, record);
       } catch (error) {
         if (error?.code !== 11000) throw error;
-        document = await ProductionBlanketRoll.findOne({
+        const existing = await ProductionBlanketRoll.findOne({
           companyId,
           gatewayId: String(gatewayId),
           recordId: record.recordId,
           scaleNo: record.scaleNo,
         });
-        if (!document) throw error;
+        if (!existing) throw error;
+        // A retry across a gateway upgrade may carry fields its original record never had.
+        const differentSelection = existing.packingSelection && (!record.packingSelection
+          || existing.packingChoiceCode !== record.packingChoiceCode || existing.unitsPerPack !== record.unitsPerPack);
+        const differentGroup = (existing.packingGroupId != null || existing.packingMemberNo != null)
+          && (existing.packingGroupId !== record.packingGroupId || existing.packingMemberNo !== record.packingMemberNo);
+        if (differentSelection || differentGroup) {
+          result.retryable = false;
+          throw new AppError('This record was already saved with a different HMI packing selection.', {
+            statusCode: 409, code: 'GATEWAY_PACKING_SELECTION_CONFLICT',
+          });
+        }
+        document = existing;
         summary.duplicates += 1;
         result.storageStatus = 'DUPLICATE';
         console.info('[gateway:record-duplicate]', JSON.stringify({
@@ -304,6 +347,9 @@ export async function ingestBlanketBatch({ companyId, payload }) {
         inventory = await postAndLinkGatewayInventory({ document, warehouseId, leaseToken: foregroundLease });
       }
       result.inventoryStatus = inventory.status;
+      if (inventory.packingGroupStatus) result.packingGroupStatus = inventory.packingGroupStatus;
+      if (inventory.packingGroupError) result.packingGroupError = inventory.packingGroupError;
+      if (inventory.packingGroupTransactionId) result.packingGroupTransactionId = inventory.packingGroupTransactionId;
       result.code = inventory.posted || inventory.status === 'NOT_APPLICABLE'
         ? null
         : inventory.status;

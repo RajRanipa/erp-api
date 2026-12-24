@@ -1,6 +1,8 @@
 import mongoose from 'mongoose';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
+import ManufacturingRecipe, { activeRecipeAt } from '../models/ManufacturingRecipe.js';
+import { ITEM_FAMILY_CATALOG } from '../config/itemMasterCatalog.js';
 import InventorySerial from '../models/InventorySerial.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import Warehouse from '../models/Warehouse.js';
@@ -12,6 +14,7 @@ import { AppError } from '../utils/errorHandler.js';
 import { resolveGatewayDimensions } from '../utils/gatewayDimensions.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
 import { gatewayFailureResult, gatewayRecoveryFields } from './gatewayRecoveryPolicy.js';
+import { gatewayPackingSelection } from './itemPackingOptionService.js';
 
 export { GATEWAY_SIZE_CODE_MAP } from '../utils/gatewayDimensions.js';
 
@@ -311,6 +314,8 @@ export async function resolveGatewayItem({
   densityValue,
   sizeCode,
   dimensions,
+  statusOk,
+  at,
 }) {
   const { familyCode, attributes } = gatewayIdentityForRecord({
     productCode,
@@ -331,6 +336,9 @@ export async function resolveGatewayItem({
   // Aggregation does not cast string IDs. Scope both collections to the
   // company and retain the family row even when no item matches.
   const company = new mongoose.Types.ObjectId(String(companyId));
+  // The Blanket receipt checks its recipe inside the inventory transaction.
+  const checkBom = statusOk === true && familyCode !== 'BLANKET' && ITEM_FAMILY_CATALOG.some(family =>
+    family.code === familyCode && family.classCode === 'FINISHED_GOOD');
   const [family] = await ItemFamily.aggregate([
     { $match: { companyId: company, code: familyCode, status: 'active' } },
     { $lookup: {
@@ -347,6 +355,12 @@ export async function resolveGatewayItem({
         // Two matches are ambiguous. No ordering can choose a valid winner.
         { $limit: 2 },
         { $project: { sku: 1, baseUom: 1, catchUom: 1, catchMode: 1, trackingPolicy: 1 } },
+        ...(checkBom ? [{ $lookup: {
+          from: ManufacturingRecipe.collection.name, localField: '_id', foreignField: 'outputItemId',
+          pipeline: [{ $match: { companyId: company, ...activeRecipeAt(at ? new Date(at) : undefined) } },
+            { $limit: 1 }, { $project: { _id: 1 } }],
+          as: 'effectiveBoms',
+        } }] : []),
       ],
       as: 'items',
     } },
@@ -379,11 +393,11 @@ export async function resolveGatewayItem({
       message: `No active ${familyCode} Item Master record matches the PLC attributes`,
     };
   }
-  return { item, familyCode, status: 'RESOLVED', message: null };
+  return { item, familyCode, status: 'RESOLVED', message: null, missingBom: checkBom && !item.effectiveBoms.length };
 }
 
-export async function postGatewayInventory(input) {
-  const resolved = await resolveGatewayItem(input);
+export async function postGatewayInventory(input, resolution) {
+  const resolved = resolution ?? await resolveGatewayItem(input);
   if (!resolved.item) {
     return {
       posted: false,
@@ -403,6 +417,12 @@ export async function postGatewayInventory(input) {
     const startedAt = performance.now();
     try {
       result = await postGatewayPackedBlanketReceipt(input.companyId, null, receiptInput, timings);
+    } catch (error) {
+      if (error.code !== 'FINISHED_GOOD_BOM_REQUIRED') throw error;
+      return {
+        posted: false, status: 'PENDING_MAPPING', itemId: resolved.item._id, familyCode: resolved.familyCode,
+        missingBom: true, failureCode: error.code, message: error.message,
+      };
     } finally {
       console.info('[gateway:packed-receipt-timing]', JSON.stringify({
         recordId: input.recordId,
@@ -414,37 +434,82 @@ export async function postGatewayInventory(input) {
     result = await postReceipt(input.companyId, null, receiptInput);
   }
   const serial = result.serials?.[0] || null;
+  // A held weighing keeps its raw HMI choice. Resolve it once the roll is received,
+  // so a packing option configured alongside the missing BOM can be used.
+  const receiptItemId = result.transaction.entries.find(entry => entry.direction === 'IN')?.itemId;
+  let selection = input.packingSelection;
+  if (selection?.status === 'PENDING') {
+    selection = await gatewayPackingSelection(input.companyId, receiptItemId, input.packingChoiceCode, input.unitsPerPack);
+    const saved = await ProductionBlanketRoll.updateOne({
+      companyId: input.companyId, _id: input.productionId, 'packingSelection.status': 'PENDING',
+    }, { $set: { packingSelection: selection } });
+    if (!saved.matchedCount) {
+      const original = await ProductionBlanketRoll.findOne({ companyId: input.companyId, _id: input.productionId })
+        .select('packingSelection').lean();
+      selection = original?.packingSelection;
+    }
+  }
+  const unmatchedChoice = selection && (selection.status !== 'MATCHED' || String(selection.itemId) !== String(receiptItemId));
+  let packingGroupStatus = input.packingGroupStatus;
+  let packingGroupError = input.packingGroupError;
+  if (input.packingGroupId && input.packingMemberNo && !packingGroupStatus) {
+    if (!selection || unmatchedChoice) {
+      packingGroupStatus = 'REVIEW_REQUIRED';
+      packingGroupError = 'No matching packing option for this finished item and pack size.';
+    } else if (selection.baseOnly === false && selection.packingItemId && serial?.serialNo) {
+      packingGroupStatus = 'READY';
+    } else if (selection.baseOnly !== true) {
+      packingGroupStatus = 'REVIEW_REQUIRED';
+      packingGroupError = 'The outer packing group requires a mapped material and a posted roll serial.';
+    }
+  }
   return {
     posted: true,
     status: 'POSTED',
-    itemId: resolved.item._id,
+    itemId: receiptItemId,
     familyCode: resolved.familyCode,
     transactionId: result.transaction._id,
     serialId: serial?._id || null,
     serialNo: serial?.serialNo || null,
     serial,
     duplicate: result.duplicate,
+    packingGroupStatus,
+    packingGroupError,
+    unmatchedPackingChoice: Boolean(shouldAutoPack && result.transaction.recipeId && unmatchedChoice),
+    basePackingNeedsReview: result.transaction.basePackingNeedsReview,
     message: null,
   };
 }
 
-const inventoryLinkFields = result => ({
-  inventoryPosted: Boolean(result.posted),
-  inventoryStatus: result.status,
-  inventoryLastError: result.message || null,
-  inventoryLastAttemptAt: new Date(),
-  itemId: result.itemId || null,
-  inventoryTransactionId: result.transactionId || null,
-  inventorySerialId: result.serialId || null,
-  inventorySerialNo: result.serialNo || null,
-});
+function inventoryLinkFields(document, result) {
+  const sameBomHold = result.failureCode === 'FINISHED_GOOD_BOM_REQUIRED'
+    && document.inventoryRecovery?.failureCode === result.failureCode && String(document.itemId) === String(result.itemId);
+  return {
+    inventoryPosted: Boolean(result.posted),
+    inventoryStatus: result.status,
+    inventoryLastError: result.message || null,
+    inventoryLastAttemptAt: new Date(),
+    ...(result.itemId && { itemId: result.itemId }),
+    ...(result.missingBom && !sameBomHold && { bomAlertPending: true }),
+    ...(result.unmatchedPackingChoice && { packingChoiceAlertPending: true }),
+    ...(result.basePackingNeedsReview && { basePackingNeedsReview: true, bomAlertPending: true }),
+    inventoryTransactionId: result.transactionId || null,
+    inventorySerialId: result.serialId || null,
+    inventorySerialNo: result.serialNo || null,
+  };
+}
 
 export async function recordGatewayInventoryResult(document, result, leaseToken) {
   const fields = gatewayRecoveryFields(document, result);
+  if (result.packingGroupStatus) fields.packingGroupStatus = result.packingGroupStatus;
+  if (result.packingGroupError) fields.packingGroupError = result.packingGroupError;
+  if (result.packingGroupStatus === 'READY' || (result.packingGroupStatus === 'REVIEW_REQUIRED' && document.packingGroupId)) {
+    fields.packingGroupNextAttemptAt = new Date();
+  }
   await ProductionBlanketRoll.updateOne(
     { _id: document._id, inventoryPosted: false,
       ...(leaseToken ? { 'inventoryRecovery.leaseToken': leaseToken } : {}) },
-    { $set: { ...inventoryLinkFields(result), ...fields } },
+    { $set: { ...inventoryLinkFields(document, result), ...fields } },
   );
   return attachGatewayPrintJob(document, {
     ...result, retryScheduled: fields['inventoryRecovery.nextAttemptAt'] instanceof Date,
@@ -460,6 +525,9 @@ export async function postAndLinkGatewayInventory({ document, warehouseId, lease
       transactionId: document.inventoryTransactionId || null,
       serialId: document.inventorySerialId || null,
       serialNo: document.inventorySerialNo || null,
+      packingGroupStatus: document.packingGroupStatus,
+      packingGroupError: document.packingGroupError,
+      packingGroupTransactionId: document.packingGroupTransactionId,
       duplicate: true,
       message: null,
     });
@@ -472,7 +540,9 @@ export async function postAndLinkGatewayInventory({ document, warehouseId, lease
       message: 'Active gateway warehouse was not found',
     };
   } else {
+    let resolved;
     try {
+      resolved = await resolveGatewayItem(document);
       result = await postGatewayInventory({
         companyId: document.companyId,
         warehouseId,
@@ -491,13 +561,25 @@ export async function postAndLinkGatewayInventory({ document, warehouseId, lease
         densityValue: document.densityValue,
         sizeCode: document.sizeCode,
         dimensions: document.dimensions,
-      });
+        packingChoiceCode: document.packingChoiceCode,
+        unitsPerPack: document.unitsPerPack,
+        packingSelection: document.packingSelection,
+        packingGroupId: document.packingGroupId,
+        packingMemberNo: document.packingMemberNo,
+        packingGroupStatus: document.packingGroupStatus,
+        packingGroupError: document.packingGroupError,
+      }, resolved);
     } catch (error) {
       result = gatewayFailureResult(error);
+      if (resolved?.item) result.itemId = resolved.item._id;
       if (result.retryTechnical) console.warn('[gateway:inventory-technical-failure]', {
         recordId: document.recordId,
         errorType: error?.name || 'Error',
       });
+    }
+    if (resolved?.missingBom) {
+      result.itemId = resolved.item._id;
+      result.missingBom = true;
     }
   }
   return recordGatewayInventoryResult(document, result, leaseToken);

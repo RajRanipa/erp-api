@@ -207,7 +207,7 @@ test('only accepted gateway Blankets are automatically plastic packed', () => {
   assert.equal(shouldAutoPackGatewayReceipt('BULK', { qualityStatus: 'AVAILABLE' }), false);
 });
 
-test('gateway fallback selects only the valid nos Plastic Bag Item', () => {
+test('only active consumable Plastic Bags counted in nos qualify for inner packing', () => {
   const common = {
     status: 'active',
     familyId: { code: 'PLASTIC_BAG' },
@@ -238,7 +238,7 @@ test('existing gateway BOMs retain per-SKU quantities and packaging units', () =
       { itemId: second._id, quantity: 1 },
     ],
   };
-  const result = gatewayBlanketPackingComponents(recipe, 'ROLL', new Date(baseRecord.at), []);
+  const result = gatewayBlanketPackingComponents(recipe, 'ROLL', new Date(baseRecord.at));
   assert.deepEqual(result.map(({ item, quantity }) => [item._id, item.baseUom, quantity]).sort(), [
     [first._id, 'kg', 0.5], [second._id, 'kg', 0.5],
   ]);
@@ -247,7 +247,7 @@ test('existing gateway BOMs retain per-SKU quantities and packaging units', () =
     items: [bag], basisQuantity: 3,
     components: Array.from({ length: 3 }, () => ({ itemId: bag._id, quantity: 1 })),
   };
-  assert.deepEqual(gatewayBlanketPackingComponents(threeRolls, 'ROLL', new Date(baseRecord.at), []),
+  assert.deepEqual(gatewayBlanketPackingComponents(threeRolls, 'ROLL', new Date(baseRecord.at)),
     [{ item: bag, quantity: 1 }]);
 });
 

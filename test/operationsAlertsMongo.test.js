@@ -6,11 +6,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import mongoose from 'mongoose';
 import Membership from '../models/Membership.js';
+import ItemMaster from '../models/ItemMaster.js';
 import OperationsAlert from '../models/OperationsAlert.js';
+import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
+import RefreshToken from '../models/RefreshToken.js';
 import Role from '../models/Role.js';
 import User from '../models/User.js';
 import { ensureCompanyRoles, resolveAccessContext } from '../services/accessControlService.js';
-import { deliverOneOperationsAlert, queueOperationsAlert } from '../services/operationsAlertService.js';
+import {
+  deliverOneOperationsAlert, queueOperationsAlert, queuePendingGatewayBomAlerts, queuePendingGatewayPackingChoiceAlerts,
+} from '../services/operationsAlertService.js';
+import { sendOperationsPush } from '../services/mobilePushService.js';
 
 const id = () => new mongoose.Types.ObjectId();
 const mongo = database => `mongodb://127.0.0.1:28149/${database}?replicaSet=orient_dispatch_test`;
@@ -64,6 +70,91 @@ test('operations alerts deduplicate across runs and isolate email and push deliv
     assert.match(sent[0].html, /&lt;gateway&gt;/);
     await Role.updateOne({ _id: role._id }, { $set: { permissions: [] } });
     assert.deepEqual((await resolveAccessContext({ userId: eligible, companyId })).permissions, []);
+  } finally {
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+  }
+});
+
+test('BOM holds and distinct HMI packing mismatches queue separate owner pushes per factory day', mongoOptions, async () => {
+  await mongoose.connect(mongo(`orient_test_gateway_bom_alerts_${id()}`), { serverSelectionTimeoutMS: 5000 });
+  try {
+    const companyId = id();
+    const itemId = id();
+    const owner = (await ensureCompanyRoles(companyId))[0];
+    const operator = await Role.create({ companyId, key: 'operator', name: 'Operator',
+      permissions: ['notifications:operations', 'inventory:receipt', 'bom:read'] });
+    const foreignOwner = (await ensureCompanyRoles(id()))[0];
+    async function addPhone(role, name) {
+      const { insertedId: userId } = await User.collection.insertOne({
+        companyId: role.companyId, email: `${name}@example.test`, status: 'active', isVerified: true,
+      });
+      const membership = await Membership.create({ companyId: role.companyId, userId, roleId: role._id });
+      const login = await RefreshToken.create({ companyId: role.companyId, userId, membershipId: membership._id,
+        token: name, expiresAt: new Date(Date.now() + 60000) });
+      await mongoose.model('MobilePushDevice').create({ _id: name, companyId: role.companyId, userId,
+        loginId: login._id, mobileEnabled: true, orderCard: true });
+    }
+    await addPhone(owner, 'owner');
+    await addPhone(operator, 'operator');
+    await addPhone(foreignOwner, 'foreign-owner');
+    await ItemMaster.collection.insertOne({ _id: itemId, companyId, sku: 'TEST-BLANKET' });
+    const roll = (recordId, at) => ({ companyId, itemId, gatewayId: 'test', scaleNo: 1,
+      recordId, bomAlertPending: true, at: new Date(at) });
+    await ProductionBlanketRoll.collection.insertMany([
+      roll('a', '2026-11-24T23:00:00Z'), roll('b', '2026-11-25T02:00:00Z'),
+    ]);
+    await queuePendingGatewayBomAlerts();
+    assert.equal(await ProductionBlanketRoll.countDocuments({ bomAlertPending: true }), 0);
+    const queued = await OperationsAlert.find({ companyId }).lean();
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].channel, 'push');
+    assert.match(queued[0].body, /TEST-BLANKET.*no active BOM.*2026-11-25/);
+    const sends = [];
+    const sendPush = event => sendOperationsPush(event, async message => {
+      sends.push(message.token);
+      assert.equal(message.data.body, queued[0].body);
+    });
+    await deliverOneOperationsAlert({ channels: ['push'], sendPush });
+    assert.deepEqual(sends, ['owner']);
+
+    const mismatch = (recordId, code, capacity) => ({
+      companyId, itemId, gatewayId: 'test', scaleNo: 1, recordId, at: new Date('2026-11-25T04:00:00Z'),
+      packingChoiceAlertPending: true, packingChoiceCode: code, unitsPerPack: capacity, inventoryPosted: true,
+    });
+    await ProductionBlanketRoll.collection.insertMany([
+      mismatch('box-a', 101, 2), mismatch('box-b', 101, 2), mismatch('box-c', 101, 3), mismatch('incomplete', 102, null),
+    ]);
+    await queuePendingGatewayPackingChoiceAlerts();
+    const packingAlerts = await OperationsAlert.find({ companyId, source: 'packing' }).lean();
+    assert.equal(packingAlerts.length, 3);
+    assert.ok(packingAlerts.every(row => row.channel === 'push' && row.body.includes('TEST-BLANKET posted with its BOM packaging')));
+    assert.ok(packingAlerts.some(row => row.body.includes('HMI code 101 and units per pack 2')));
+    assert.ok(packingAlerts.some(row => row.body.includes('HMI code 101 and units per pack 3')));
+    assert.ok(packingAlerts.some(row => row.body.includes('HMI code 102 and units per pack (missing)')));
+    assert.equal(await ProductionBlanketRoll.countDocuments({ packingChoiceAlertPending: true }), 0);
+    const packingSends = [];
+    const sendPacking = event => sendOperationsPush(event, async message => {
+      assert.equal(message.data.body, event.body);
+      packingSends.push([message.token, event._id]);
+    });
+    for (let index = 0; index < packingAlerts.length; index++) {
+      assert.equal(await deliverOneOperationsAlert({ channels: ['push'], sendPush: sendPacking }), true);
+    }
+    assert.deepEqual(packingSends.map(([token]) => token), ['owner', 'owner', 'owner']);
+    assert.equal(new Set(packingSends.map(([, alertId]) => alertId)).size, 3);
+    await ProductionBlanketRoll.collection.insertOne(mismatch('box-d', 101, 2));
+    await queuePendingGatewayPackingChoiceAlerts();
+    assert.equal(await deliverOneOperationsAlert({ channels: ['push'], sendPush: sendPacking }), false);
+    await OperationsAlert.updateOne({ _id: packingAlerts[0]._id }, { $set: { nextAttemptAt: new Date(0) } });
+    await deliverOneOperationsAlert({ channels: ['push'], sendPush: sendPacking });
+    assert.equal(packingSends.length, 3);
+    await ProductionBlanketRoll.collection.insertOne(roll('c', '2026-11-25T03:00:00Z'));
+    await queuePendingGatewayBomAlerts();
+    assert.equal(await deliverOneOperationsAlert({ channels: ['push'], sendPush }), false);
+    await OperationsAlert.updateOne({ _id: queued[0]._id }, { $set: { nextAttemptAt: new Date(0) } });
+    await deliverOneOperationsAlert({ channels: ['push'], sendPush });
+    assert.deepEqual(sends, ['owner']);
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

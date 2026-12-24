@@ -227,12 +227,17 @@ test('campaign roll pages and streamed reports preserve legacy outcomes on Mongo
     const eightMillimetres = { length: 7300, width: 610, thickness: 8 };
     await ProductionBlanketRoll.collection.insertMany([
       { ...directRecord, recordId: 'legacy-eight', sizeCode: 9, itemId },
-      { ...directRecord, recordId: 'direct-eight', dimensions: eightMillimetres, itemId },
+      { ...directRecord, recordId: 'direct-eight', dimensions: eightMillimetres, itemId,
+        basePackingNeedsReview: true, packingChoiceCode: 232, unitsPerPack: 2, packingSelection: { status: 'REVIEW_REQUIRED' } },
       { ...directRecord, recordId: 'custom-length', dimensions: { ...eightMillimetres, length: 7550 } },
       { ...directRecord, recordId: 'legacy-posted-old-size', sizeCode: 8, itemId: historicalItem },
     ]);
     const dimensionFilters = { ...filters, campaignId: dimensionCampaign };
     const page = await getCampaignProductionRecords(dimensionFilters);
+    const review = page.records.find(row => row.recordId === 'direct-eight');
+    assert.equal(review.basePackingNeedsReview, true);
+    assert.deepEqual([review.packingChoiceCode, review.unitsPerPack, review.packingSelection?.status],
+      [232, 2, 'REVIEW_REQUIRED']);
     assert.deepEqual(page.records.map(row => [row.recordId, row.dimension]), [
       ['legacy-eight', { ...eightMillimetres, unit: 'mm' }],
       ['direct-eight', { ...eightMillimetres, unit: 'mm' }],

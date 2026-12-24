@@ -6,6 +6,15 @@ const GatewayDimensionsSchema = new Schema(
   { length: dimensionField, width: dimensionField, thickness: dimensionField },
   { _id: false }
 );
+const plcInt = { type: Number, min: -32768, max: 32767, validate: Number.isInteger, immutable: true };
+const PackingSelectionSchema = new Schema({
+  status: { type: String, required: true, enum: ['PENDING', 'MATCHED', 'REVIEW_REQUIRED'] },
+  itemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster' },
+  packingOptionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption' },
+  revision: Number,
+  packingItemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster' },
+  baseOnly: Boolean,
+}, { _id: false });
 
 const ProductionBlanketRollSchema = new Schema(
   {
@@ -25,6 +34,15 @@ const ProductionBlanketRollSchema = new Schema(
       required() { return (this.productCode === 1 || this.productCode === 4) && this.dimensions == null; },
     },
     dimensions: { type: GatewayDimensionsSchema },
+    packingChoiceCode: plcInt,
+    unitsPerPack: plcInt,
+    packingSelection: { type: PackingSelectionSchema },
+    packingGroupId: { type: String, maxlength: 80, immutable: true },
+    packingMemberNo: { type: Number, min: 1, max: 32767, validate: Number.isInteger, immutable: true },
+    packingGroupStatus: { type: String, enum: ['READY', 'CLOSED', 'REVIEW_REQUIRED'] },
+    packingGroupError: String,
+    packingGroupNextAttemptAt: Date,
+    packingGroupTransactionId: { type: Schema.Types.ObjectId, ref: 'InventoryTransaction' },
 
     batchNo: { type: String, default: "" },
 
@@ -47,6 +65,9 @@ const ProductionBlanketRollSchema = new Schema(
     },
     inventoryLastError: { type: String, default: null },
     inventoryLastAttemptAt: { type: Date, default: null, index: true },
+    bomAlertPending: Boolean,
+    packingChoiceAlertPending: Boolean,
+    basePackingNeedsReview: Boolean,
     itemId: {
       type: Schema.Types.ObjectId,
       ref: "ItemMaster",
@@ -104,6 +125,18 @@ ProductionBlanketRollSchema.index({
 ProductionBlanketRollSchema.index({
   'inventoryRecovery.alertPendingAt': 1,
 }, { sparse: true, name: 'gateway_recovery_pending_alert' });
+ProductionBlanketRollSchema.index({ bomAlertPending: 1, _id: 1 }, {
+  partialFilterExpression: { bomAlertPending: true }, name: 'gateway_pending_bom_alert',
+});
+ProductionBlanketRollSchema.index({ packingChoiceAlertPending: 1, _id: 1 }, {
+  partialFilterExpression: { packingChoiceAlertPending: true }, name: 'gateway_pending_packing_choice_alert',
+});
+ProductionBlanketRollSchema.index({ companyId: 1, gatewayId: 1, scaleNo: 1, packingGroupId: 1, packingMemberNo: 1 }, {
+  partialFilterExpression: { packingGroupId: { $type: 'string' } }, name: 'gateway_packing_group_members',
+});
+ProductionBlanketRollSchema.index({ packingGroupNextAttemptAt: 1, _id: 1 }, {
+  partialFilterExpression: { packingGroupNextAttemptAt: { $exists: true } }, name: 'gateway_due_packing_groups',
+});
 ProductionBlanketRollSchema.index({
   companyId: 1,
   campaign: 1,

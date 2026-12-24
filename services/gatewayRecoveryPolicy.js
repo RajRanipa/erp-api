@@ -30,6 +30,16 @@ export function gatewayRecoveryFields(document, result, now = new Date()) {
   };
   if (result.posted || result.status === 'NOT_APPLICABLE') return clear;
 
+  if (result.status === 'PENDING_MAPPING' && result.missingBom) {
+    // A catalog correction can release this exact weighing. Keep the Pi
+    // waiting for its label without exhausting the technical retry budget.
+    return {
+      ...clear,
+      [`${prefix}failureCode`]: result.failureCode,
+      [`${prefix}nextAttemptAt`]: new Date(+now + 5 * 60_000),
+    };
+  }
+
   const previous = document.inventoryRecovery || {};
   const attempts = Number(previous.attempts || 0) + 1;
   const needsReview = previous.reviewRequired || result.retryTechnical !== true

@@ -47,6 +47,8 @@ const inventoryTransactionSchema = new Schema({
   },
   status: { type: String, enum: ['POSTED', 'REVERSED'], default: 'POSTED', index: true },
   idempotencyKey: { type: String, trim: true, required: true, maxlength: 240 },
+  recipeId: { type: Schema.Types.ObjectId, ref: 'ManufacturingRecipe' },
+  basePackingNeedsReview: Boolean,
   effectiveAt: { type: Date, default: Date.now, required: true, index: true },
   referenceType: { type: String, trim: true, uppercase: true, default: null },
   referenceId: { type: String, trim: true, default: null },

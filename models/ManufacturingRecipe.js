@@ -2,14 +2,18 @@ import mongoose from 'mongoose';
 
 const { Schema } = mongoose;
 
-export function effectiveRecipeFilter(companyId, outputItemId, when = new Date()) {
+export function activeRecipeAt(when = new Date()) {
   return {
-    companyId, outputItemId, status: 'ACTIVE',
+    status: 'ACTIVE',
     $and: [
       { $or: [{ effectiveFrom: null }, { effectiveFrom: { $lte: when } }] },
       { $or: [{ effectiveTo: null }, { effectiveTo: { $gte: when } }] },
     ],
   };
+}
+
+export function effectiveRecipeFilter(companyId, outputItemId, when) {
+  return { companyId, outputItemId, ...activeRecipeAt(when) };
 }
 
 const componentSchema = new Schema({

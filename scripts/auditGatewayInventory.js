@@ -2,14 +2,14 @@ import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 import Campaign from '../models/Campaign.js';
 import ItemMaster from '../models/ItemMaster.js';
-import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
+import ManufacturingRecipe, { activeRecipeAt } from '../models/ManufacturingRecipe.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import {
   resolveGatewayItem,
   resolveGatewayWarehouseId,
 } from '../services/gatewayInventoryService.js';
 import {
-  blanketBagForReceipt, eligibleGatewayPlasticBagItems, gatewayBlanketPackingComponents,
+  blanketBagForReceipt, gatewayBlanketPackingComponents,
 } from '../services/inventoryService.js';
 import { resolveGatewayDimensions } from '../utils/gatewayDimensions.js';
 
@@ -24,6 +24,7 @@ if (!mongoUri || !mongoose.isValidObjectId(companyId)) {
 
 await mongoose.connect(mongoUri, { autoCreate: false, autoIndex: false });
 try {
+  const now = new Date();
   const [warehouseId, campaign, items, recipes, recentRecords] = await Promise.all([
     resolveGatewayWarehouseId(companyId),
     Campaign.findOne({ companyId, status: 'RUNNING' }).select('_id name').lean(),
@@ -31,7 +32,7 @@ try {
       '_id familyId itemClassId sku name status baseUom catchUom trackingPolicy capabilities',
     ).populate({ path: 'familyId', select: 'code status', match: { companyId } })
       .populate({ path: 'itemClassId', select: 'code', match: { companyId } }).lean(),
-    ManufacturingRecipe.find({ companyId, status: 'ACTIVE' })
+    ManufacturingRecipe.find({ companyId, ...activeRecipeAt(now) })
       .select('outputItemId components basisQuantity effectiveFrom effectiveTo')
       .lean(),
     ProductionBlanketRoll.find({ companyId })
@@ -41,7 +42,6 @@ try {
       .lean(),
   ]);
   const itemById = new Map(items.map(item => [String(item._id), item]));
-  const fallbackItems = eligibleGatewayPlasticBagItems(items);
   const configuredItems = items
     .filter(item => item.capabilities?.inventory && item.familyId?.status === 'active')
     .map(item => ({
@@ -91,7 +91,6 @@ try {
       message: resolved.message,
     });
   }
-  const now = new Date();
   const activeBoms = new Map(recipes.map(recipe => [String(recipe.outputItemId), recipe]));
   const missingBoms = [];
   const invalidBlanketBoms = [];
@@ -99,7 +98,7 @@ try {
   for (const item of items) {
     if (!item.capabilities?.manufacturable || item.status !== 'active' || item.itemClassId?.code !== 'FINISHED_GOOD') continue;
     const recipe = activeBoms.get(String(item._id));
-    if (!recipe || recipe.effectiveFrom > now || (recipe.effectiveTo && recipe.effectiveTo < now)) missingBoms.push(item.sku);
+    if (!recipe) missingBoms.push(item.sku);
     if (item.familyId?.code !== 'BLANKET') continue;
     const components = recipe?.components.filter(row => row.stage?.trim().toUpperCase() === 'PACKING');
     const packingRecipe = recipe && {
@@ -114,7 +113,7 @@ try {
       invalidBlanketBoms.push({ sku: item.sku, reason: error.message });
     }
     try {
-      gatewayBlanketPackingComponents(packingRecipe, item.sku, now, fallbackItems);
+      gatewayBlanketPackingComponents(packingRecipe, item.sku, now);
     } catch (error) {
       if (!error.statusCode) throw error;
       gatewayPackingIssues.push({ sku: item.sku, reason: error.message });
@@ -135,7 +134,6 @@ try {
     finishedGoodsMissingEffectiveBom: missingBoms,
     mandatoryPlasticBagPacking: {
       ready: blanketPackingReady, invalidBlanketBoms, gatewayIssues: gatewayPackingIssues,
-      eligibleFallbackItems: fallbackItems.map(({ _id, sku, name }) => ({ itemId: _id, sku, name })),
     },
     recentSpecificationMappings: mappings,
     gatewaySetupReady,

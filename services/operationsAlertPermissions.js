@@ -19,6 +19,7 @@ export function canReceiveBackendAlerts(actor, developerIds = process.env.ERP_BA
 
 export function canReceiveOperationsAlerts(actor, source = null) {
   if (source === 'backend') return canReceiveBackendAlerts(actor);
+  if (source === 'bom' || source === 'packing') return actor?.isOwner === true || actor?.role?.isOwner === true;
   if (source && !Object.hasOwn(operationsAlertSourcePermission, source)) return false;
   if (actor?.isOwner === true || actor?.role?.isOwner === true) return true;
   if (!source && canReceiveBackendAlerts(actor)) return true;

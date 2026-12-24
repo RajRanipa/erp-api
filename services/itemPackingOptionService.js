@@ -121,6 +121,18 @@ export async function salesPackingOptions(companyId, itemIds, session) {
   return byItem;
 }
 
+export async function gatewayPackingSelection(companyId, itemId, choiceCode, unitsPerPack) {
+  const row = await ItemPackingOption.findOne({ companyId, itemId, choiceCode, unitsPerPack, active: true }).lean();
+  if (row) {
+    const [option] = await withMaterials(companyId, [row]);
+    if (option.materialAvailable) {
+      return { status: 'MATCHED', itemId, packingOptionId: row._id, revision: row.revision,
+        packingItemId: idOf(option.packingItemId), baseOnly: option.baseOnly };
+    }
+  }
+  return { status: 'REVIEW_REQUIRED', itemId };
+}
+
 export function approvedPackingKey(optionId, revision) {
   return `OPT-${optionId}-${revision}`.toUpperCase();
 }

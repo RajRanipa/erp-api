@@ -38,6 +38,7 @@ import { fileURLToPath } from 'url';
 import permissionsRoute from './routes/permissionsRoute.js';
 import { startReportScheduler } from './services/scheduler.js';
 import { startGatewayInventoryReconciler } from './services/gatewayInventoryReconciler.js';
+import { startGatewayPackingWorker } from './services/gatewayPackingWorker.js';
 import { apiContext } from './middleware/apiMiddleware.js';
 import { backendHealthMiddleware } from './middleware/backendHealthMiddleware.js';
 import { backendIncidentsEnabled, watchBackendDatabase } from './services/backendIncidentService.js';
@@ -134,6 +135,7 @@ app.use("/gateway", gatewayRoutes);
 // Start server
 await startReportScheduler();
 startGatewayInventoryReconciler();
+startGatewayPackingWorker();
 
 
 app.use(notFoundHandler);

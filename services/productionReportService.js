@@ -23,6 +23,8 @@ const PRODUCTION_ROW_FIELDS = (
   + 'productCode moduleStripCount temperatureValue densityValue sizeCode dimensions batchNo scaleNo '
   + 'itemId inventoryStatus inventoryLastError inventorySerialNo createdAt updatedAt'
 );
+const PRODUCTION_RECORD_FIELDS = PRODUCTION_ROW_FIELDS
+  + ' basePackingNeedsReview packingChoiceCode unitsPerPack packingSelection.status packingGroupId packingMemberNo packingGroupStatus packingGroupError';
 const PRODUCTION_ITEM_FIELDS = 'sku name familyId attributes baseUom catchUom';
 const PRODUCTION_FAMILY_FIELDS = 'code name';
 const PRODUCTION_SORT = { at: 1, _id: 1 };
@@ -123,9 +125,9 @@ function productionFilter(start, end, companyId, { campaignId } = {}) {
   return query;
 }
 
-function productionRowsQuery(query) {
+function productionRowsQuery(query, fields = PRODUCTION_ROW_FIELDS) {
   return ProductionBlanketRoll.find(query)
-    .select(PRODUCTION_ROW_FIELDS)
+    .select(fields)
     .populate(productionItemPopulation())
     .sort(PRODUCTION_SORT)
     .lean();
@@ -442,7 +444,7 @@ export async function getCampaignProductionRecords({
   let rows = [];
   if (total > 0) {
     if (familyStages) {
-      const projection = Object.fromEntries(PRODUCTION_ROW_FIELDS.split(' ').map(field => [field, 1]));
+      const projection = Object.fromEntries(PRODUCTION_RECORD_FIELDS.split(' ').map(field => [field, 1]));
       rows = await ProductionBlanketRoll.aggregate([
         match, { $sort: PRODUCTION_SORT }, ...familyStages,
         { $skip: startIndex }, { $limit: safeLimit }, { $project: projection },
@@ -451,7 +453,7 @@ export async function getCampaignProductionRecords({
         ...productionItemPopulation(), options: { lean: true },
       });
     } else {
-      rows = await productionRowsQuery(recordsQuery).skip(startIndex).limit(safeLimit);
+      rows = await productionRowsQuery(recordsQuery, PRODUCTION_RECORD_FIELDS).skip(startIndex).limit(safeLimit);
     }
   }
   const records = rows.map(row => ({ ...shapeProduction(row), serialNo: row.inventorySerialNo || null }));

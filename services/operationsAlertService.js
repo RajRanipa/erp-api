@@ -1,6 +1,8 @@
 import Membership from '../models/Membership.js';
+import ItemMaster from '../models/ItemMaster.js';
 import OperationsAlert from '../models/OperationsAlert.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
+import { FACTORY_TIME_ZONE } from '../utils/factoryDate.js';
 import sendMail from '../utils/sendMail.js';
 import { mobilePushConfigured, sendOperationsPush } from './mobilePushService.js';
 import { canReceiveOperationsAlerts } from './operationsAlertPermissions.js';
@@ -26,6 +28,44 @@ export async function queueOperationsAlert({ key, companyId, source, title, body
       upsert: true,
     },
   })), session ? { ordered: true, session } : { ordered: false });
+}
+
+async function queuePendingGatewayItemAlerts(pendingField, groupFields, buildAlert) {
+  const groups = await ProductionBlanketRoll.aggregate([
+    { $match: { [pendingField]: true } },
+    { $sort: { _id: 1 } },
+    { $limit: 100 },
+    { $group: { _id: { companyId: '$companyId', itemId: '$itemId', ...groupFields,
+      date: { $dateToString: { format: '%Y-%m-%d', date: '$at', timezone: FACTORY_TIME_ZONE } } },
+      records: { $push: '$_id' } } },
+    { $lookup: { from: ItemMaster.collection.name, localField: '_id.itemId', foreignField: '_id',
+      let: { company: '$_id.companyId' }, pipeline: [
+        { $match: { $expr: { $eq: ['$companyId', '$$company'] } } }, { $project: { sku: 1 } },
+      ], as: 'items' } },
+  ]);
+  for (const { _id: group, records, items } of groups) {
+    await queueOperationsAlert({ companyId: group.companyId, channels: ['push'],
+      ...buildAlert(group, items[0]?.sku || 'A production item') });
+    await ProductionBlanketRoll.updateMany({ companyId: group.companyId, _id: { $in: records }, [pendingField]: true },
+      { $unset: { [pendingField]: '' } });
+  }
+}
+
+export function queuePendingGatewayBomAlerts() {
+  return queuePendingGatewayItemAlerts('bomAlertPending', {}, ({ itemId, date }, sku) => ({
+    key: `missing-bom:${itemId}:${date}`, source: 'bom',
+    title: 'Production item needs an active BOM',
+    body: `${sku} had no active BOM for production on ${date}. Review its bill of materials in Item Master.`,
+  }));
+}
+
+export function queuePendingGatewayPackingChoiceAlerts() {
+  return queuePendingGatewayItemAlerts('packingChoiceAlertPending',
+    { code: '$packingChoiceCode', capacity: '$unitsPerPack' }, ({ itemId, date, code, capacity }, sku) => ({
+      key: `unmatched-packing:${itemId}:${date}:${code ?? 'missing'}:${capacity ?? 'missing'}`, source: 'packing',
+      title: 'HMI packing choice needs review',
+      body: `${sku} posted with its BOM packaging on ${date}. HMI code ${code ?? '(missing)'} and units per pack ${capacity ?? '(missing)'} had no matching packing option. Check Packing options in Item Master.`,
+    }));
 }
 
 export async function queuePendingGatewayAlerts() {
@@ -127,6 +167,8 @@ export function startOperationsAlertWorker() {
     running = true;
     try {
       await queuePendingGatewayAlerts();
+      await queuePendingGatewayBomAlerts();
+      await queuePendingGatewayPackingChoiceAlerts();
       for (let index = 0; index < 10 && await deliverOneOperationsAlert(); index++);
     } catch (error) {
       console.warn('[operations-alert:worker]', { errorType: error?.name || 'Error' });

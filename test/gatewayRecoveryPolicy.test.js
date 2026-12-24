@@ -7,6 +7,16 @@ import { AppError } from '../utils/errorHandler.js';
 const now = new Date('2026-12-11T09:00:00Z');
 const value = (fields, key) => fields[`inventoryRecovery.${key}`];
 
+test('an outstanding BOM stays eligible for rechecking beyond the technical retry limit', () => {
+  const held = gatewayRecoveryFields({ inventoryRecovery: { attempts: 4 } }, {
+    status: 'PENDING_MAPPING', missingBom: true, failureCode: 'FINISHED_GOOD_BOM_REQUIRED',
+  }, now);
+  assert.equal(value(held, 'failureCode'), 'FINISHED_GOOD_BOM_REQUIRED');
+  assert.equal(+value(held, 'nextAttemptAt'), +now + 5 * 60_000);
+  assert.equal(value(held, 'reviewRequired'), false);
+  assert.equal(value(held, 'alertPendingAt'), null);
+});
+
 test('technical faults retry twice with backoff, then create a single review marker', () => {
   const error = gatewayFailureResult(new Error('raw internal stack detail'));
   assert.equal(error.retryTechnical, true);

@@ -22,6 +22,10 @@ For a Board that also sells in a **Plain box**, open the **Board SKU’s** packi
 
 ## Close a box of two individually weighed rolls
 
+On a commissioned Scale 1 HMI, choose the Blanket's box option with a capacity of two. Weigh and label each roll individually and put both consecutive matching rolls in that physical box. The Pi sends each roll's pack ID and position. Node records each receipt individually. Once both serials have posted with their approved inner bags, Node closes the box and issues one box. The campaign shift records show whether the outer pack is waiting, closed or needs review.
+
+For packing in the web ERP, use the following procedure.
+
 1. Receive the two accepted Blanket rolls through the normal production workflow. Each gets an individual serial and weight. With the Blanket BOM above the ERP issues two plastic bags.
 2. Open **Inventory → Operations → Packing** and select the Blanket SKU. Choose the finished-stock and packaging-stock warehouses and **Plain box · 2 rolls per pack**. Enter a unique **New physical pack reference** such as `D23-001` and write that reference on the box.
 3. Scan each roll into **Unit serial numbers**, one per line. Select **Post this pack**. The stock lot is `PK-D23-001`. If a response is lost, retry with the **same reference and contents**.
@@ -43,12 +47,16 @@ For a new sale where a customer specifies packing, use the web order screen. Cli
 
 ## Prepare an existing installation
 
-The Pi can keep sending weighings while you set up BOMs. For an accepted Blanket with no active BOM, including one with only a draft, the gateway uses the single eligible Plastic Bag from Item Master. It must be active, inventory-enabled, consumable, in the Packaging class and counted in nos. If there are several eligible bags, activate the correct BOM for the blanket running on the line to identify its bag. With an active BOM, the gateway uses that recipe. For other gateway receipts, creating a BOM can follow the normal weighing. Manual ERP production receipts for manufactured finished goods still require an effective BOM.
+The Pi saves each weighing. If the Blanket has no active BOM covering its weighing time, Node holds the original weighing in Gateway Recovery and alerts the owner. Stock, packaging deductions and the roll label wait for a successful receipt. In **Items → Bill of materials**, activate the correct revision for that weighing. The record becomes eligible for automatic retry every five minutes. To retry immediately, select the original weighing in **Inventory → Operations → Gateway Recovery** and choose **Retry selected**. The Pi receives the label once inventory posts.
+
+If the Blanket has an active BOM but the HMI packing choice or capacity does not match an approved option, Node posts the roll, issues the BOM's inner packaging and releases the roll label. It also alerts the owner about the unmatched choice. The outer material remains unissued. After confirming which outer was used, post it against the existing roll serials in **Inventory → Operations → Packing**.
+
+For owner app alerts, enable the operations notification worker (`ERP_OPERATION_NOTIFICATIONS_ENABLED=true`) and push delivery on the owner's registered device.
 
 Before deployment, run `npm run audit:gateway-inventory` from the backend with the intended company's environment. The audit is read-only. Check `gatewaySetupReady`, then verify that the selected bag has available stock in the issuing warehouse. The audit lists unfinished catalog work under `finishedGoodsMissingEffectiveBom`. You can complete that list SKU by SKU after deployment. When setting up outer packing options for sales, verify that the packing option unique index is installed.
 
-For the current blanket batch, use the same bag SKU the line is consuming. Start a new production batch if you change the physical bag SKU. After deployment, follow the next normal roll through the ERP inventory receipt and compare its serial with the printed label. A repeated Pi request returns the original committed serial and label job.
+For the current blanket batch, select the bag SKU the line is consuming. If a BOM revision changes the bag during that batch, Node keeps rolls with different bags in separate stock lots. After deployment, follow the next normal roll through the ERP inventory receipt and compare its serial with the printed label. A repeated Pi request returns the original committed serial and label job.
 
 If a weighing already exists in the gateway recovery queue, correct its missing BOM, material or stock, then use **Inventory → Operations → Gateway Recovery → Retry selected** on the original record. Entering a second weighing for that roll can duplicate production.
 
-The Node.js endpoint `GET /gateway/products/{sku}/packing-options` uses the existing gateway authentication and configured company. It returns choices available for use, with their option IDs, codes, capacities and revisions. For an option configured with the Item Master picker, `packingSku` identifies the selected material. When `baseOnly` is true, the existing inner bag supplies the packaging and `outerSku` is empty. Older base-bag options inherit the bag from the BOM and also have an empty `packingSku`. Today the operator selects packing in the web ERP.
+The Node.js endpoint `GET /gateway/products/{sku}/packing-options` uses the existing gateway authentication and configured company. It returns choices available for use, with their option IDs, codes, capacities and revisions. For an option configured with the Item Master picker, `packingSku` identifies the selected material. When `baseOnly` is true, the existing inner bag supplies the packaging and `outerSku` is empty. Older base-bag options inherit the bag from the BOM and also have an empty `packingSku`. Use the displayed HMI code and capacity for the selected SKU. An unmatched choice is recorded for review. A weighing without an HMI packing choice follows the ordinary roll receipt.
