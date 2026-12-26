@@ -3,6 +3,7 @@ import test from 'node:test';
 import mongoose from 'mongoose';
 import Campaign from '../models/Campaign.js';
 import Company from '../models/Company.js';
+import GatewayIngestBatch from '../models/GatewayIngestBatch.js';
 import InventoryAlertCheck from '../models/InventoryAlertCheck.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
@@ -156,10 +157,12 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(duplicate.storageStatus, 'DUPLICATE');
     assert.deepEqual(duplicate.printJob, first.printJob);
 
-    const [second, rejected, conflicting] = await sendBatch('mixed-sizes', [
+    const [second, rejected, conflicting, emptyNC, emptyOK] = await sendBatch('mixed-sizes', [
       record('second-roll', 1, '', directSize),
       record('rejected-roll', 0),
       record('conflicting-size', 1, '', { ...directSize, sizeCode: 9 }),
+      { ...record('empty-nc', 0), weight: Math.fround(0.05) },
+      { ...record('empty-ok'), weight: 0.05, packingTypeCode: 5, unitsPerPack: 1 },
     ]);
     assert.equal(second.inventoryStatus, 'POSTED', second.message);
     assert.equal(second.printStatus, 'READY', second.message);
@@ -171,6 +174,17 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(conflicting.accepted, false);
     assert.equal(conflicting.retryable, false);
     assert.equal(conflicting.code, 'INVALID_GATEWAY_DIMENSIONS');
+    for (const empty of [emptyNC, emptyOK]) {
+      assert.equal(empty.accepted, false);
+      assert.equal(empty.retryable, false);
+      assert.equal(empty.code, 'GATEWAY_EMPTY_BLANKET_WEIGHT');
+      assert.equal(empty.printStatus, 'NOT_APPLICABLE');
+      assert.equal(empty.printJob, null);
+    }
+    assert.equal(await ProductionBlanketRoll.countDocuments({ companyId, recordId: { $in: ['empty-nc', 'empty-ok'] } }), 0);
+    const auditedBatch = await GatewayIngestBatch.findOne({ companyId, clientBatchId: 'mixed-sizes' }).lean();
+    assert.equal(auditedBatch.rawPayload.records.at(-2).weight, Math.fround(0.05));
+    assert.equal(auditedBatch.processingSummary.recordResults.at(-2).retryable, false);
     assert.equal(first.printJob.barcode.format, 'CODE_128');
     assert.equal(first.printJob.barcode.value, first.printJob.data.serialNo);
     assert.notEqual(first.printJob.barcode.value, second.printJob.barcode.value);
@@ -212,9 +226,24 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal((await reconcilePendingGatewayInventory({ companyId })).claimed, 0);
     await send('lot-conflict');
     assert.equal((await ProductionBlanketRoll.findById(reviewed._id).lean()).inventoryRecovery.attempts, 1);
-    assert.equal(await queuePendingGatewayAlerts(), 1);
+
+    const unmappedSize = { dimensions: { length: 7300, width: 610, thickness: 12 } };
+    const unmappedResults = await sendBatch('unmapped-qualities', [
+      record('unmapped-accepted', 1, '', unmappedSize),
+      record('unmapped-rejected', 0, '', unmappedSize),
+    ]);
+    for (const result of unmappedResults) {
+      assert.equal(result.inventoryStatus, 'PENDING_MAPPING');
+      assert.equal(result.printJob, null);
+      const held = await ProductionBlanketRoll.findOne({ companyId, recordId: result.recordId }).lean();
+      assert.equal(held.inventoryLastError, 'No active BLANKET Item Master record matches the PLC attributes');
+      assert.equal(held.inventoryPosted, false);
+      assert.equal(held.inventoryRecovery.reviewRequired, true);
+      assert.ok(held.inventoryRecovery.alertPendingAt instanceof Date);
+    }
+    assert.equal(await queuePendingGatewayAlerts(), 3);
     assert.equal(await queuePendingGatewayAlerts(), 0);
-    assert.equal(await OperationsAlert.countDocuments({ companyId, source: 'gateway' }), 2);
+    assert.deepEqual((await OperationsAlert.distinct('channel', { companyId, source: 'gateway' })).sort(), ['email', 'push']);
 
     const mock = t.mock.method(ItemMaster, 'aggregate', () => { throw new Error('fixture: temporary database failure'); });
     const transient = await send('temporary-failure', 1, 'TRANSIENT', directSize);
@@ -684,6 +713,33 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(legacyReplay.printJob.data.serialNo, legacyReceipt.serials[0].serialNo);
     assert.equal(await InventoryTransaction.countDocuments({ companyId, referenceId: String(legacyWeighing._id) }), 1);
     assert.deepEqual(await packingStock(), [0, 0]);
+
+    const oldEmpty = await ProductionBlanketRoll.create({
+      companyId, campaign: campaign._id, gatewayId: 'test-pi', productCode: 1, scaleNo: 1,
+      at, recordId: 'legacy-empty', weightKg: 0.05, statusOk: true, sizeCode: 1,
+      temperatureValue: 1260, densityValue: 128,
+    });
+    const heldEmpty = await postAndLinkGatewayInventory({ document: oldEmpty, warehouseId: warehouse._id });
+    assert.equal(heldEmpty.posted, false);
+    assert.equal(heldEmpty.printJob, null);
+    const heldState = await ProductionBlanketRoll.findById(oldEmpty._id).lean();
+    assert.equal(heldState.inventoryRecovery.reviewRequired, true);
+    assert.equal(heldState.inventoryRecovery.nextAttemptAt, null);
+    assert.equal(heldState.inventoryRecovery.failureCode, 'GATEWAY_EMPTY_BLANKET_WEIGHT');
+    assert.equal(await InventoryTransaction.countDocuments({ companyId, referenceId: String(oldEmpty._id) }), 0);
+
+    const alreadyPosted = await ProductionBlanketRoll.create({
+      companyId, campaign: campaign._id, gatewayId: 'test-pi', productCode: 1, scaleNo: 1,
+      at, recordId: 'legacy-posted-empty', weightKg: 0.05, statusOk: true, sizeCode: 1,
+      temperatureValue: 1260, densityValue: 128, inventoryStatus: 'POSTED', inventoryPosted: true,
+    });
+    const [replayed] = await sendBatch('replay-old-empty', [{ ...record('legacy-posted-empty'), weight: 0.05 }]);
+    assert.equal(replayed.accepted, true);
+    assert.equal(replayed.storageStatus, 'DUPLICATE');
+    assert.equal(replayed.inventoryStatus, 'POSTED');
+    assert.equal(replayed.printJob, null);
+    assert.equal(replayed.printStatus, 'NOT_APPLICABLE');
+    assert.equal((await ProductionBlanketRoll.findById(alreadyPosted._id)).updatedAt.getTime(), alreadyPosted.updatedAt.getTime());
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

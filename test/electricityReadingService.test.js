@@ -13,13 +13,14 @@ const octoberFirst = {
   md: '3746.2',
 };
 
-test('electricity readings keep meter values and validate date and slot in IST', () => {
+test('daily electricity readings derive the time of day and accept matching legacy slots', () => {
   const entry = parseElectricityReading(octoberFirst);
   assert.deepEqual(entry, {
     date: '2024-10-01', slot: 'AM', readAt: new Date('2024-10-01T02:40:00Z'),
     kwh: 1128516, kvarh: 197063, kvah: 1147212, pf: -999, md: 3746.2,
   });
   assert.equal(parseElectricityReading({ ...octoberFirst, readAt: '2024-09-30T19:00:00Z' }).slot, 'AM');
+  assert.equal(parseElectricityReading({ ...octoberFirst, slot: undefined, readAt: '2024-10-01T09:00:00Z' }).slot, 'PM');
   assert.throws(() => parseElectricityReading({ ...octoberFirst, slot: 'PM' }), /AM or PM slot/);
   assert.throws(() => parseElectricityReading({ ...octoberFirst, readAt: '2024-09-30T02:40:00Z' }), /selected date in IST/);
   assert.throws(() => parseElectricityReading({ ...octoberFirst, readAt: '2024-10-01T08:10:00' }), /selected date in IST/);
@@ -35,7 +36,7 @@ test('electricity input keeps zero readings and treats missing PF or MD as unkno
   }
 });
 
-test('usage distinguishes a register decrease, zero use, and a missing scheduled slot', () => {
+test('usage preserves legacy same-day intervals and flags skipped calendar days', () => {
   const am = parseElectricityReading(octoberFirst);
   const pm = parseElectricityReading({
     ...octoberFirst, slot: 'PM', readAt: '2024-10-01T20:10:00+05:30',
@@ -44,7 +45,7 @@ test('usage distinguishes a register decrease, zero use, and a missing scheduled
   assert.equal(electricityUsage(am, null), null);
   assert.deepEqual(electricityUsage(pm, am), {
     kwh: 1894, kvarh: null, kvah: 0,
-    previousReadAt: am.readAt, previousDate: '2024-10-01', previousSlot: 'AM', spansMissingSlots: false,
+    previousReadAt: am.readAt, previousDate: '2024-10-01', previousSlot: 'AM', spansMissingDays: false, spansMissingSlots: false,
   });
   const tomorrow = parseElectricityReading({
     ...octoberFirst, date: '2024-10-02', readAt: '2024-10-02T08:10:00+05:30',
@@ -52,6 +53,7 @@ test('usage distinguishes a register decrease, zero use, and a missing scheduled
   });
   assert.equal(electricityUsage(tomorrow, pm).spansMissingSlots, false);
   assert.equal(electricityUsage(tomorrow, pm).kwh, 0.125);
-  assert.equal(electricityUsage(tomorrow, am).spansMissingSlots, true);
+  assert.equal(electricityUsage(tomorrow, am).spansMissingDays, false);
   assert.equal(electricityUsage(tomorrow, am).kvah, 1926);
+  assert.equal(electricityUsage({ ...tomorrow, date: '2024-10-03' }, am).spansMissingDays, true);
 });

@@ -163,6 +163,23 @@ test('gateway builds one traceable Blanket receipt with authoritative PLC weight
   }]);
 });
 
+test('the PLC empty band cannot produce a Blanket receipt, including a rejected roll', () => {
+  const input = { ...baseRecord, item: { _id: 'blanket-item', baseUom: 'roll', catchUom: 'kg' } };
+  for (const weightKg of [0, 0.049, 0.05, Math.fround(0.05)]) {
+    for (const statusOk of [true, false]) {
+      assert.throws(() => buildGatewayInventoryReceiptInput({ ...input, weightKg, statusOk }),
+        { code: 'GATEWAY_EMPTY_BLANKET_WEIGHT' });
+    }
+    assert.equal(buildGatewayPrintJob({
+      document: { ...baseRecord, weightKg }, serial: { serialNo: '2809188586113070' },
+    }), null);
+  }
+  assert.equal(buildGatewayInventoryReceiptInput({ ...input, weightKg: 0.051 }).catchQuantity, 0.051);
+  assert.equal(buildGatewayInventoryReceiptInput({
+    ...input, productCode: 5, item: { baseUom: 'kg' }, weightKg: 0.05,
+  }).quantity, 0.05);
+});
+
 test('gateway uses weight as ET quantity and does not create an ET serial', () => {
   const input = buildGatewayInventoryReceiptInput({
     ...baseRecord,

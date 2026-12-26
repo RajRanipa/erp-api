@@ -143,7 +143,14 @@ export async function deliverOneOperationsAlert({ sendEmail, sendPush = sendOper
       event.recipientIds = await activeProductionReportRecipientIds(event.companyId, event.recipientIds || []);
     }
     if (event.source === 'production' && !event.recipientIds.length) retry = false;
-    else ({ retry } = event.channel === 'email' ? await deliverEmail(event, sendEmail) : await sendPush(event));
+    else if (event.channel === 'email') ({ retry } = await deliverEmail(event, sendEmail));
+    else {
+      const result = await sendPush(event);
+      retry = result.retry;
+      if (['gateway', 'bom', 'packing'].includes(event.source) && result.sent === 0 && !retry && !event.pushedDevices?.length) {
+        console.warn('[operations-alert:no-device-reached]', { eventId: event._id, source: event.source });
+      }
+    }
   } catch {
     // Provider errors must not stop the worker or affect stock transactions.
   }
@@ -160,7 +167,9 @@ export async function deliverOneOperationsAlert({ sendEmail, sendPush = sendOper
 }
 
 export function startOperationsAlertWorker() {
-  if (process.env.ERP_OPERATION_NOTIFICATIONS_ENABLED !== 'true') return;
+  const enabled = process.env.ERP_OPERATION_NOTIFICATIONS_ENABLED === 'true';
+  console.info('[operations-alert:startup]', { enabled, pushConfigured: mobilePushConfigured() });
+  if (!enabled) return;
   let running = false;
   const tick = async () => {
     if (running) return;

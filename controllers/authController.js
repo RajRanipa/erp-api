@@ -17,6 +17,7 @@ import { clearAuthCookies, setAuthCookies } from '../utils/authCookies.js';
 import { resolveAccessContext } from '../services/accessControlService.js';
 import { recordUserAudit } from '../utils/userAudit.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
+import { classifyBackendError } from '../utils/backendIncidentDetails.js';
 import { formatDisplayName } from '../utils/displayName.js';
 
 const APP_NAME = process.env.APP_NAME || 'JNR ERP';
@@ -304,9 +305,17 @@ export async function loginVerifyOtp(req, res) {
 export async function refreshToken(req, res) {
   const rawToken = req.cookies?.refreshToken;
   if (!rawToken) return res.status(401).json({ status: false, code: 'REFRESH_REQUIRED', message: 'Refresh token is missing.' });
+  // A different tab may already have rotated this cookie. A late response
+  // must never overwrite the new cookies that the browser now shares.
+  const staleSession = () => res.status(401).json({
+    status: false, code: 'REFRESH_INVALID', message: 'Session is no longer valid.',
+  });
   try {
+    if (!process.env.JWT_REFRESH_SECRET) throw new Error('Refresh verification unavailable');
     const decoded = jwt.verify(rawToken, process.env.JWT_REFRESH_SECRET);
-    if (decoded.type !== 'refresh') throw new Error('Invalid token type');
+    if (decoded.type !== 'refresh' || !decoded.userId || !decoded.sessionId) {
+      throw new jwt.JsonWebTokenError('Invalid refresh token');
+    }
     const [stored, context, company] = await Promise.all([
       RefreshToken.findMatchingToken(rawToken, decoded.userId),
       resolveAccessContext({
@@ -318,36 +327,32 @@ export async function refreshToken(req, res) {
         : Promise.resolve(null),
     ]);
     if (!stored || stored.expiresAt <= new Date() || stored.sessionId !== decoded.sessionId) {
-      clearAuthCookies(res);
-      return res.status(401).json({ status: false, code: 'REFRESH_INVALID', message: 'Session is no longer valid.' });
+      return staleSession();
     }
+    const currentSession = {
+      _id: stored._id, userId: decoded.userId, sessionId: decoded.sessionId, token: stored.token,
+    };
+    const revoke = async (status, code, message) => {
+      const result = await RefreshToken.deleteOne(currentSession);
+      if (!result.deletedCount) return staleSession();
+      clearAuthCookies(res);
+      return res.status(status).json({ status: false, code, message });
+    };
     const user = context?.user;
     if (!user || user.status !== 'active' || !user.isVerified) {
-      await RefreshToken.deleteOne({ _id: stored._id });
-      clearAuthCookies(res);
-      return res.status(403).json({ status: false, code: 'ACCOUNT_INACTIVE', message: 'Account is not active.' });
+      return await revoke(403, 'ACCOUNT_INACTIVE', 'Account is not active.');
     }
     if (Number(decoded.tokenVersion || 0) !== Number(user.tokenVersion || 0)) {
-      await RefreshToken.deleteOne({ _id: stored._id });
-      clearAuthCookies(res);
-      return res.status(401).json({ status: false, code: 'SESSION_REVOKED', message: 'Session was revoked.' });
-    }
-    if (!context) {
-      clearAuthCookies(res);
-      return res.status(401).json({ status: false, code: 'REFRESH_INVALID', message: 'Session is no longer valid.' });
+      return await revoke(401, 'SESSION_REVOKED', 'Session was revoked.');
     }
     if (context.companyId && context.membership?.status !== 'active') {
-      await RefreshToken.deleteOne({ _id: stored._id });
-      clearAuthCookies(res);
-      return res.status(403).json({ status: false, code: 'MEMBERSHIP_INACTIVE', message: 'Membership is not active.' });
+      return await revoke(403, 'MEMBERSHIP_INACTIVE', 'Membership is not active.');
     }
     if (
       context.membership
       && Number(decoded.membershipVersion || 0) !== Number(context.membership.accessVersion || 0)
     ) {
-      await RefreshToken.deleteOne({ _id: stored._id });
-      clearAuthCookies(res);
-      return res.status(401).json({ status: false, code: 'MEMBERSHIP_SESSION_REVOKED', message: 'Company access changed.' });
+      return await revoke(401, 'MEMBERSHIP_SESSION_REVOKED', 'Company access changed.');
     }
 
     const tokenSource = {
@@ -361,28 +366,38 @@ export async function refreshToken(req, res) {
     const accessToken = generateAccessTokenFromContext(context, tokenSource);
     const nextRefreshToken = generateRefreshToken(tokenSource);
     const nextDecoded = jwt.decode(nextRefreshToken);
-    Object.assign(stored, {
+    // Match the old token atomically so only one concurrent refresh succeeds.
+    // updateOne skips the model's pre-save hashing hook.
+    const rotation = await RefreshToken.updateOne({
+      ...currentSession, expiresAt: { $gt: new Date() },
+    }, { $set: {
       companyId: context.companyId,
       membershipId: context.membership?._id || null,
       tokenVersion: user.tokenVersion || 0,
       sessionId: nextDecoded.sessionId,
-      token: nextRefreshToken,
+      token: RefreshToken.hashToken(nextRefreshToken),
       userAgent: req.headers['user-agent'],
       ip: req.ip,
       device: deviceLabel(req.headers['user-agent']),
       expiresAt: new Date(Date.now() + REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60 * 1000),
-    });
-    const nextSession = await stored.save();
+    } });
+    if (rotation.matchedCount !== 1) return staleSession();
     setAuthCookies(res, { accessToken, refreshToken: nextRefreshToken });
     return res.json({
       status: true,
       message: 'Session refreshed.',
-      sessionId: nextSession.sessionId,
+      sessionId: nextDecoded.sessionId,
       accessTokenExpireAt: Date.now() + ACCESS_TOKEN_EXPIRE_MINUTES * 60 * 1000,
     });
   } catch (error) {
-    clearAuthCookies(res);
-    return res.status(401).json({ status: false, code: 'REFRESH_INVALID', message: 'Session is invalid or expired.' });
+    if (error instanceof jwt.JsonWebTokenError) {
+      clearAuthCookies(res);
+      return res.status(401).json({ status: false, code: 'REFRESH_INVALID', message: 'Session is invalid or expired.' });
+    }
+    if (res.locals) res.locals.backendFailureType = classifyBackendError(error);
+    return res.status(503).json({
+      status: false, code: 'REFRESH_UNAVAILABLE', message: 'Session refresh is temporarily unavailable. Please try again.',
+    });
   }
 }
 

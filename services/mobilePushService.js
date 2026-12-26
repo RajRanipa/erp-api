@@ -173,6 +173,14 @@ async function sendFcm(message) {
   });
 }
 
+function appleAlert(ttl, thread, title, body) {
+  return {
+    headers: { 'apns-push-type': 'alert', 'apns-priority': '10',
+      'apns-expiration': String(Math.floor(Date.now() / 1000) + ttl) },
+    payload: { aps: { alert: { title, body }, sound: 'default', 'thread-id': thread } },
+  };
+}
+
 export function productionReportPushPayload(event, device, ttl) {
   const data = { kind: 'production-report', companyId: String(event.companyId),
     reportShift: event.reportShift, reportDate: event.reportDate, tag: String(event._id) };
@@ -180,9 +188,7 @@ export function productionReportPushPayload(event, device, ttl) {
   const body = 'Open Orient Factory to view the shift report.';
   if (device.platform === 'ios') return {
     token: device._id, data, notification: { title, body },
-    apns: { headers: { 'apns-push-type': 'alert', 'apns-priority': '10',
-      'apns-expiration': String(Math.floor(Date.now() / 1000) + ttl) },
-    payload: { aps: { sound: 'default', 'thread-id': 'production-reports' } } },
+    apns: appleAlert(ttl, 'production-reports', title, body),
   };
   return { token: device._id, android: { priority: 'HIGH', ttl: `${ttl}s` },
     data: { ...data, format: 'erp-order-card-v1', title, body } };
@@ -223,16 +229,18 @@ async function sendToDevices({ kind, companyId, userId, recipientIds, createdAt,
     const fingerprint = event && createHash('sha256').update(device._id).digest('hex');
     if (fingerprint && delivered.has(fingerprint)) continue;
     try {
-      // Data-only delivery lets the installed client draw the card in the background.
-      // Older builds still receive a standard Firebase notification.
-      await send(kind === 'productionReports' && event ? productionReportPushPayload(event, device, ttl) : device.orderCard === true ? {
+      const message = kind === 'productionReports' && event ? productionReportPushPayload(event, device, ttl) : device.orderCard === true ? {
         token: device._id, android, data: { format: 'erp-order-card-v1', kind, title, body, tag },
       } : {
         token: device._id, notification: { title, body },
         android: { ...android, notification: {
           channel_id: 'erp_order_alerts', tag, icon: alert.icon || 'ic_erp_notification', visibility: 'PRIVATE',
         } },
-      });
+      };
+      // FCM applies this override only on Apple devices, including registrations
+      // that predate the platform field. Android draws its card from message.data.
+      if (kind === 'operations') message.apns = appleAlert(ttl, 'erp-operations', title, body);
+      await send(message);
       if (fingerprint) await OperationsAlert.updateOne({ _id: event._id, attempts: event.attempts }, {
         $addToSet: { pushedDevices: fingerprint },
       });
@@ -255,7 +263,7 @@ export const sendOperationsPush = (event, send) => event.source === 'production'
     recipientIds: event.recipientIds, tag: String(event._id), ttl: 3600, event,
   }, send) : Promise.resolve({ sent: 0, retry: false })) : sendToDevices({
   kind: 'operations', source: event.source, companyId: event.companyId,
-  tag: String(event._id), ttl: 3600, event: ['bom', 'packing'].includes(event.source) ? event : undefined,
+  tag: String(event._id), ttl: 3600, event: ['gateway', 'bom', 'packing'].includes(event.source) ? event : undefined,
   notification: { title: event.title, body: ['backend', 'bom', 'packing'].includes(event.source) ? event.body : event.source === 'gateway'
     ? 'Open Gateway Recovery to see the records that need attention.'
     : 'Sign in to the ERP or check your email for details.' },

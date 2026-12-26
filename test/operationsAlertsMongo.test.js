@@ -76,7 +76,7 @@ test('operations alerts deduplicate across runs and isolate email and push deliv
   }
 });
 
-test('BOM holds and distinct HMI packing mismatches queue separate owner pushes per factory day', mongoOptions, async () => {
+test('BOM and packing alerts reach the owner, and gateway review reaches eligible phones across retries', mongoOptions, async () => {
   await mongoose.connect(mongo(`orient_test_gateway_bom_alerts_${id()}`), { serverSelectionTimeoutMS: 5000 });
   try {
     const companyId = id();
@@ -85,7 +85,7 @@ test('BOM holds and distinct HMI packing mismatches queue separate owner pushes 
     const operator = await Role.create({ companyId, key: 'operator', name: 'Operator',
       permissions: ['notifications:operations', 'inventory:receipt', 'bom:read'] });
     const foreignOwner = (await ensureCompanyRoles(id()))[0];
-    async function addPhone(role, name) {
+    async function addPhone(role, name, platform) {
       const { insertedId: userId } = await User.collection.insertOne({
         companyId: role.companyId, email: `${name}@example.test`, status: 'active', isVerified: true,
       });
@@ -93,10 +93,10 @@ test('BOM holds and distinct HMI packing mismatches queue separate owner pushes 
       const login = await RefreshToken.create({ companyId: role.companyId, userId, membershipId: membership._id,
         token: name, expiresAt: new Date(Date.now() + 60000) });
       await mongoose.model('MobilePushDevice').create({ _id: name, companyId: role.companyId, userId,
-        loginId: login._id, mobileEnabled: true, orderCard: true });
+        loginId: login._id, mobileEnabled: true, orderCard: true, platform });
     }
-    await addPhone(owner, 'owner');
-    await addPhone(operator, 'operator');
+    await addPhone(owner, 'owner', 'ios');
+    await addPhone(operator, 'operator', 'android');
     await addPhone(foreignOwner, 'foreign-owner');
     await ItemMaster.collection.insertOne({ _id: itemId, companyId, sku: 'TEST-BLANKET' });
     const roll = (recordId, at) => ({ companyId, itemId, gatewayId: 'test', scaleNo: 1,
@@ -111,12 +111,13 @@ test('BOM holds and distinct HMI packing mismatches queue separate owner pushes 
     assert.equal(queued[0].channel, 'push');
     assert.match(queued[0].body, /TEST-BLANKET.*no active BOM.*2026-11-25/);
     const sends = [];
-    const sendPush = event => sendOperationsPush(event, async message => {
-      sends.push(message.token);
-      assert.equal(message.data.body, queued[0].body);
-    });
+    const sendPush = event => sendOperationsPush(event, async message => { sends.push(message); });
     await deliverOneOperationsAlert({ channels: ['push'], sendPush });
-    assert.deepEqual(sends, ['owner']);
+    assert.deepEqual(sends.map(message => message.token), ['owner']);
+    assert.deepEqual(sends[0].apns.payload.aps.alert, { title: queued[0].title, body: queued[0].body });
+    assert.equal(sends[0].apns.headers['apns-push-type'], 'alert');
+    assert.equal(sends[0].apns.headers['apns-priority'], '10');
+    assert.equal(sends[0].apns.payload.aps.sound, 'default');
 
     const mismatch = (recordId, code, capacity) => ({
       companyId, itemId, gatewayId: 'test', scaleNo: 1, recordId, at: new Date('2026-11-25T04:00:00Z'),
@@ -154,7 +155,27 @@ test('BOM holds and distinct HMI packing mismatches queue separate owner pushes 
     assert.equal(await deliverOneOperationsAlert({ channels: ['push'], sendPush }), false);
     await OperationsAlert.updateOne({ _id: queued[0]._id }, { $set: { nextAttemptAt: new Date(0) } });
     await deliverOneOperationsAlert({ channels: ['push'], sendPush });
-    assert.deepEqual(sends, ['owner']);
+    assert.equal(sends.length, 1);
+
+    await queueOperationsAlert({ key: 'unmapped', companyId, source: 'gateway', channels: ['push'],
+      title: 'Gateway inventory needs review', body: 'A weighing needs review.' });
+    const gateway = await OperationsAlert.findOne({ companyId, source: 'gateway' }).lean();
+    const messages = [];
+    const deliverGateway = event => sendOperationsPush(event, async message => {
+      if (event.attempts === 1 && message.token === 'operator') throw new Error('temporary failure');
+      messages.push(message);
+    });
+    await deliverOneOperationsAlert({ channels: ['push'], sendPush: deliverGateway });
+    assert.deepEqual(messages.map(message => message.token), ['owner']);
+    assert.deepEqual(messages[0].apns.payload.aps.alert, { title: gateway.title,
+      body: 'Open Gateway Recovery to see the records that need attention.' });
+    await OperationsAlert.updateOne({ _id: gateway._id }, { $set: { nextAttemptAt: new Date(0) } });
+    await deliverOneOperationsAlert({ channels: ['push'], sendPush: deliverGateway });
+    assert.deepEqual(messages.map(message => message.token), ['owner', 'operator']);
+    assert.equal(messages[1].android.priority, 'HIGH');
+    assert.equal(messages[1].data.format, 'erp-order-card-v1');
+    assert.equal(messages[1].data.title, gateway.title);
+    assert.equal(messages[1].notification, undefined);
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

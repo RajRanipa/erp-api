@@ -30,14 +30,24 @@ export const shouldAutoPackGatewayReceipt = (familyCode, receiptInput = {}) =>
   normalizeCode(familyCode) === 'BLANKET'
   && normalizeCode(receiptInput.qualityStatus) === 'AVAILABLE';
 
+// A Siemens REAL for 0.05 kg can arrive as 0.05000000074505806.
+const blanketEmptyLimitKg = Math.fround(0.05);
+export function gatewayBlanketWeightError({ productCode, weightKg }) {
+  if (Number(productCode) !== 1 || !Number.isFinite(weightKg) || weightKg > blanketEmptyLimitKg) return null;
+  return new AppError('Blanket weight must exceed the empty-scale limit of 0.05 kg.', {
+    statusCode: 400, code: 'GATEWAY_EMPTY_BLANKET_WEIGHT',
+  });
+}
+
 const labelWeight = value => Number(Number(value || 0).toFixed(3));
+const isPrintableGatewayBlanket = document => Number(document?.productCode) === 1
+  && document.statusOk === true && !gatewayBlanketWeightError(document);
 
 export function buildGatewayPrintJob({
   document,
   serial,
 }) {
-  const familyCode = GATEWAY_PRODUCT_FAMILY[Number(document?.productCode)];
-  if (familyCode !== 'BLANKET' || document?.statusOk !== true || !isValidInventorySerial(serial?.serialNo)) {
+  if (!isPrintableGatewayBlanket(document) || !isValidInventorySerial(serial?.serialNo)) {
     return null;
   }
   const serialNo = String(serial.serialNo);
@@ -73,9 +83,7 @@ export function buildGatewayPrintJob({
 }
 
 async function attachGatewayPrintJob(document, { serial: committedSerial, ...result }) {
-  const required = GATEWAY_PRODUCT_FAMILY[Number(document.productCode)] === 'BLANKET'
-    && document.statusOk === true;
-  if (!required) {
+  if (!isPrintableGatewayBlanket(document)) {
     return { ...result, printStatus: 'NOT_APPLICABLE', printJob: null };
   }
   if (!result.posted) {
@@ -225,6 +233,8 @@ export function buildGatewayInventoryReceiptInput({
     });
   }
   const weight = finiteNumber(weightKg, 'weight');
+  const weightError = gatewayBlanketWeightError({ productCode, weightKg: weight });
+  if (weightError) throw weightError;
   const quantity = gatewayQuantityForItem(weight, item, moduleStripCount);
   const accepted = Boolean(statusOk) || Number(productCode) === 5;
   const qualitySuffix = accepted ? 'OK' : 'REJ';
@@ -536,6 +546,9 @@ export async function postAndLinkGatewayInventory({ document, warehouseId, lease
       message: null,
     });
   }
+  // A weighing saved by an older gateway can still be pending manual or scheduled replay.
+  const weightError = gatewayBlanketWeightError(document);
+  if (weightError) return recordGatewayInventoryResult(document, gatewayFailureResult(weightError), leaseToken);
   let result;
   if (!warehouseId) {
     result = {

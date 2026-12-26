@@ -2,6 +2,7 @@ import Campaign from '../models/Campaign.js';
 import GatewayIngestBatch from '../models/GatewayIngestBatch.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import {
+  gatewayBlanketWeightError,
   postAndLinkGatewayInventory,
   recordGatewayInventoryResult,
   resolveGatewayWarehouseId,
@@ -121,6 +122,8 @@ function validateRecord(record) {
     }
   }
   if (!Number.isFinite(weightKg) || weightKg <= 0) {
+    const emptyWeight = gatewayBlanketWeightError({ productCode, weightKg });
+    if (emptyWeight) throw emptyWeight;
     throw new AppError('weight must be greater than zero', {
       statusCode: 400,
       code: 'INVALID_WEIGHT',
@@ -199,7 +202,8 @@ export async function ingestBlanketBatch({ companyId, payload }) {
   // An older sender would acknowledge production and silently discard a Code 128 job.
   // Reject before storing any rows so the Pi keeps the whole batch for retry.
   if (labelFormat !== 'CODE_128' && records.some(record =>
-    Number(record?.productCode) === 1 && normalizeStatus(record?.status))) {
+    Number(record?.productCode) === 1 && normalizeStatus(record?.status)
+    && !gatewayBlanketWeightError({ productCode: record.productCode, weightKg: Number(record.weight) }))) {
     throw new AppError('Update the gateway sender and printer worker for Code 128 labels, then retry this batch.', {
       statusCode: 409,
       code: 'GATEWAY_BARCODE_UPDATE_REQUIRED',
@@ -280,6 +284,22 @@ export async function ingestBlanketBatch({ companyId, payload }) {
     let foregroundLease = null;
     try {
       record = validateRecord(rawRecord);
+      const weightError = gatewayBlanketWeightError(record);
+      if (weightError) {
+        // Keep the raw event in the batch audit. A replay of an old committed
+        // receipt only acknowledges it; it must never issue another label.
+        const posted = await ProductionBlanketRoll.findOne({
+          companyId, gatewayId: String(gatewayId), recordId: record.recordId, scaleNo: record.scaleNo,
+          inventoryPosted: true,
+        }).select('productCode weightKg').lean();
+        if (!posted || !gatewayBlanketWeightError(posted)) throw weightError;
+        Object.assign(result, {
+          accepted: true, retryable: false, storageStatus: 'DUPLICATE', inventoryStatus: 'POSTED',
+          message: 'This low-weight Blanket was already posted. Review the original inventory receipt.',
+        });
+        summary.duplicates += 1;
+        continue;
+      }
       try {
         const leaseToken = randomUUID();
         const leaseEnd = new Date(Date.now() + GATEWAY_POST_LEASE_MS);
@@ -420,7 +440,7 @@ export async function ingestBlanketBatch({ companyId, payload }) {
           message,
         }));
       } else {
-        if (result.code === 'INVALID_GATEWAY_DIMENSIONS') result.retryable = false;
+        if (['INVALID_GATEWAY_DIMENSIONS', 'GATEWAY_EMPTY_BLANKET_WEIGHT'].includes(result.code)) result.retryable = false;
         summary.failed += 1;
         summary.errors.push(`recordId ${result.recordId || 'unknown'}: ${message}`);
         console.error('[gateway:record-rejected]', JSON.stringify({
