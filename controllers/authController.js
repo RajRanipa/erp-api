@@ -8,12 +8,11 @@ import Membership from '../models/Membership.js';
 import sendMail from '../utils/sendMail.js';
 import {
   ACCESS_TOKEN_EXPIRE_MINUTES,
-  REFRESH_TOKEN_EXPIRE_DAYS,
-  generateAccessToken,
   generateAccessTokenFromContext,
   generateRefreshToken,
 } from '../utils/tokenUtils.js';
 import { clearAuthCookies, setAuthCookies } from '../utils/authCookies.js';
+import { deviceLabel, sessionDevice } from '../utils/sessionDevice.js';
 import { resolveAccessContext } from '../services/accessControlService.js';
 import { recordUserAudit } from '../utils/userAudit.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
@@ -115,15 +114,19 @@ async function verifyOtp({ email, purpose, otp, consume = false }) {
   return { ok: true, record };
 }
 
-function deviceLabel(userAgent = '') {
-  if (/mobile|android|iphone/i.test(userAgent)) return 'Mobile device';
-  if (/macintosh|mac os/i.test(userAgent)) return 'Mac';
-  if (/windows/i.test(userAgent)) return 'Windows';
-  if (/linux/i.test(userAgent)) return 'Linux';
-  return 'Unknown device';
+function verifiedRefresh(req) {
+  const raw = req.cookies?.refreshToken;
+  if (!raw) return null;
+  try {
+    const claims = jwt.verify(raw, process.env.JWT_REFRESH_SECRET);
+    if (claims.type !== 'refresh' || !claims.userId || !claims.sessionId) return null;
+    return { userId: claims.userId, sessionId: claims.sessionId, token: RefreshToken.hashToken(raw) };
+  } catch {
+    return null;
+  }
 }
 
-async function issueSession(req, res, user, { companyId = null, isSetupCompleted } = {}) {
+async function issueSession(req, res, user, { companyId = null, isSetupCompleted, replacing } = {}) {
   const context = await resolveAccessContext({
     userId: user._id,
     companyId: companyId || user.companyId || null,
@@ -141,31 +144,44 @@ async function issueSession(req, res, user, { companyId = null, isSetupCompleted
     });
   }
 
+  const login = replacing || new RefreshToken();
   const tokenSource = {
     _id: user._id,
+    sessionRecordId: login._id,
     companyId: context.companyId,
     membershipId: context.membership?._id || null,
     membershipVersion: context.membership?.accessVersion || 0,
     tokenVersion: user.tokenVersion || 0,
     isSetupCompleted: isSetupCompleted ?? user.isSetupCompleted,
   };
-  const accessToken = generateAccessTokenFromContext(context, tokenSource);
   const refreshToken = generateRefreshToken(tokenSource);
   const decodedRefresh = jwt.decode(refreshToken);
-  const expiresAt = new Date(Date.now() + REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60 * 1000);
-
-  await RefreshToken.create({
+  const fields = {
     userId: user._id,
     companyId: context.companyId,
     membershipId: context.membership?._id || null,
     tokenVersion: user.tokenVersion || 0,
     sessionId: decodedRefresh.sessionId,
-    token: refreshToken,
-    userAgent: req.headers['user-agent'],
-    ip: req.ip,
-    device: deviceLabel(req.headers['user-agent']),
-    expiresAt,
-  });
+    ...sessionDevice(req),
+    expiresAt: new Date(decodedRefresh.exp * 1000),
+  };
+  const accessToken = generateAccessTokenFromContext(context, tokenSource);
+  if (replacing) {
+    // A company switch must not recreate a session another device just revoked.
+    const result = await RefreshToken.updateOne({
+      _id: login._id, userId: user._id, token: login.token, expiresAt: { $gt: new Date() },
+    }, { $set: { ...fields, token: RefreshToken.hashToken(refreshToken) } });
+    if (!result.matchedCount) {
+      throw new AppError('Please retry the company switch.', { statusCode: 409 });
+    }
+  } else {
+    // Retire only the previous login whose cookie this browser/app replaces.
+    // Multiple browsers on the same IP or identical phones remain independent.
+    const previous = verifiedRefresh(req);
+    login.set({ ...fields, token: refreshToken });
+    await login.save();
+    if (previous) await RefreshToken.deleteOne(previous);
+  }
   setAuthCookies(res, { accessToken, refreshToken });
   return {
     accessTokenExpireAt: Date.now() + ACCESS_TOKEN_EXPIRE_MINUTES * 60 * 1000,
@@ -239,7 +255,6 @@ export async function signup(req, res) {
 
 export async function login(req, res) {
   try {
-    console.log("Hit_login_1312")
     const email = normalizeEmail(req.body?.email);
     const password = String(req.body?.password || '');
     const user = await User.findOne({ email }).select('+password');
@@ -326,7 +341,8 @@ export async function refreshToken(req, res) {
         ? Company.findById(decoded.companyId).select('isSetupCompleted').lean()
         : Promise.resolve(null),
     ]);
-    if (!stored || stored.expiresAt <= new Date() || stored.sessionId !== decoded.sessionId) {
+    if (!stored || stored.expiresAt <= new Date() || stored.sessionId !== decoded.sessionId ||
+        (decoded.sid && String(stored._id) !== decoded.sid)) {
       return staleSession();
     }
     const currentSession = {
@@ -357,6 +373,7 @@ export async function refreshToken(req, res) {
 
     const tokenSource = {
       _id: user._id,
+      sessionRecordId: stored._id,
       companyId: context.companyId,
       membershipId: context.membership?._id || null,
       membershipVersion: context.membership?.accessVersion || 0,
@@ -376,17 +393,15 @@ export async function refreshToken(req, res) {
       tokenVersion: user.tokenVersion || 0,
       sessionId: nextDecoded.sessionId,
       token: RefreshToken.hashToken(nextRefreshToken),
-      userAgent: req.headers['user-agent'],
-      ip: req.ip,
-      device: deviceLabel(req.headers['user-agent']),
-      expiresAt: new Date(Date.now() + REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60 * 1000),
+      ...sessionDevice(req),
+      expiresAt: new Date(nextDecoded.exp * 1000),
     } });
     if (rotation.matchedCount !== 1) return staleSession();
     setAuthCookies(res, { accessToken, refreshToken: nextRefreshToken });
     return res.json({
       status: true,
       message: 'Session refreshed.',
-      sessionId: nextDecoded.sessionId,
+      sessionId: String(stored._id),
       accessTokenExpireAt: Date.now() + ACCESS_TOKEN_EXPIRE_MINUTES * 60 * 1000,
     });
   } catch (error) {
@@ -412,6 +427,7 @@ export async function checkAuth(req, res) {
   ]);
   return res.json({
     status: true,
+    accessTokenExpireAt: req.accessTokenExpireAt,
     user: {
       userId: req.user.userId,
       userName: formatDisplayName(user?.fullName || ''),
@@ -432,17 +448,19 @@ export async function checkAuth(req, res) {
 }
 
 export async function logout(req, res) {
-  try {
-    const rawToken = req.cookies?.refreshToken;
-    if (rawToken) {
-      const decoded = jwt.verify(rawToken, process.env.JWT_REFRESH_SECRET);
-      const stored = await RefreshToken.findMatchingToken(rawToken, decoded.userId);
-      if (stored) await stored.deleteOne();
-    }
-  } catch {
-    // Cookie clearing is intentionally best effort.
-  }
+  const current = verifiedRefresh(req);
   clearAuthCookies(res);
+  if (current) {
+    try {
+      await RefreshToken.deleteOne(current);
+    } catch (error) {
+      res.locals.backendFailureType = classifyBackendError(error);
+      return res.status(503).json({
+        status: false, code: 'LOGOUT_LOCAL_ONLY',
+        message: 'Signed out locally. Use another device to remove this session when the server is available.',
+      });
+    }
+  }
   return res.json({ status: true, message: 'Logged out.' });
 }
 
@@ -550,40 +568,52 @@ export async function emailChangeVerify(req, res) {
   return res.json({ status: true, reauthenticate: true, message: 'Email updated. Please log in again.' });
 }
 
+async function currentLoginId(req) {
+  if (req.authSessionId) return req.authSessionId;
+  // Before this upgrade access JWTs did not contain a stable session ID.
+  const current = verifiedRefresh(req);
+  if (!current || String(current.userId) !== req.user.userId) return null;
+  const login = await RefreshToken.exists(current);
+  return login ? String(login._id) : null;
+}
+
 export async function listSessions(req, res) {
-  const sessions = await RefreshToken.find({ userId: req.user.userId, expiresAt: { $gt: new Date() } })
-    .select('sessionId companyId membershipId userAgent ip device createdAt updatedAt expiresAt')
+  const current = await currentLoginId(req);
+  const sessions = await RefreshToken.find({
+    userId: req.user.userId, tokenVersion: req.user.tokenVersion, expiresAt: { $gt: new Date() },
+  })
+    .select('userAgent ip device createdAt updatedAt expiresAt')
     .sort({ updatedAt: -1 })
     .lean();
-  let currentSessionId = null;
-  try {
-    currentSessionId = jwt.verify(req.cookies?.refreshToken, process.env.JWT_REFRESH_SECRET)?.sessionId;
-  } catch {
-    // Access token can still be valid even if the refresh cookie is absent.
-  }
   return res.json({
     status: true,
-    data: sessions.map((session) => ({
-      ...session,
-      current: session.sessionId === currentSessionId,
-    })),
+    data: sessions.map((session) => {
+      const device = deviceLabel(session.userAgent);
+      return {
+        sessionId: String(session._id),
+        device: device === 'Unknown device' ? session.device || device : device,
+        ip: session.ip,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+        expiresAt: session.expiresAt,
+        current: String(session._id) === current,
+      };
+    }),
   });
 }
 
 export async function revokeSession(req, res) {
+  const current = await currentLoginId(req);
+  const id = req.params.sessionId;
+  // Also accept a rotating UUID from a page opened before the upgrade.
   const session = await RefreshToken.findOneAndDelete({
     userId: req.user.userId,
-    sessionId: req.params.sessionId,
+    ...(/^[a-f0-9]{24}$/i.test(id) ? { _id: id } : { sessionId: id }),
   });
   if (!session) return res.status(404).json({ status: false, message: 'Session not found.' });
-  let currentSessionId = null;
-  try {
-    currentSessionId = jwt.verify(req.cookies?.refreshToken, process.env.JWT_REFRESH_SECRET)?.sessionId;
-  } catch {
-    // Ignore.
-  }
-  if (currentSessionId === req.params.sessionId) clearAuthCookies(res);
-  return res.json({ status: true, currentSessionRevoked: currentSessionId === req.params.sessionId, message: 'Session revoked.' });
+  const currentSessionRevoked = String(session._id) === current;
+  if (currentSessionRevoked) clearAuthCookies(res);
+  return res.json({ status: true, currentSessionRevoked, message: 'Session revoked.' });
 }
 
 export async function listMyCompanies(req, res) {
@@ -619,21 +649,19 @@ export async function switchCompany(req, res) {
     return res.status(404).json({ status: false, message: 'Active company membership not found.' });
   }
   const user = await User.findById(req.user.userId);
-  const rawToken = req.cookies?.refreshToken;
-  let previousSession = null;
-  if (rawToken) {
-    try {
-      const decoded = jwt.verify(rawToken, process.env.JWT_REFRESH_SECRET);
-      previousSession = await RefreshToken.findMatchingToken(rawToken, decoded.userId);
-    } catch {
-      // A new valid session can still be issued from the authenticated access token.
-    }
+  const current = verifiedRefresh(req);
+  const previousSession = current && String(current.userId) === req.user.userId &&
+    await RefreshToken.findOne({
+      ...current, ...(req.authSessionId && { _id: req.authSessionId }), expiresAt: { $gt: new Date() },
+    }).select('+token');
+  if (!previousSession) {
+    return res.status(401).json({ status: false, code: 'REFRESH_REQUIRED', message: 'Please renew your session.' });
   }
   const session = await issueSession(req, res, user, {
     companyId,
+    replacing: previousSession,
     isSetupCompleted: Boolean(membership.companyId?.isSetupCompleted),
   });
-  if (previousSession) await RefreshToken.deleteOne({ _id: previousSession._id });
   await Membership.updateMany({ userId: user._id }, { $set: { isDefault: false } });
   await Membership.updateOne({ _id: membership._id }, { $set: { isDefault: true } });
   return res.json({ status: true, message: 'Company switched.', ...session });

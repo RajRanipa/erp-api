@@ -7,7 +7,7 @@ import Membership from '../models/Membership.js';
 import { handleError } from '../utils/errorHandler.js';
 import { generateAccessToken } from '../utils/tokenUtils.js';
 import { ensureCompanyRoles, findCompanyRole } from '../services/accessControlService.js';
-import { setAuthCookies } from '../utils/authCookies.js';
+import { setAccessCookie } from '../utils/authCookies.js';
 
 const companyReadCache = new Map();
 const COMPANY_READ_CACHE_TTL_MS = 60000;
@@ -301,7 +301,7 @@ export async function createCompany(req, res) {
     // here if company is created we need to clear old accesstoken and create new accesstoken with this company id also 
     const payload = {
       id: userId,
-      companyId: company._id || null,
+      sessionRecordId: req.authSessionId,
       role: user.role || 'employee',
       isSetupCompleted: user.isSetupCompleted || false,
       companyId: company._id || null,
@@ -309,8 +309,7 @@ export async function createCompany(req, res) {
     };
 
     const accessToken = await generateAccessToken(payload);
-    const refreshToken = req.cookies?.refreshToken;
-    if (refreshToken) setAuthCookies(res, { accessToken, refreshToken });
+    setAccessCookie(res, accessToken);
 
     return res.status(201).json({ status: true, message: 'Company created', data: company });
   } catch (error) {
@@ -536,6 +535,7 @@ export async function finishCompany(req, res) {
     // Refresh access token with updated flags
     const payload = {
       id: user?.userId || user?._id || user?.id,
+      sessionRecordId: req.authSessionId,
       companyId: saved._id,
       role: user.role || 'employee',
       isSetupCompleted: true,
@@ -544,8 +544,7 @@ export async function finishCompany(req, res) {
 
     // rotate cookie
     const accessToken = await generateAccessToken(payload);
-    const refreshToken = req.cookies?.refreshToken;
-    if (refreshToken) setAuthCookies(res, { accessToken, refreshToken });
+    setAccessCookie(res, accessToken);
 
     return res.status(200).json({ status: true, message: 'Company setup finished', data: saved });
   } catch (error) {

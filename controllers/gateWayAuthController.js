@@ -9,7 +9,7 @@ import { sendSuccess } from '../utils/apiResponse.js';
 import { formatDisplayName } from '../utils/displayName.js';
 import {
   ACCESS_TOKEN_EXPIRE_MINUTES,
-  REFRESH_TOKEN_EXPIRE_DAYS,
+  GATEWAY_REFRESH_TOKEN_EXPIRE_DAYS,
   generateAccessToken,
   generateRefreshToken,
 } from '../utils/tokenUtils.js';
@@ -82,10 +82,10 @@ async function issueGatewaySession(req, user, device) {
     isSetupCompleted,
   };
   const accessToken = await generateAccessToken(tokenSource);
-  const refreshToken = generateRefreshToken(tokenSource);
+  const refreshToken = generateRefreshToken(tokenSource, GATEWAY_REFRESH_TOKEN_EXPIRE_DAYS);
   const refreshClaims = jwt.decode(refreshToken);
   const refreshTokenExpireAt = new Date(
-    Date.now() + REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60 * 1000
+    Date.now() + GATEWAY_REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60 * 1000
   );
 
   await RefreshToken.create({

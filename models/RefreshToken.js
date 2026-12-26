@@ -34,6 +34,7 @@ const refreshTokenSchema = new mongoose.Schema({
 
 // 👇 TTL index correctly defined here
 refreshTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+refreshTokenSchema.index({ userId: 1, updatedAt: -1 });
 
 // 🔐 Hash the token before saving
 refreshTokenSchema.pre('save', function (next) {

@@ -3,7 +3,9 @@ import crypto from 'crypto';
 import { resolveAccessContext } from '../services/accessControlService.js';
 
 export const ACCESS_TOKEN_EXPIRE_MINUTES = 15;
-export const REFRESH_TOKEN_EXPIRE_DAYS = 7;
+// Every web/app renewal replaces the credential and restarts this window.
+export const REFRESH_TOKEN_EXPIRE_DAYS = 30;
+export const GATEWAY_REFRESH_TOKEN_EXPIRE_DAYS = 7;
 
 // Generate access token (short-lived)
 // export const generateAccessToken = (user) => {
@@ -19,6 +21,7 @@ export const generateAccessTokenFromContext = (context, user = {}) => {
   if (!context?.user) throw new Error('Cannot generate token without an access context');
   const payload = {
     userId: context.user._id,
+    ...(user.sessionRecordId && { sid: String(user.sessionRecordId) }),
     companyId: context.companyId || null,
     membershipId: context.membership?._id || null,
     membershipVersion: context.membership?.accessVersion || 0,
@@ -45,11 +48,12 @@ export const generateAccessToken = async (user) => {
 };
 
 // Generate refresh token (long-lived)
-export const generateRefreshToken = (user) => {
+export const generateRefreshToken = (user, expireDays = REFRESH_TOKEN_EXPIRE_DAYS) => {
   const sessionId = crypto.randomUUID();
   return jwt.sign(
     {
       userId: user._id || user.id || user.userId,
+      ...(user.sessionRecordId && { sid: String(user.sessionRecordId) }),
       companyId: user.companyId || null,
       membershipId: user.membershipId || null,
       membershipVersion: user.membershipVersion || 0,
@@ -58,6 +62,6 @@ export const generateRefreshToken = (user) => {
       type: 'refresh',
     },
     process.env.JWT_REFRESH_SECRET,
-    { expiresIn: `${REFRESH_TOKEN_EXPIRE_DAYS}d` }
+    { expiresIn: `${expireDays}d` }
   );
 };

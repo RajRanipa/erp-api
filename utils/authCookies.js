@@ -16,14 +16,17 @@ export function getAuthCookieOptions() {
   return options;
 }
 
-export function setAuthCookies(res, { accessToken, refreshToken }) {
-  const options = getAuthCookieOptions();
+export function setAccessCookie(res, accessToken) {
   res.cookie('accessToken', accessToken, {
-    ...options,
+    ...getAuthCookieOptions(),
     maxAge: ACCESS_TOKEN_EXPIRE_MINUTES * 60 * 1000,
   });
+}
+
+export function setAuthCookies(res, { accessToken, refreshToken }) {
+  setAccessCookie(res, accessToken);
   res.cookie('refreshToken', refreshToken, {
-    ...options,
+    ...getAuthCookieOptions(),
     maxAge: REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60 * 1000,
   });
 }

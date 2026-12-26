@@ -1,4 +1,5 @@
 import jwt from 'jsonwebtoken';
+import RefreshToken from '../models/RefreshToken.js';
 import { permissionImplies, resolveAccessContext } from '../services/accessControlService.js';
 import { reportBackendWorkerFailure } from '../services/backendIncidentService.js';
 import { formatDisplayName } from '../utils/displayName.js';
@@ -64,9 +65,28 @@ const auth = async (req, res, next) => {
   try {
     const authStartedAt = process.hrtime.bigint();
     const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
-    const context = await resolveCachedAccessContext(decoded);
+    // The session row survives token rotation. Check it outside the role cache
+    // so a remote sign-out is effective on the next authenticated request.
+    // Older access tokens receive a sid on their next renewal (within 15 min).
+    const [context, login] = await Promise.all([
+      resolveCachedAccessContext(decoded),
+      decoded.sid ? RefreshToken.exists({
+        _id: decoded.sid,
+        userId: decoded.userId,
+        tokenVersion: decoded.tokenVersion || 0,
+        expiresAt: { $gt: new Date() },
+        // During first-time setup the initial session has no company yet.
+        companyId: { $in: [decoded.companyId || null, null] },
+      }) : null,
+    ]);
     const authElapsedMs = Number(process.hrtime.bigint() - authStartedAt) / 1e6;
     res.locals.serverTimings?.push(`auth;dur=${authElapsedMs.toFixed(2)}`);
+
+    if (decoded.sid && !login) {
+      return res.status(401).json({ status: false, code: 'SESSION_REVOKED', message: 'This device was signed out.' });
+    }
+    req.authSessionId = decoded.sid || null;
+    req.accessTokenExpireAt = decoded.exp ? decoded.exp * 1000 : undefined;
 
     if (!context?.user) {
       return res.status(401).json({ status: false, code: 'USER_NOT_FOUND', message: 'User not found.' });
@@ -122,6 +142,9 @@ const auth = async (req, res, next) => {
     const expired = error?.name === 'TokenExpiredError';
     if (!expired && !['JsonWebTokenError', 'NotBeforeError'].includes(error?.name)) {
       reportBackendWorkerFailure('Authentication', error);
+      return res.status(503).json({
+        status: false, code: 'AUTH_UNAVAILABLE', message: 'Unable to check your session. Please retry.',
+      });
     }
     return res.status(expired ? 401 : 403).json({
       status: false,

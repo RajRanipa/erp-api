@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
-import { refreshToken } from '../controllers/authController.js';
+import { logout, refreshToken } from '../controllers/authController.js';
+import { deviceLabel } from '../utils/sessionDevice.js';
 import RefreshToken from '../models/RefreshToken.js';
 import User from '../models/User.js';
 import { generateRefreshToken } from '../utils/tokenUtils.js';
@@ -75,14 +76,44 @@ test('overlapping tabs rotate once and late or replayed requests leave the new c
     assert.ok(filter.expiresAt.$gt instanceof Date);
   }
   const next = winner.cookies.refreshToken;
-  assert.equal(next.options.maxAge, 7 * 24 * 60 * 60 * 1000);
+  assert.equal(next.options.maxAge, 30 * 24 * 60 * 60 * 1000);
   assert.equal(winner.cookies.accessToken.options.maxAge, 15 * 60 * 1000);
   assert.ok(winner.body.accessTokenExpireAt > Date.now());
-  assert.equal(winner.body.sessionId, row.sessionId);
+  assert.equal(winner.body.sessionId, String(row._id));
+  assert.equal(jwt.decode(winner.cookies.accessToken.value).sid, winner.body.sessionId);
+  assert.equal(jwt.decode(next.value).sid, winner.body.sessionId);
   assert.notEqual(row.sessionId, oldSession.sessionId);
   assert.equal(row.token, RefreshToken.hashToken(next.value));
   assertStale(await refresh(cookie));
   assert.equal((await refresh(next.value)).statusCode, 200);
+});
+
+test('logout clears both local cookies even when the database cannot revoke the session', async t => {
+  const { cookie } = fixture(t);
+  RefreshToken.collection.deleteOne.mock.mockImplementationOnce(async () => {
+    throw Object.assign(new Error('private details'), { name: 'MongoNetworkError' });
+  });
+  const res = {
+    locals: {}, cleared: [],
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; },
+    clearCookie(name) { this.cleared.push(name); },
+  };
+  await logout({ cookies: { refreshToken: cookie } }, res);
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, 'LOGOUT_LOCAL_ONLY');
+  assert.deepEqual(res.cleared, ['accessToken', 'refreshToken']);
+  assert.doesNotMatch(JSON.stringify(res.body), /private details/);
+});
+
+test('device labels distinguish native apps and browsers without echoing raw client data', () => {
+  assert.equal(deviceLabel('OrientERP/1 (Android 15; Samsung SM-123)'), 'Orient ERP on Android 15 · Samsung SM-123');
+  assert.equal(deviceLabel('OrientERP/1 (iOS 18.2)'), 'Orient ERP on iOS 18.2');
+  assert.equal(deviceLabel('Orient Factory Mobile iOS'), 'Orient ERP on iOS');
+  assert.equal(deviceLabel('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1'), 'Safari on iPhone');
+  assert.equal(deviceLabel('Mozilla/5.0 (Windows NT 10.0) Chrome/131.0 Safari/537.36 Edg/131.0'), 'Edge on Windows');
+  assert.equal(deviceLabel('OrientERP/1 (Android 15; <private data>)'), 'Orient ERP app');
+  assert.equal(deviceLabel('unrecognized-client-secret'), 'Unknown device');
 });
 
 test('database read and write failures leave the session available for retry', async t => {
