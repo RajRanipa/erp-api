@@ -9,7 +9,9 @@ import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemMaster from '../models/ItemMaster.js';
+import ItemClass from '../models/ItemClass.js';
 import ItemFamily from '../models/ItemFamily.js';
+import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import InventoryBalance from '../models/InventoryBalance.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
@@ -153,6 +155,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     assert.equal(await DispatchOrder.countDocuments({ companyId }), 0);
     assert.equal(await SalesOrder.countDocuments({ companyId }), 0);
     await assert.rejects(sendMobileTestAlert(phoneOwner, 'dispatch', async () => assert.fail()), { statusCode: 403 });
+    await ItemClass.create({ _id: itemClassId, companyId, code: 'FINISHED_GOOD', name: 'Finished Good' });
     await ItemFamily.collection.insertOne({ _id: familyId, companyId, itemClassId, code: 'BLANKET', name: 'Blanket' });
     await ItemMaster.collection.insertOne({ _id: itemId, companyId, itemClassId, familyId, sku: 'TEST-ROLL', name: 'Test roll',
       status: 'active', baseUom: 'roll', trackingPolicy: { serialTracked: true }, capabilities: { inventory: true, sellable: true },
@@ -340,7 +343,23 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
       { unseen: beforeCompleted.unseen - 1, reviewed: beforeCompleted.reviewed });
     assert.equal((await getSalesOrder(seller, saleId, false)).status, 'DISPATCHED');
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 0);
-    assert.deepEqual(await findSalesItems(seller, 'Test roll'), []);
+    assert.deepEqual((await findSalesItems(seller, 'Test roll')).map(row => row._id), [itemId]);
+    const byProductClass = await ItemClass.create({ companyId, code: 'BY_PRODUCT', name: 'By-product' });
+    const pickerItem = suffix => ({
+      companyId, itemClassId, familyId, sku: `FUTURE-${suffix}`, name: `Future ${suffix}`,
+      attributeFingerprint: `FUTURE-${suffix}`,
+      status: 'active', baseUom: 'nos', capabilities: { inventory: true, sellable: true },
+    });
+    const futureItemId = id();
+    await ItemMaster.collection.insertMany([
+      { ...pickerItem('BOARD'), _id: futureItemId },
+      { ...pickerItem('DRAFT'), status: 'draft' },
+      { ...pickerItem('BYPRODUCT'), itemClassId: byProductClass._id },
+      { ...pickerItem('INTERNAL'), capabilities: { inventory: true, sellable: false } },
+    ]);
+    assert.equal(await InventoryBalance.exists({ companyId, itemId: futureItemId }), null);
+    assert.deepEqual((await findSalesItems(seller, 'FUTURE')).map(row => row._id), [futureItemId]);
+    assert.deepEqual(await findSalesItems(seller, 'FUTURE', { includeUnserialized: false }), []);
 
     const pad = await SalesOrder.insertMany(Array.from({ length: 40 }, (_, index) => ({
       companyId, number: `PAGINATION-${index}`, customerId: sale.customerId,
@@ -359,17 +378,18 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     const bulkItem = id();
     const etItem = id();
     await ItemFamily.collection.insertMany([
-      { _id: bulkFamily, companyId, code: 'BULK', name: 'Bulk Fibre', status: 'active' },
-      { _id: etFamily, companyId, code: 'ET', name: 'ET', status: 'active' },
+      { _id: bulkFamily, companyId, itemClassId, code: 'BULK', name: 'Bulk Fibre', status: 'active' },
+      { _id: etFamily, companyId, itemClassId: byProductClass._id, code: 'ET', name: 'ET', status: 'active' },
     ]);
     await ItemMaster.collection.insertMany([
       { _id: bulkItem, familyId: bulkFamily, sku: 'TEST-BULK', name: 'Test Bulk', baseUom: 'bag', catchUom: 'kg', catchMode: 'NOMINAL', nominalFactor: 20 },
-      { _id: etItem, familyId: etFamily, sku: 'TEST-ET', name: 'Test ET', baseUom: 'kg', catchMode: 'NONE' },
-    ].map(item => ({ ...item, companyId, itemClassId, status: 'active',
+      { _id: etItem, familyId: etFamily, itemClassId: byProductClass._id, sku: 'TEST-ET', name: 'Test ET', baseUom: 'kg', catchMode: 'NONE' },
+    ].map(item => ({ companyId, itemClassId, ...item, status: 'active',
       trackingPolicy: { lotTracked: true, serialTracked: false },
       capabilities: { inventory: true, sellable: true, manufacturable: true },
       attributes: [{ code: 'classification_temperature', normalizedValue: '1260' }],
     })));
+    await ManufacturingRecipe.create({ companyId, outputItemId: bulkItem, status: 'ACTIVE', outputUom: 'bag' });
     const bulkOutput = { type: 'OUTPUT', outputType: 'BULK', grade: '1260', itemId: String(bulkItem),
       warehouseId: String(warehouseId), reference: 'BULK-WEIGHING', quantity: 3, weightKg: 61 };
     await ProductionBlanketRoll.collection.insertOne({ companyId, campaign: campaign._id, recordId: 'PLC-BULK' });

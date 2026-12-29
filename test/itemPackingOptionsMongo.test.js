@@ -261,8 +261,6 @@ test('packing mappings, revision-pinned sales, scanned or bulk dispatch and sour
       const nextBag = id();
       await ItemMaster.collection.insertMany([itemRow(productId,blanket,fg,null,true), itemRow(nextBag,bagFamily,packaging)]);
       await activateBag(productId, bomBag);
-      const currentReceipt = await lot(productId,'BOM-BAG',blanketBaseReceiptKey(bomBag),'Plastic Bag',{sourceType:'PROD_GATEWAY',
-        processStatus:'PACKED',packagingComponents:[{itemId:bomBag,quantity:1,uom:'nos'}]});
       const first = orderInput([{itemId:String(productId),quantity:1}]);
       const catalogRows = await ItemPackingOption.countDocuments({companyId,itemId:productId});
       let pick = (await findSalesItems(actor,String(productId))).find(item=>String(item._id)===String(productId));
@@ -270,6 +268,8 @@ test('packing mappings, revision-pinned sales, scanned or bulk dispatch and sour
       assert.equal(await ItemPackingOption.countDocuments({companyId,itemId:productId}),catalogRows,'picker makes no catalog writes');
       const [baseChoice] = pick.packingOptions;
       const explicit = await createSalesOrder(actor,orderInput([line(productId,baseChoice,1)]));
+      const currentReceipt = await lot(productId,'BOM-BAG',blanketBaseReceiptKey(bomBag),'Plastic Bag',{sourceType:'PROD_GATEWAY',
+        processStatus:'PACKED',packagingComponents:[{itemId:bomBag,quantity:1,uom:'nos'}]});
       const both = await save(productId,setup);
       pick = (await findSalesItems(actor,String(productId))).find(item=>String(item._id)===String(productId));
       assert.deepEqual(pick.packingOptions.map(row=>row.label),['Plastic bag only','Corrugated box — Plain']);

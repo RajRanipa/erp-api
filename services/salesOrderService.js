@@ -3,8 +3,7 @@ import mongoose from 'mongoose';
 import { DateTime } from 'luxon';
 import DispatchOrder from '../models/DispatchOrder.js';
 import DocumentSequence from '../models/DocumentSequence.js';
-import InventoryBalance from '../models/InventoryBalance.js';
-import InventoryLot from '../models/InventoryLot.js';
+import ItemClass from '../models/ItemClass.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Party from '../models/Party.js';
 import SalesOrder from '../models/SalesOrder.js';
@@ -58,56 +57,26 @@ export function findSalesCustomers(actor, search) {
 
 export async function findSalesItems(actor, search, { includeUnserialized = true } = {}) {
   const { companyId } = actor;
+  const stockFilter = stockItemFilters({ search: text(search, 150, 'item search') });
+  const finishedGoods = await ItemClass.findOne({ companyId, code: 'FINISHED_GOOD' }).select('_id').lean();
+  if (!finishedGoods) return [];
   const query = {
     companyId, ...eligibleItems,
+    itemClassId: finishedGoods._id,
     ...(!includeUnserialized && { 'trackingPolicy.serialTracked': true }),
+    ...stockFilter,
   };
-  const stockFilter = stockItemFilters({ search: text(search, 150, 'item search') });
-  const filter = ItemMaster.find({ ...query, ...stockFilter }).cast();
-  const fields = Object.fromEntries(`${itemDetails} familyId`.split(' ').map(field => [field, 1]));
-  // The picker retains the existing on-hand eligibility without summing stock
-  // or loading a breakdown by packing. Stop at the first qualifying balance.
-  const candidates = await ItemMaster.aggregate([
-    { $match: filter },
-    { $sort: { name: 1, sku: 1, _id: 1 } },
-    { $lookup: {
-      from: InventoryBalance.collection.name,
-      localField: '_id',
-      foreignField: 'itemId',
-      as: 'stockMatch',
-      pipeline: [
-        { $match: { companyId: filter.companyId, onHand: { $gt: 0 } } },
-        { $lookup: {
-          from: InventoryLot.collection.name,
-          localField: 'lotId',
-          foreignField: '_id',
-          let: { needsPacking: { $lte: [{ $ifNull: ['$available', 0] }, 0] } },
-          as: 'packed',
-          pipeline: [
-            { $match: { companyId: filter.companyId, $expr: '$$needsPacking',
-              packingLabel: { $nin: [null, /^\s*unpacked\s*$/i] },
-              packingKey: { $not: /^unpacked$/i } } },
-            { $project: { _id: 1 } },
-          ],
-        } },
-        { $match: { $or: [{ available: { $gt: 0 } }, { 'packed.0': { $exists: true } }] } },
-        { $limit: 1 },
-        { $project: { _id: 1 } },
-      ],
-    } },
-    { $match: { 'stockMatch.0': { $exists: true } } },
-    { $limit: 40 },
-    { $project: fields },
-  ]);
-  if (!candidates.length) return [];
-  const items = await ItemMaster.populate(candidates, { path: 'familyId', select: 'code name', match: { companyId } });
+  const items = await ItemMaster.find(query).select(`${itemDetails} familyId`)
+    .sort({ name: 1, sku: 1, _id: 1 }).limit(40)
+    .populate({ path: 'familyId', select: 'code name', match: { companyId } }).lean();
+  if (!items.length) return [];
   const packingByItem = await salesPackingOptions(companyId, items);
-  return items.flatMap(item => {
+  return items.map(item => {
     const packingOptions = packingByItem.get(String(item._id));
-    if (packingOptions?.length === 0) return [];
-    return [{ ...item, name: formatShotName(item.name, item.familyId?.code),
+    return { ...item, name: formatShotName(item.name, item.familyId?.code),
       serialTracked: item.trackingPolicy?.serialTracked === true,
-      packingOptions: (packingOptions || []).map(({ approvedBaseKeys, ...choice }) => choice) }];
+      ...(packingOptions?.length === 0 && { packingSetupRequired: true }),
+      packingOptions: (packingOptions || []).map(({ approvedBaseKeys, ...choice }) => choice) };
   });
 }
 
