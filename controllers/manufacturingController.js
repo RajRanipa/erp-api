@@ -9,11 +9,13 @@ import {
   getProductionOrder,
   getRecipe,
   inspectBoardLot,
+  listBoardSalesDemand,
   listBomGroups,
   listOrderBomOptions,
   listProductionOrders,
   listRecipes,
   packBoardLot,
+  planBoardSalesLine,
   processChopping,
   releaseProductionOrder,
   updateRecipe,
@@ -130,6 +132,19 @@ export const getManufacturingOrders = execute(async (req, res) =>
   sendSuccess(res, {
     data: await listProductionOrders(companyIdFromRequest(req), req.query),
   }));
+
+export const getBoardSalesDemand = execute(async (req, res) =>
+  sendSuccess(res, { data: await listBoardSalesDemand(companyIdFromRequest(req), req.query) }));
+
+export const createBoardSalesPlan = execute(async (req, res) => {
+  const { order, duplicate } = await planBoardSalesLine(
+    companyIdFromRequest(req), req.params.salesOrderId, actorIdFromRequest(req), requestInput(req),
+  );
+  return (duplicate ? sendSuccess : sendCreated)(res, {
+    data: order,
+    message: duplicate ? 'Board production already planned' : 'Board production planned as Draft',
+  });
+});
 
 export const getManufacturingOrder = execute(async (req, res) =>
   sendSuccess(res, {

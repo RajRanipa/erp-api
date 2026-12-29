@@ -31,6 +31,7 @@ const order = new Schema({
   dispatchOrderId: { ...ref('DispatchOrder', false), default: null },
   cancelledAt: { type: Date, default: null },
   cancelledBy: ref('User', false),
+  boardPlanningVersion: { type: Number, select: false },
   requestedDispatchDate: String,
   transportName: String,
   vehicleNo: String,

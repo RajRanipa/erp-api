@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 
 const { Schema } = mongoose;
+export const activeProductionOrderStatuses = ['DRAFT', 'RELEASED', 'IN_PROGRESS'];
 
 const materialSnapshotSchema = new Schema({
   itemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster', required: true },
@@ -35,6 +36,10 @@ const productionOrderSchema = new Schema({
   outputUom: { type: String, required: true, trim: true, lowercase: true },
   sourceWarehouseId: { type: Schema.Types.ObjectId, ref: 'Warehouse', required: true },
   outputWarehouseId: { type: Schema.Types.ObjectId, ref: 'Warehouse', required: true },
+  sourceSalesOrderId: { type: Schema.Types.ObjectId, ref: 'SalesOrder', immutable: true },
+  sourceSalesOrderLineIndex: { type: Number, min: 0, max: 29, validate: Number.isInteger, immutable: true },
+  sourceSalesOrderNumber: { type: String, immutable: true },
+  sourceSalesPlanKey: { type: String, immutable: true, select: false },
   status: {
     type: String,
     enum: ['DRAFT', 'RELEASED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
@@ -65,6 +70,16 @@ productionOrderSchema.index(
 );
 productionOrderSchema.index({ companyId: 1, status: 1, createdAt: -1 });
 productionOrderSchema.index({ companyId: 1, outputItemId: 1, createdAt: -1 });
+productionOrderSchema.index({ companyId: 1, sourceSalesOrderId: 1, sourceSalesOrderLineIndex: 1 }, {
+  unique: true,
+  name: 'uniq_company_active_production_sales_line',
+  partialFilterExpression: { sourceSalesOrderId: { $type: 'objectId' }, status: { $in: activeProductionOrderStatuses } },
+});
+productionOrderSchema.index({ companyId: 1, sourceSalesPlanKey: 1 }, {
+  unique: true,
+  name: 'uniq_company_production_sales_plan_key',
+  partialFilterExpression: { sourceSalesPlanKey: { $type: 'string' } },
+});
 
 export default mongoose.models.ProductionOrder
   || mongoose.model('ProductionOrder', productionOrderSchema, 'productionorders');

@@ -37,6 +37,17 @@ test('production orders have a separate BOM picker for order creation', () => {
   assert.equal(authorize('get', '/orders', ['bom:read']), 403);
 });
 
+test('Board demand and production planning are gated independently of Sales Orders', () => {
+  const demand = '/orders/board-sales-demand';
+  const plan = `${demand}/:salesOrderId/plan`;
+  assert.equal(authorize('get', demand, ['production:read']), 200);
+  assert.equal(authorize('get', demand, ['salesorders:manage', 'salesorders:submit']), 403);
+  assert.equal(authorize('post', plan, ['production:read']), 403);
+  assert.equal(authorize('post', plan, ['production:create']), 403);
+  assert.equal(authorize('post', plan, ['production:read', 'production:create']), 200);
+  assert.equal(authorize('post', plan, ['production:full']), 200);
+});
+
 test('BOM writers can look up items for drafts', () => {
   const path = '/boms/item-options';
   assert.equal(authorize('get', path, ['bom:create']), 200);

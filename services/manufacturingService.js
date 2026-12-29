@@ -5,8 +5,9 @@ import InventoryLot from '../models/InventoryLot.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
-import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
-import ProductionOrder from '../models/ProductionOrder.js';
+import ManufacturingRecipe, { effectiveRecipeFilter } from '../models/ManufacturingRecipe.js';
+import ProductionOrder, { activeProductionOrderStatuses } from '../models/ProductionOrder.js';
+import SalesOrder from '../models/SalesOrder.js';
 import Warehouse from '../models/Warehouse.js';
 import {
   postConversion,
@@ -16,6 +17,8 @@ import {
   transitionLotProcess,
 } from './inventoryService.js';
 import { AppError } from '../utils/errorHandler.js';
+import { validOrderQuantity, validateOrderLineQuantities } from './dispatchService.js';
+import { assessSalesFulfillment } from './salesFulfillmentService.js';
 
 const fail = (message, statusCode = 400, code = 'MANUFACTURING_ERROR', details = null) =>
   new AppError(message, { statusCode, code, details });
@@ -52,9 +55,9 @@ const outputItemFilter = (companyId, itemId, status) => ({
   'capabilities.manufacturable': true,
 });
 
-async function activeOutputItem(companyId, itemId) {
+async function activeOutputItem(companyId, itemId, session = null) {
   const item = await ItemMaster.findOne(outputItemFilter(companyId, itemId, 'active'))
-    .populate('familyId', 'code name').lean();
+    .populate({ path: 'familyId', select: 'code name', match: { companyId } }).session(session).lean();
   if (!item) throw fail('Active manufacturable output Item was not found', 404, 'OUTPUT_ITEM_NOT_FOUND');
   return item;
 }
@@ -436,18 +439,24 @@ export async function listBomGroups(companyId, query = {}) {
 export async function createProductionOrder(companyId, actorId, input = {}) {
   const plannedQuantity = positive(input.plannedQuantity, 'plannedQuantity');
   const output = await activeOutputItem(companyId, input.outputItemId);
+  if (output.familyId?.code === 'BOARD') {
+    throw fail('Plan Board production from a confirmed sales order.', 409, 'BOARD_SALES_ORDER_REQUIRED');
+  }
+  const order = await saveProductionDraft(companyId, actorId, input, { output, plannedQuantity });
+  return populatedOrder(ProductionOrder.findOne({ _id: order._id, companyId }));
+}
+
+async function saveProductionDraft(companyId, actorId, input, { output, plannedQuantity, salesSource, session = null }) {
   const recipe = await ManufacturingRecipe.findOne({
     _id: input.recipeId,
-    companyId,
-    outputItemId: output._id,
-    status: 'ACTIVE',
-  }).lean();
+    ...(salesSource ? effectiveRecipeFilter(companyId, output._id) : { companyId, outputItemId: output._id, status: 'ACTIVE' }),
+  }).session(session).lean();
   if (!recipe) throw fail('An active BOM was not found for this item', 404, 'ACTIVE_RECIPE_NOT_FOUND');
   const warehouseCount = await Warehouse.countDocuments({
     _id: { $in: [input.sourceWarehouseId, input.outputWarehouseId] },
     companyId,
     status: 'active',
-  });
+  }).session(session);
   const expectedWarehouseCount = String(input.sourceWarehouseId) === String(input.outputWarehouseId)
     ? 1
     : 2;
@@ -455,7 +464,7 @@ export async function createProductionOrder(companyId, actorId, input = {}) {
     throw fail('Source and output Warehouses must be active', 409, 'INVALID_PRODUCTION_WAREHOUSE');
   }
   const scale = plannedQuantity / recipe.basisQuantity;
-  const order = await ProductionOrder.create({
+  const [order] = await ProductionOrder.create([{
     companyId,
     orderNo: normalizeCode(input.orderNo) || makeOrderNo(),
     outputItemId: output._id,
@@ -465,15 +474,16 @@ export async function createProductionOrder(companyId, actorId, input = {}) {
     outputUom: output.baseUom,
     sourceWarehouseId: input.sourceWarehouseId,
     outputWarehouseId: input.outputWarehouseId,
+    ...salesSource,
     materials: recipe.components.map(component => ({
       itemId: component.itemId,
       plannedQuantity: Number((
-        component.quantity * scale * (1 + component.scrapPercent / 100)
+        component.quantity * scale * (1 + (component.scrapPercent ?? 0) / 100)
       ).toFixed(6)),
       uom: component.uom,
       stage: component.stage,
     })),
-    operations: [...recipe.operations]
+    operations: [...(recipe.operations || [])]
       .sort((left, right) => left.sequence - right.sequence)
       .map(operation => ({
         code: operation.code,
@@ -484,8 +494,125 @@ export async function createProductionOrder(companyId, actorId, input = {}) {
     notes: String(input.notes || '').trim(),
     createdBy: actorId,
     updatedBy: actorId,
-  });
-  return populatedOrder(ProductionOrder.findById(order._id));
+  }], { session });
+  return order;
+}
+
+const openSalesOrder = { cancelledAt: null, dispatchOrderId: null };
+
+// The write arbitrates changes with Sales Orders and dispatch. Planning and
+// release never operate on a sales order that closed in a concurrent request.
+function lockOpenBoardSale(companyId, id, session) {
+  return SalesOrder.findOneAndUpdate({ companyId, _id: id, ...openSalesOrder },
+    { $inc: { boardPlanningVersion: 1 } }, { new: true, session, timestamps: false })
+    .select('number lines').lean();
+}
+
+export async function listBoardSalesDemand(companyId, { cursor } = {}) {
+  const filter = { companyId, ...openSalesOrder };
+  if (cursor != null) {
+    const parts = typeof cursor === 'string' && /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)_([a-f\d]{24})$/i.exec(cursor);
+    const date = parts && new Date(parts[1]);
+    if (!date || !Number.isFinite(date.getTime())) throw fail('Invalid Board sales cursor.', 400, 'INVALID_BOARD_SALES_CURSOR');
+    filter.$or = [{ createdAt: { $lt: date } }, { createdAt: date, _id: { $lt: parts[2] } }];
+  }
+  const family = await ItemFamily.findOne({ companyId, code: 'BOARD' }).select('_id').lean();
+  if (!family) return { orders: [], nextCursor: null };
+  const items = await ItemMaster.find({ companyId, familyId: family._id }).select('status capabilities.manufacturable').lean();
+  if (!items.length) return { orders: [], nextCursor: null };
+  const itemById = new Map(items.map(item => [String(item._id), item]));
+  const limit = 40;
+  const matches = await SalesOrder.find({ ...filter, 'lines.itemId': { $in: items.map(item => item._id) } })
+    .select('number createdAt requestedDispatchDate lines').sort({ createdAt: -1, _id: -1 }).limit(limit + 1).lean();
+  const page = matches.slice(0, limit);
+  if (!page.length) return { orders: [], nextCursor: null };
+  const [assessments, plans] = await Promise.all([
+    assessSalesFulfillment(companyId, page, null, { boardDemand: true }),
+    ProductionOrder.find({ companyId, sourceSalesOrderId: { $in: page.map(row => row._id) } })
+      .select('sourceSalesOrderId sourceSalesOrderLineIndex orderNo status').sort({ createdAt: -1, _id: -1 }).lean(),
+  ]);
+  const planByLine = new Map();
+  const activePlans = new Set();
+  for (const { sourceSalesOrderId, sourceSalesOrderLineIndex, ...plan } of plans) {
+    const key = `${sourceSalesOrderId}:${sourceSalesOrderLineIndex}`;
+    const active = activeProductionOrderStatuses.includes(plan.status);
+    if (!planByLine.has(key) || (active && !activePlans.has(key))) planByLine.set(key, plan);
+    if (active) activePlans.add(key);
+  }
+  const last = page.at(-1);
+  return {
+    orders: page.map(({ _id, number, createdAt, requestedDispatchDate, lines }, index) => ({
+      _id, number, createdAt, requestedDispatchDate,
+      lines: lines.flatMap(({ itemId, name, sku, baseUom, attributes, quantity, packingLabel }, lineIndex) => {
+        const item = itemById.get(String(itemId));
+        if (!item) return [];
+        const work = assessments[index];
+        const key = `${_id}:${lineIndex}`;
+        const productionOrder = planByLine.get(key) || null;
+        const suggestedQuantity = work.lineQuantitiesToPlan[lineIndex];
+        return [{ lineIndex, itemId, name, sku, baseUom, attributes, quantity, packingLabel,
+          fulfillmentStatus: work.lineStatuses[lineIndex], suggestedQuantity, productionOrder,
+          canPlan: !activePlans.has(key) && item.status === 'active' && item.capabilities?.manufacturable === true && suggestedQuantity > 0 }];
+      }),
+    })),
+    nextCursor: matches.length > limit ? `${last.createdAt.toISOString()}_${last._id}` : null,
+  };
+}
+
+export async function planBoardSalesLine(companyId, salesOrderId, actorId, input = {}) {
+  const { lineIndex, recipeId, sourceWarehouseId, outputWarehouseId, plannedQuantity, idempotencyKey } = input;
+  if (![salesOrderId, recipeId, sourceWarehouseId, outputWarehouseId].every(mongoose.isObjectIdOrHexString)
+    || !Number.isInteger(lineIndex) || lineIndex < 0 || lineIndex > 29) {
+    throw fail('Choose a valid sales line, BOM, and warehouses.', 400, 'INVALID_BOARD_SALES_PLAN');
+  }
+  if (!validOrderQuantity(plannedQuantity)) throw fail('Enter a positive planned quantity.', 400, 'INVALID_QUANTITY');
+  if (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/.test(idempotencyKey)) {
+    throw fail('The Board planning request needs a valid idempotency key.', 400, 'INVALID_IDEMPOTENCY_KEY');
+  }
+  const replayFilter = { companyId, sourceSalesPlanKey: idempotencyKey };
+  const lineFilter = { companyId, sourceSalesOrderId: salesOrderId, sourceSalesOrderLineIndex: lineIndex };
+  const matchPlan = previous => {
+    const matches = [salesOrderId, recipeId, sourceWarehouseId, outputWarehouseId].every((id, index) =>
+      String(id).toLowerCase() === String([previous.sourceSalesOrderId, previous.recipeId, previous.sourceWarehouseId, previous.outputWarehouseId][index]));
+    if (!matches || previous.sourceSalesOrderLineIndex !== lineIndex || previous.plannedQuantity !== plannedQuantity) {
+      throw fail('This request key is already attached to a different Board production plan.', 409, 'BOARD_PLAN_KEY_CONFLICT');
+    }
+    return { orderId: previous._id, duplicate: true };
+  };
+  let result;
+  try {
+    result = await runTransaction(async session => {
+      const previous = await ProductionOrder.findOne(replayFilter).session(session).lean();
+      if (previous) return matchPlan(previous);
+      const order = await lockOpenBoardSale(companyId, salesOrderId, session);
+      const line = order?.lines[lineIndex];
+      if (!line) throw fail('This sales line is not awaiting dispatch.', 409, 'BOARD_SALES_LINE_CLOSED');
+      if (await ProductionOrder.exists({ ...lineFilter, status: { $in: activeProductionOrderStatuses } }).session(session)) {
+        throw fail('This sales line already has an open production plan.', 409, 'BOARD_ALREADY_PLANNED');
+      }
+      const output = await activeOutputItem(companyId, line.itemId, session);
+      if (output.familyId?.code !== 'BOARD') throw fail('Select a Board sales line.', 400, 'NOT_A_BOARD_SALES_LINE');
+      validateOrderLineQuantities([{ ...line, quantity: plannedQuantity }]);
+      const [need] = await assessSalesFulfillment(companyId, [order], session, { boardDemand: true });
+      const suggestedQuantity = need.lineQuantitiesToPlan[lineIndex];
+      if (plannedQuantity > suggestedQuantity) {
+        throw fail('Available stock or planned production changed. Refresh the sales demand before planning.',
+          409, 'BOARD_PLANNED_QUANTITY_EXCEEDS_DEMAND', { suggestedQuantity });
+      }
+      const planned = await saveProductionDraft(companyId, actorId, { recipeId, sourceWarehouseId, outputWarehouseId }, {
+        output, plannedQuantity, session,
+        salesSource: { sourceSalesOrderId: order._id, sourceSalesOrderLineIndex: lineIndex,
+          sourceSalesOrderNumber: order.number, sourceSalesPlanKey: idempotencyKey },
+      });
+      return { orderId: planned._id, duplicate: false };
+    });
+  } catch (error) {
+    if (error?.code !== 11000 || !error.keyPattern?.sourceSalesPlanKey) throw error;
+    const previous = await ProductionOrder.findOne(replayFilter).lean();
+    if (!previous) throw error;
+    result = matchPlan(previous);
+  }
+  return { order: await getProductionOrder(companyId, result.orderId), duplicate: result.duplicate };
 }
 
 function directStripReceipts(companyId, orderId) {
@@ -544,6 +671,10 @@ export async function releaseProductionOrder(companyId, orderId, actorId, input 
     if (!order) throw fail('Production Order was not found', 404, 'PRODUCTION_ORDER_NOT_FOUND');
     if (['RELEASED', 'IN_PROGRESS'].includes(order.status)) return;
     if (order.status !== 'DRAFT') throw fail('Only a Draft Production Order can be released', 409, 'ORDER_NOT_DRAFT');
+    if (order.sourceSalesOrderId && !await lockOpenBoardSale(companyId, order.sourceSalesOrderId, session)) {
+      throw fail('This sales order is no longer awaiting dispatch. Its Board draft cannot be released.',
+        409, 'BOARD_SALES_LINE_CLOSED');
+    }
 
     const materials = order.materials.filter(material => material.stage === 'RELEASE');
     const lines = await releaseMaterialLines(companyId, order, materials, input.lotSelections, session);
@@ -958,7 +1089,7 @@ export async function listProductionOrders(companyId, query = {}) {
   }
   const rows = ProductionOrder.find(filter).sort({ createdAt: -1 }).limit(200);
   if (query.view === 'summary') {
-    return rows.select('orderNo outputItemId plannedQuantity actualOutputQuantity outputUom status outputWarehouseId')
+    return rows.select('orderNo outputItemId plannedQuantity actualOutputQuantity outputUom status outputWarehouseId sourceSalesOrderNumber')
       .populate('outputItemId', 'sku name attributes')
       .populate('outputWarehouseId', 'code name')
       .lean();

@@ -12,11 +12,13 @@ import InventoryCostBalance from '../models/InventoryCostBalance.js';
 import InventorySerial from '../models/InventorySerial.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
+import ProductionOrder from '../models/ProductionOrder.js';
+import SalesOrder from '../models/SalesOrder.js';
 import { savePackingOption, approvedPackingKey } from '../services/itemPackingOptionService.js';
 import { postApprovedPacking, postApprovedPackingBatch, postReceipt, postTransfer, postBlanketPacking } from '../services/inventoryService.js';
 import {
   activateRecipe, advanceBoardLot, createProductionOrder, createRecipe, drawBoard, inspectBoardLot,
-  packBoardLot, releaseProductionOrder, updateRecipe,
+  packBoardLot, planBoardSalesLine, releaseProductionOrder, updateRecipe,
 } from '../services/manufacturingService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 
@@ -93,8 +95,16 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
       components: packingComponents,
     });
     await activateRecipe(companyId, packingBomId, null);
-    const packingOrder = await createProductionOrder(companyId, null, {
+    await assert.rejects(createProductionOrder(companyId, null, {
       outputItemId: board, recipeId: packingBomId, plannedQuantity: 6,
+      sourceWarehouseId: warehouseId, outputWarehouseId: warehouseId,
+    }), { code: 'BOARD_SALES_ORDER_REQUIRED' });
+    const sales = await SalesOrder.create({
+      companyId, number: 'SO-BOARD-PACKING', customerId: new mongoose.Types.ObjectId(), customerName: 'Test customer',
+      createdBy: new mongoose.Types.ObjectId(), lines: [{ itemId: board, quantity: 6, baseUom: 'nos', serialTracked: false }],
+    });
+    const { order: packingOrder } = await planBoardSalesLine(companyId, sales._id, null, {
+      lineIndex: 0, recipeId: packingBomId, plannedQuantity: 6, idempotencyKey: 'pack-only-board-plan',
       sourceWarehouseId: warehouseId, outputWarehouseId: warehouseId,
     });
     const released = await releaseProductionOrder(companyId, packingOrder._id, null);
@@ -176,8 +186,14 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'TRANSFER' }), 1);
 
     await receive(raw, 'BOARD-RAW', 10);
-    const order = await createProductionOrder(companyId, null, { outputItemId: board, recipeId: boardBomId,
-      plannedQuantity: 5, sourceWarehouseId: warehouseId, outputWarehouseId: warehouseId });
+    // A historic manually-created order still progresses through later stages.
+    const boardRecipe = await ManufacturingRecipe.findById(boardBomId).lean();
+    const order = await ProductionOrder.create({ companyId, orderNo: 'MO-HISTORY', outputItemId: board,
+      recipeId: boardBomId, recipeRevision: boardRecipe.revision, plannedQuantity: 5, outputUom: 'nos',
+      sourceWarehouseId: warehouseId, outputWarehouseId: warehouseId,
+      materials: boardRecipe.components.map(line => ({ ...line, plannedQuantity: line.quantity })),
+      operations: boardRecipe.operations,
+    });
     await releaseProductionOrder(companyId, order._id, null);
     const drawn = await drawBoard(companyId, order._id, null, { quantity: 5, lotNo: 'DRAW-BOARD' });
     const drawnId = drawn.outputLotIds[0]._id;
