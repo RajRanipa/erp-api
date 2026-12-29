@@ -41,9 +41,11 @@ For a lot-tracked product such as Module Strip, choose the source lot and enter 
 
 ## Sell and dispatch
 
-In **Sales Orders → New sales order**, select the SKU, packing option and quantity in its stock unit. To sell one two-roll plain box and one two-roll woven bag, enter two lines for the same Blanket SKU, each for two rolls with its respective packing option. The sales quantity is four rolls. Dispatch checks the packing on the scanned rolls or the available closed lots. Billing uses the finished units. A change to an option creates a new revision and existing order lines retain the packing revision originally chosen.
+In **Sales Orders → New sales order** on web or phone, select the finished SKU and quantity in rolls. If the Blanket has a valid active BOM that consumes one Plastic Bag per roll, **Plastic bag only** is selected by default. This is the inner bag already issued from the BOM, not unpacked stock or an extra bag to consume. It needs no duplicate packing-option setup. Sales displays packing type and brand, not the packaging material’s SKU.
 
-For a new sale where a customer specifies packing, use the web order screen. Clients submitting only an item and quantity must also send the selected option and revision once the SKU has packing options.
+If the customer wants a box or woven bag, select that approved outer option. Separate lines may repeat the same finished SKU with different packing choices. For example, one two-roll plain box and one two-roll woven bag are two order lines, each for two rolls. Dispatch checks each scanned roll or closed lot against its ordered packing, then billing uses the finished units. The order pins the outer option revision, or the BOM revision and exact bag for **Plastic bag only**. Editing later configurations does not change orders already confirmed.
+
+If the BOM cannot verify the inner bag, the picker does not invent a default. For items that require an explicit packing choice, select a valid configured option before confirming.
 
 ## Prepare an existing installation
 

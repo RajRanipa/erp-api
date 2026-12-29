@@ -13,6 +13,8 @@ const line = new Schema({
   lotNo: String,
   packingKey: String,
   packingOptionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption' },
+  packingBomId: { type: Schema.Types.ObjectId, ref: 'ManufacturingRecipe' },
+  approvedBaseKeys: { type: [String], default: undefined },
   packingOptionRevision: Number,
   packingItemId: { type: Schema.Types.ObjectId, ref: 'ItemMaster' },
   baseOnly: Boolean,
@@ -26,6 +28,7 @@ const scan = new Schema({
   itemId: ref('ItemMaster'),
   serialNo: { type: String, required: true },
   packingOptionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption' },
+  packingBomId: { type: Schema.Types.ObjectId, ref: 'ManufacturingRecipe' },
   scannedBy: ref('User'),
   at: { type: Date, default: Date.now },
 }, { _id: false });

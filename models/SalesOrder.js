@@ -8,6 +8,8 @@ const line = new Schema({
   quantity: { type: Number, required: true, min: 0.000001 },
   serialTracked: Boolean,
   packingOptionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption' },
+  packingBomId: ref('ManufacturingRecipe', false),
+  approvedBaseKeys: { type: [String], default: undefined },
   packingOptionRevision: Number,
   packingItemId: ref('ItemMaster', false),
   baseOnly: Boolean,

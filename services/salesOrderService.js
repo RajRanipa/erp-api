@@ -12,7 +12,8 @@ import { formatShotName } from '../utils/displayName.js';
 import { AppError } from '../utils/errorHandler.js';
 import { createDispatch, validOrderQuantity, validateOrderLineQuantities } from './dispatchService.js';
 import { stockItemFilters } from './inventoryService.js';
-import { approvedPackingKey, resolvePackingOption, salesPackingOptions } from './itemPackingOptionService.js';
+import { approvedPackingKey, blanketBaseReceiptKey, pinnedPackingId, resolvePackingOption,
+  salesPackingLabel, salesPackingOptions } from './itemPackingOptionService.js';
 import { queueMobileAlert } from './mobilePushService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_SALES_ORDER') => new AppError(message, { statusCode, code });
@@ -99,16 +100,14 @@ export async function findSalesItems(actor, search, { includeUnserialized = true
     { $project: fields },
   ]);
   if (!candidates.length) return [];
-  const [packingByItem, items] = await Promise.all([
-    salesPackingOptions(companyId, candidates.map(item => item._id)),
-    ItemMaster.populate(candidates, { path: 'familyId', select: 'code name', match: { companyId } }),
-  ]);
+  const items = await ItemMaster.populate(candidates, { path: 'familyId', select: 'code name', match: { companyId } });
+  const packingByItem = await salesPackingOptions(companyId, items);
   return items.flatMap(item => {
     const packingOptions = packingByItem.get(String(item._id));
     if (packingOptions?.length === 0) return [];
     return [{ ...item, name: formatShotName(item.name, item.familyId?.code),
       serialTracked: item.trackingPolicy?.serialTracked === true,
-      packingOptions: packingOptions || [] }];
+      packingOptions: (packingOptions || []).map(({ approvedBaseKeys, ...choice }) => choice) }];
   });
 }
 
@@ -144,22 +143,44 @@ export async function createSalesOrder(actor, input) {
     return await mongoose.connection.transaction(async session => {
       const existing = await SalesOrder.findOne(existingFilter).session(session);
       if (existing) return existing;
-      const items = await ItemMaster.find({ companyId, ...eligibleItems, _id: { $in: data.lines.map(line => line.itemId) } }).select(itemDetails).session(session).lean();
+      const items = await ItemMaster.find({ companyId, ...eligibleItems, _id: { $in: data.lines.map(line => line.itemId) } })
+        .select(`${itemDetails} familyId`)
+        .populate({ path: 'familyId', select: 'code', match: { companyId } }).session(session).lean();
       if (items.length !== new Set(data.lines.map(line => line.itemId)).size) throw fail('Choose active sellable stock items.');
       const byId = new Map(items.map(item => [String(item._id), item]));
-      const optionsByItem = await salesPackingOptions(companyId, items.map(item => item._id), session);
+      const optionsByItem = await salesPackingOptions(companyId, items, session);
       const lines = [];
       for (const line of data.lines) {
-        let packing;
-        if (line.packingOptionId) {
-          const selected = await resolvePackingOption(companyId, line.itemId, line.packingOptionId, line.packingOptionRevision, session);
-          packing = { choiceCode: selected.choiceCode, packingLabel: selected.label, unitsPerPack: selected.unitsPerPack,
-            packingItemId: selected.packingItemId, baseOnly: selected.baseOnly };
+        const options = optionsByItem.get(line.itemId) || [];
+        const selected = line.packingOptionId
+          ? options.find(choice => String(choice._id) === line.packingOptionId && choice.revision === line.packingOptionRevision)
+          : options.find(choice => choice.isDefault);
+        let packing = {};
+        if (selected?.packingSource === 'BOM') {
+          packing = { packingBomId: selected._id, packingOptionRevision: selected.revision,
+            choiceCode: selected.choiceCode, packingLabel: selected.label, unitsPerPack: selected.unitsPerPack,
+            packingItemId: selected.packingItemId, baseOnly: true, approvedBaseKeys: selected.approvedBaseKeys };
+        } else if (line.packingOptionId) {
+          // Older clients can still send an explicitly configured option ID;
+          // the picker itself only presents the current BOM bag as default.
+          const current = await resolvePackingOption(companyId, line.itemId,
+            line.packingOptionId, line.packingOptionRevision, session);
+          packing = { packingOptionId: current._id, packingOptionRevision: current.revision,
+            choiceCode: current.choiceCode, packingLabel: salesPackingLabel(current), unitsPerPack: current.unitsPerPack,
+            packingItemId: current.packingItemId, baseOnly: current.baseOnly };
         } else if (optionsByItem.has(line.itemId)) {
           throw fail('Select an approved packing option for this item.', 409, 'SALES_PACKING_REQUIRED');
         }
         const { name, sku, baseUom, attributes, trackingPolicy } = byId.get(line.itemId);
-        lines.push({ ...line, ...packing, name, sku, baseUom, attributes, serialTracked: trackingPolicy?.serialTracked === true });
+        lines.push({ itemId: line.itemId, quantity: line.quantity, ...packing,
+          name, sku, baseUom, attributes, serialTracked: trackingPolicy?.serialTracked === true });
+      }
+      // An implicit BOM default and an explicit selection may resolve to the
+      // same variant. Check again after the server has resolved every choice.
+      if (new Set(lines.map(line => line.itemId + ':' +
+        (line.baseOnly && line.unitsPerPack === 1 && line.packingItemId
+          ? `bag:${line.packingItemId}` : pinnedPackingId(line)))).size !== lines.length) {
+        throw fail('This item and packing choice are already on the order. Update the existing quantity.', 400, 'DUPLICATE_SALES_ITEM');
       }
       validateOrderLineQuantities(lines);
       let customer;
@@ -263,10 +284,12 @@ export async function assignSalesDispatch(actor, orderId, input) {
       reference: `${order.number} · ${customer.name}`.slice(0, 100),
       notes: [text(input.notes, 300, 'loading notes'), requested].filter(Boolean).join('\n').slice(0, 500),
       lines: order.lines.map(line => ({ itemId: String(line.itemId), quantity: line.quantity,
-        ...(line.packingOptionId && { packingOptionId: line.packingOptionId, packingOptionRevision: line.packingOptionRevision,
+        ...(pinnedPackingId(line) && { packingOptionId: line.packingOptionId, packingBomId: line.packingBomId,
+          packingOptionRevision: line.packingOptionRevision, approvedBaseKeys: line.approvedBaseKeys,
           choiceCode: line.choiceCode, unitsPerPack: line.unitsPerPack, packingLabel: line.packingLabel,
           packingItemId: line.packingItemId, baseOnly: line.baseOnly,
-          packingKey: approvedPackingKey(line.packingOptionId, line.packingOptionRevision) }) })),
+          packingKey: line.packingBomId ? blanketBaseReceiptKey(line.packingItemId)
+            : approvedPackingKey(line.packingOptionId, line.packingOptionRevision) }) })),
     }, { session, salesOrderId: order._id, salesOrderNumber: order.number, customerName: customer.name });
     if (dispatch.status === 'CANCELLED') {
       throw fail('That dispatch was cancelled. Reopen the dispatch form to create a new assignment.', 409, 'SALES_DISPATCH_CANCELLED');

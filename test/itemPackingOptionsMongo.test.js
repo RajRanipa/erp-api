@@ -15,7 +15,7 @@ import Party from '../models/Party.js';
 import Role from '../models/Role.js';
 import Membership from '../models/Membership.js';
 import User from '../models/User.js';
-import { listPackingMaterials, listPackingOptions, savePackingOption, resolvePackingOption, approvedPackingKey, gatewayHmiPackingSelection, gatewayPackingSelection } from '../services/itemPackingOptionService.js';
+import { listPackingMaterials, listPackingOptions, savePackingOption, resolvePackingOption, approvedPackingKey, blanketBaseReceiptKey, gatewayHmiPackingSelection, gatewayPackingSelection } from '../services/itemPackingOptionService.js';
 import { deleteItemMaster, listItemMasters } from '../services/itemMasterService.js';
 import { createSalesOrder, findSalesItems, assignSalesDispatch } from '../services/salesOrderService.js';
 import { captureScan, completeDispatch, removeDispatchScan, getDispatchLoadDetails } from '../services/dispatchService.js';
@@ -52,7 +52,7 @@ test('packing mappings, revision-pinned sales, scanned or bulk dispatch and sour
     await activateBag(product, bomBag);
     const setup = { choiceCode:21, unitsPerPack:2, active:true, expectedRevision:0, outerItemId:plain };
     const save = (item, data) => savePackingOption(companyId,userId,item,data);
-    let option, base, boardOption;
+    let option, boardOption;
     await t.test('master validates the exact SKU, material family, grade, revision, status and company', async () => {
       await assert.rejects(save(product,{...setup,outerItemId:branded}), {code:'PACKING_MATERIAL_MISMATCH'});
       await assert.rejects(save(product,{...setup,outerItemId:wovenPlain}), {code:'PACKING_MATERIAL_MISMATCH'});
@@ -66,7 +66,7 @@ test('packing mappings, revision-pinned sales, scanned or bulk dispatch and sour
       assert.equal((await listPackingOptions(companyId,product)).options.length,1);
       await assert.rejects(save(product,{choiceCode:10,unitsPerPack:1,expectedRevision:0,active:true}), {code:'INVALID_PACKING_OPTION'});
       // An inherited bag-only mapping saved before the picker became outer-packaging only.
-      base = await ItemPackingOption.create({companyId,itemId:product,choiceCode:10,unitsPerPack:1,revision:1,active:true});
+      await ItemPackingOption.create({companyId,itemId:product,choiceCode:10,unitsPerPack:1,revision:1,active:true});
       boardOption=await save(board,{...setup,outerItemId:largerBox});
       assert.equal(String(boardOption.outerItemId._id), String(largerBox));
       await assert.rejects(resolvePackingOption(companyId,board,option._id,1), {code:'PACKING_OPTION_STALE'});
@@ -256,18 +256,63 @@ test('packing mappings, revision-pinned sales, scanned or bulk dispatch and sour
     const orderInput=(lines)=>({clientId:String(id()),customerId:String(customerId),vehicleNo:'TEST',lines});
     const line=(item,option,quantity)=>({itemId:String(item),packingOptionId:String(option._id),packingOptionRevision:option.revision,quantity});
     const assign=(order)=>assignSalesDispatch(actor,String(order._id),{clientId:String(id()),warehouseId:String(warehouseId),assignedTo:String(userId)});
+    await t.test('the active BOM supplies the only default, and its bag and revision stay pinned after a BOM change', async () => {
+      const productId = id();
+      const nextBag = id();
+      await ItemMaster.collection.insertMany([itemRow(productId,blanket,fg,null,true), itemRow(nextBag,bagFamily,packaging)]);
+      await activateBag(productId, bomBag);
+      const currentReceipt = await lot(productId,'BOM-BAG',blanketBaseReceiptKey(bomBag),'Plastic Bag',{sourceType:'PROD_GATEWAY',
+        processStatus:'PACKED',packagingComponents:[{itemId:bomBag,quantity:1,uom:'nos'}]});
+      const first = orderInput([{itemId:String(productId),quantity:1}]);
+      const catalogRows = await ItemPackingOption.countDocuments({companyId,itemId:productId});
+      let pick = (await findSalesItems(actor,String(productId))).find(item=>String(item._id)===String(productId));
+      assert.deepEqual(pick.packingOptions.map(row=>[row.label,row.isDefault,row.packingSource]),[['Plastic bag only',true,'BOM']]);
+      assert.equal(await ItemPackingOption.countDocuments({companyId,itemId:productId}),catalogRows,'picker makes no catalog writes');
+      const [baseChoice] = pick.packingOptions;
+      const explicit = await createSalesOrder(actor,orderInput([line(productId,baseChoice,1)]));
+      const both = await save(productId,setup);
+      pick = (await findSalesItems(actor,String(productId))).find(item=>String(item._id)===String(productId));
+      assert.deepEqual(pick.packingOptions.map(row=>row.label),['Plastic bag only','Corrugated box — Plain']);
+      assert.equal(pick.packingOptions[1].isDefault,undefined);
+      await assert.rejects(createSalesOrder(actor,orderInput([first.lines[0],line(productId,baseChoice,1)])),{code:'DUPLICATE_SALES_ITEM'});
+      const order = await createSalesOrder(actor,first);
+      assert.equal(String(order.lines[0].packingBomId),String(baseChoice._id));
+      assert.equal(String(order.lines[0].packingItemId),String(bomBag));
+      assert.equal(String(explicit.lines[0].packingBomId),String(baseChoice._id));
+      await ManufacturingRecipe.updateOne({_id:baseChoice._id},{$set:{status:'OBSOLETE'}});
+      await ManufacturingRecipe.create({companyId,outputItemId:productId,status:'ACTIVE',basisQuantity:1,outputUom:'roll',revision:2,
+        components:[bagLine(nextBag)]});
+      await assert.rejects(createSalesOrder(actor,orderInput([line(productId,baseChoice,1)])),{code:'PACKING_OPTION_STALE'});
+      const wrongBag = await lot(productId,'NEW-BAG',blanketBaseReceiptKey(nextBag),'Plastic Bag',{sourceType:'MANUAL_RECEIPT',
+        processStatus:'PACKED',packagingComponents:[{itemId:nextBag,quantity:1,uom:'nos'}]});
+      const boxLot = await lot(productId,'NEW-BOX',approvedPackingKey(both._id,both.revision),'Corrugated box — Plain',{
+        processStatus:'PACKED',sourceType:'APPROVED_PACKING',packagingComponents:[{itemId:bomBag,quantity:1,uom:'nos'},{itemId:plain,quantity:0.5,uom:'nos'}]});
+      const loaded = await assign(order);
+      for (const lotId of [wrongBag,boxLot]) {
+        const wrong = await label(productId,lotId);
+        await assert.rejects(captureScan(actor,String(loaded._id),wrong.serialNo),{code:'WRONG_DISPATCH_PACKING'});
+      }
+      const ok = await label(productId,currentReceipt);
+      const scanned = await captureScan(actor,String(loaded._id),ok.serialNo);
+      assert.equal(String(scanned.scans[0].packingBomId),String(baseChoice._id));
+      await completeDispatch(actor,String(loaded._id));
+      assert.equal((await InventoryLot.findById(currentReceipt)).onHandQuantity,1);
+      assert.equal((await InventoryLot.findById(wrongBag)).onHandQuantity,2);
+      assert.equal((await InventoryLot.findById(boxLot)).onHandQuantity,2);
+    });
     await t.test('same item in two options scans into its matching line, consumes the exact lots and bills once per SKU',async()=>{
       const wrong=await lot(product,'WRONG','LEGACY','Box');
-      const bag=await lot(product,'BAG','PACK-0123456789ABCDEF0123','Plastic Bag',{sourceType:'PROD_GATEWAY',processStatus:'PACKED',
-        packagingComponents:[{itemId:plain,quantity:1,uom:'nos'}]});
+      const bag=await lot(product,'BAG',blanketBaseReceiptKey(bomBag),'Plastic Bag',{sourceType:'PROD_GATEWAY',processStatus:'PACKED',
+        packagingComponents:[{itemId:bomBag,quantity:1,uom:'nos'}]});
       const boxed=await lot(product,'BOX',approvedPackingKey(option._id,1),'Plain box');
       const secondBoxLabel=await label(product,boxed);
       const otherBox=await lot(product,'OTHER-BOX',approvedPackingKey(option._id,1),'Plain box');
       const otherBoxLabel=await label(product,otherBox);
       const unrelated=await label(product,wrong), baseLabel=await label(product,bag), boxLabel=await label(product,boxed);
       const pick=await findSalesItems(actor,'');
-      assert.equal(pick.find(p=>String(p._id)===String(product)).packingOptions.length,2);
-      await assert.rejects(createSalesOrder(actor,orderInput([{itemId:String(product),quantity:1}])), {code:'SALES_PACKING_REQUIRED'});
+      const choices=pick.find(p=>String(p._id)===String(product)).packingOptions;
+      assert.equal(choices.length,2);
+      const base=choices.find(choice=>choice.isDefault);
       const input=orderInput([line(product,base,1),line(product,option,2)]);
       const sale=await createSalesOrder(actor,input);
       const revised=await save(product,{...setup,outerItemId:largerBox,expectedRevision:1});

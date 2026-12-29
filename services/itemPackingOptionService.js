@@ -1,7 +1,8 @@
 import mongoose from 'mongoose';
+import { createHash } from 'node:crypto';
 import ItemMaster from '../models/ItemMaster.js';
 import ItemPackingOption from '../models/ItemPackingOption.js';
-import ManufacturingRecipe, { effectiveRecipeFilter } from '../models/ManufacturingRecipe.js';
+import ManufacturingRecipe, { activeRecipeAt, effectiveRecipeFilter } from '../models/ManufacturingRecipe.js';
 import '../models/ItemFamily.js';
 import '../models/ItemClass.js';
 import { AppError } from '../utils/errorHandler.js';
@@ -46,6 +47,8 @@ const sameId = (a, b) => String(idOf(a)) === String(idOf(b));
 const selectedMaterial = row => row?.packingItemId || row?.outerItemId || null;
 const isBase = row => row.baseOnly ?? row.choiceCode === 10;
 export const isSingleBasePacking = row => isBase(row) && row.unitsPerPack === 1;
+export const hasPinnedPacking = row => Boolean(row.packingOptionId || row.packingBomId);
+export const pinnedPackingId = row => String(row.packingOptionId || row.packingBomId || '');
 
 function classifications(companyId) {
   return ['familyId', 'itemClassId'].map(path => ({ path, select: 'code', match: { companyId }, ordered: true }));
@@ -119,17 +122,73 @@ async function withMaterials(companyId, rows, session) {
   return rows.map(row => present(row, byId.get(String(selectedMaterial(row)))));
 }
 
-export async function salesPackingOptions(companyId, itemIds, session) {
+export function salesPackingLabel(option) {
+  if (option.baseOnly && option.unitsPerPack === 1) return 'Plastic bag only';
+  const type = { BOX: 'Corrugated box', WOVEN_BAG: 'Woven bag', PLASTIC_BAG: 'Plastic bag' }[option.materialFamily];
+  const brand = { plain: 'Plain', branded: 'Branded' }[option.brandType];
+  if (type) return [type, brand].filter(Boolean).join(' — ');
+  return option.label?.split(' · ')[0] || 'Packing option';
+}
+
+function baseBomBag(recipe, materials) {
+  const plastic = new Map();
+  for (const component of recipe.components) {
+    if (component.stage !== 'PACKING') continue;
+    const material = materials.get(String(component.itemId));
+    if (!material?.familyId) return null;
+    if (material.familyId.code !== 'PLASTIC_BAG') continue;
+    if (!stockMaterial(material) || component.uom !== 'nos') return null;
+    const key = String(material._id);
+    plastic.set(key, (plastic.get(key) || 0) + Number(component.quantity));
+  }
+  if (plastic.size !== 1 || !(recipe.basisQuantity > 0)) return null;
+  const [[key, bagCount]] = plastic;
+  return Math.abs(bagCount / recipe.basisQuantity - 1) <= 0.000001 ? materials.get(key) : null;
+}
+
+function baseOptionKeys(rows, itemId, bagId) {
+  return rows.filter(row => row.unitsPerPack === 1 && sameId(row.itemId, itemId))
+    .flatMap(row => [row, ...(row.history || [])]
+      .filter(revision => isBase({ ...revision, choiceCode: row.choiceCode })
+        && (!selectedMaterial(revision) || sameId(selectedMaterial(revision), bagId)))
+      .map(revision => approvedPackingKey(row._id, revision.revision)));
+}
+
+export async function salesPackingOptions(companyId, items, session) {
+  const itemIds = items.map(item => item._id);
+  const blanketIds = items.filter(item => item.familyId?.code === 'BLANKET').map(item => item._id);
   const rows = await ItemPackingOption.find({ companyId, itemId: { $in: itemIds } })
-    .session(session || null).sort({ choiceCode: 1, unitsPerPack: 1 }).lean();
+    .select('+history').session(session || null).sort({ choiceCode: 1, unitsPerPack: 1 }).lean();
   const byItem = new Map();
   for (const option of await withMaterials(companyId, rows, session)) {
     const key = String(option.itemId);
     if (!byItem.has(key)) byItem.set(key, []);
     if (option.active && option.materialAvailable) {
-      const { _id, revision, choiceCode, label, unitsPerPack, baseOnly } = option;
-      byItem.get(key).push({ _id, revision, choiceCode, label, unitsPerPack, baseOnly, packingItemId: idOf(option.packingItemId) });
+      const { _id, revision, choiceCode, unitsPerPack, baseOnly } = option;
+      byItem.get(key).push({ _id, revision, choiceCode, unitsPerPack, baseOnly, packingSource: 'OPTION',
+        label: salesPackingLabel(option), packingItemId: idOf(option.packingItemId) });
     }
+  }
+  if (!blanketIds.length) return byItem;
+
+  const recipes = await ManufacturingRecipe.find({
+    companyId, outputItemId: { $in: blanketIds }, ...activeRecipeAt(),
+  }).select('outputItemId revision basisQuantity components').session(session || null).lean();
+  const componentIds = [...new Set(recipes.flatMap(recipe => recipe.components
+    .filter(component => component.stage === 'PACKING').map(component => String(component.itemId))))];
+  const componentItems = componentIds.length ? await ItemMaster.find({ companyId, _id: { $in: componentIds } })
+    .select(materialFields).populate(classifications(companyId)).session(session || null).lean() : [];
+  const materials = new Map(componentItems.map(item => [String(item._id), item]));
+  for (const recipe of recipes) {
+    const bag = baseBomBag(recipe, materials);
+    if (!bag) continue;
+    const itemId = String(recipe.outputItemId);
+    // This is a virtual sales choice. Neither the picker nor confirmation
+    // creates or edits ItemPackingOption, BOM, warehouse or stock records.
+    const base = { _id: recipe._id, revision: recipe.revision, choiceCode: 10, unitsPerPack: 1, baseOnly: true,
+      packingItemId: bag._id, packingSource: 'BOM', label: 'Plastic bag only', isDefault: true,
+      approvedBaseKeys: baseOptionKeys(rows, itemId, bag._id) };
+    byItem.set(itemId, [base, ...(byItem.get(itemId) || []).filter(option => !isSingleBasePacking(option))]);
   }
   return byItem;
 }
@@ -169,7 +228,30 @@ export function approvedPackingKey(optionId, revision) {
   return `OPT-${optionId}-${revision}`.toUpperCase();
 }
 
+export function blanketBaseReceiptKey(packingItemId) {
+  return `PACK-${createHash('sha256').update(`plastic bag|${packingItemId}:1`).digest('hex').slice(0, 20).toUpperCase()}`;
+}
+
+const bomBaseStockSources = ['PROD_GATEWAY', 'MANUAL_RECEIPT', 'APPROVED_PACKING', 'TRANSFER'];
+const bomBaseStockKeys = line => [blanketBaseReceiptKey(idOf(line.packingItemId)), ...(line.approvedBaseKeys || [])];
+
+export function matchesBomPackingLot(line, lot) {
+  if (!line.packingBomId || !line.packingItemId) return false;
+  const components = lot.packagingComponents || [];
+  return lot.processStatus === 'PACKED' && bomBaseStockSources.includes(lot.sourceType)
+    && bomBaseStockKeys(line).includes(lot.packingKey)
+    && components.length === 1 && sameId(components[0].itemId, line.packingItemId)
+    && components[0].quantity === 1 && components[0].uom === 'nos';
+}
+
 export function dispatchPackingFilter(line) {
+  if (line.packingBomId) return {
+    processStatus: 'PACKED',
+    sourceType: { $in: bomBaseStockSources },
+    packingKey: { $in: bomBaseStockKeys(line) },
+    'packagingComponents.1': { $exists: false },
+    packagingComponents: { $elemMatch: { itemId: idOf(line.packingItemId), quantity: 1, uom: 'nos' } },
+  };
   const key = approvedPackingKey(line.packingOptionId, line.packingOptionRevision);
   if (isSingleBasePacking(line)) {
     const receipt = {

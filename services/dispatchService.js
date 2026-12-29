@@ -14,7 +14,8 @@ import { formatDisplayName } from '../utils/displayName.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
 import { permissionImplies, resolveAccessContext } from './accessControlService.js';
 import { plannedDispatchPacks, postIssueInSession, runTransaction } from './inventoryService.js';
-import { dispatchPackingFilter, isSingleBasePacking } from './itemPackingOptionService.js';
+import { dispatchPackingFilter, hasPinnedPacking, isSingleBasePacking,
+  matchesBomPackingLot, pinnedPackingId } from './itemPackingOptionService.js';
 import { mobilePushConfigured, queueMobileAlert } from './mobilePushService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_DISPATCH') =>
@@ -104,7 +105,8 @@ export async function createDispatch(actor, input, { session = null, salesOrderI
       itemId: requireId(row.itemId, 'item'), quantity: row.quantity,
       lotNo: text(row.lotNo, 120, 'stock lot', false),
       packingKey: text(row.packingKey, 180, 'packing key', false),
-      ...(salesOrderId && row.packingOptionId && { packingOptionId: row.packingOptionId,
+      ...(salesOrderId && hasPinnedPacking(row) && { packingOptionId: row.packingOptionId,
+        packingBomId: row.packingBomId, approvedBaseKeys: row.approvedBaseKeys,
         packingOptionRevision: row.packingOptionRevision, choiceCode: row.choiceCode,
         packingItemId: row.packingItemId, baseOnly: row.baseOnly,
         unitsPerPack: row.unitsPerPack, packingLabel: row.packingLabel }),
@@ -112,7 +114,7 @@ export async function createDispatch(actor, input, { session = null, salesOrderI
   });
   const ids = new Set(lines.map(row => row.itemId));
   if (new Set(lines.map(dispatchLineKey)).size !== lines.length
-    || lines.some(line => !line.packingOptionId && lines.some(other => other !== line && other.itemId === line.itemId))) {
+    || lines.some(line => !hasPinnedPacking(line) && lines.some(other => other !== line && other.itemId === line.itemId))) {
     throw fail('Use one line per item and packing option');
   }
   const warehouse = await Warehouse.exists({ companyId, _id: warehouseId, status: 'active' }).session(session);
@@ -180,13 +182,13 @@ export async function getDispatch(actor, id, office, session) {
 }
 
 function dispatchLineKey(row) {
-  return String(row.itemId) + ':' + String(row.packingOptionId || '');
+  return String(row.itemId) + ':' + pinnedPackingId(row);
 }
 
 function dispatchLineLotFilter(line) {
   const lotNo = line.lotNo?.trim().toUpperCase();
   const key = line.packingKey?.trim().toUpperCase();
-  const packing = line.packingOptionId ? dispatchPackingFilter(line)
+  const packing = hasPinnedPacking(line) ? dispatchPackingFilter(line)
     : key ? { packingKey: key === 'UNPACKED' ? null : key } : {};
   return { itemId: line.itemId, ...(lotNo ? { lotNo } : {}), ...packing };
 }
@@ -205,7 +207,7 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
       .select('entries.allocations.lotId entries.allocations.lotNo entries.allocations.quantity').lean();
     const byTransaction = new Map(transactions.map(row => [String(row._id), row]));
     for (const [index, line] of order.lines.entries()) {
-      if (line.packingOptionId) {
+      if (hasPinnedPacking(line)) {
         const posted = byTransaction.get(String(order.transactionIds[index]));
         pickPacksByLine.set(dispatchLineKey(line), posted?.entries.flatMap(entry => entry.allocations.map(
           ({ lotNo, quantity }) => ({ lotNo, quantity }))) || []);
@@ -229,7 +231,7 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
     packing = [];
   }
   const plannedPacks = order.status === 'ASSIGNED' ? Promise.all(order.lines.map(async line => {
-    if (line.packingOptionId && !needsScan(line) && !isSingleBasePacking(line)) {
+    if (hasPinnedPacking(line) && !needsScan(line) && !isSingleBasePacking(line)) {
       pickPacksByLine.set(dispatchLineKey(line), await plannedDispatchPacks(companyId, warehouseId, line));
     }
   })) : null;
@@ -248,7 +250,7 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
     conflictingSerials: claimStatus ? order.scans.filter(scan => claimStatus.blocked.has(String(scan.serialId))).map(scan => scan.serialNo) : [],
     lines: order.lines.map(line => ({ ...line, product: byId.get(String(line.itemId)) || null,
       ...(pickPacksByLine.has(dispatchLineKey(line)) && { pickPacks: pickPacksByLine.get(dispatchLineKey(line)) }),
-      packingLabels: line.packingOptionId ? [line.packingLabel] : [...(packingByItem.get(String(line.itemId)) || [])].sort(),
+      packingLabels: hasPinnedPacking(line) ? [line.packingLabel] : [...(packingByItem.get(String(line.itemId)) || [])].sort(),
     })),
   };
 }
@@ -322,20 +324,22 @@ export async function captureScan(actor, id, code, { summary = false } = {}) {
       const item = String(serial.itemId);
       const candidates = order.lines.filter(row => String(row.itemId) === item && needsScan(row));
       let line = candidates[0];
-      if (line?.packingOptionId) {
+      if (line && hasPinnedPacking(line)) {
         const lot = await InventoryLot.findOne({ companyId: order.companyId, warehouseId: order.warehouseId,
           _id: serial.lotId, status: 'OPEN', qualityStatus: 'AVAILABLE', onHandQuantity: { $gt: 0 },
           processStatus: { $in: ['AVAILABLE', 'PACKED'] }, $or: candidates.map(dispatchLineLotFilter),
-        }).select('packingKey lotNo packagingComponents').session(session).lean();
+        }).select('packingKey lotNo packagingComponents processStatus sourceType').session(session).lean();
         // Only genuine single-roll base receipts can pass the lot filter without an OPT key.
         line = null;
         if (lot && String(serial.warehouseId) === String(order.warehouseId)) {
           const eligible = candidates.filter(row => !row.lotNo || row.lotNo.toUpperCase() === lot.lotNo);
-          line = eligible.find(row => row.packingKey === lot.packingKey);
+          line = eligible.find(row => row.packingBomId
+            ? matchesBomPackingLot(row, lot)
+            : row.packingKey === lot.packingKey);
           if (!line && lot.packingKey?.startsWith('PACK-')) {
             const bagIds = new Set(lot.packagingComponents.filter(component => component.quantity === 1)
               .map(component => String(component.itemId)));
-            const matches = eligible.filter(row => isSingleBasePacking(row)
+            const matches = eligible.filter(row => !row.packingBomId && isSingleBasePacking(row)
               && (!row.packingItemId || bagIds.has(String(row.packingItemId))));
             const open = matches.filter(row => order.scans.filter(scan => dispatchLineKey(scan) === dispatchLineKey(row)).length < row.quantity);
             line = open.find(row => row.packingItemId) || open[0] || matches[0];
@@ -348,7 +352,8 @@ export async function captureScan(actor, id, code, { summary = false } = {}) {
         throw fail('The required quantity of this product is already scanned', 409, 'DISPATCH_LINE_FULL');
       }
       await reserveDispatchSerials(order, [serial._id], session);
-      order.scans.push({ serialId: serial._id, serialNo, itemId: serial.itemId, packingOptionId: line.packingOptionId, scannedBy: actor.userId });
+      order.scans.push({ serialId: serial._id, serialNo, itemId: serial.itemId,
+        packingOptionId: line.packingOptionId, packingBomId: line.packingBomId, scannedBy: actor.userId });
       await order.save({ session });
       return scanResult(order, true, summary);
     });
@@ -417,10 +422,10 @@ export async function completeDispatch(actor, id, { confirmUnserialized = false 
         const result = await postIssueInSession(actor.companyId, actor.userId, {
           itemId: line.itemId, warehouseId: order.warehouseId, quantity: line.quantity,
           ...(line.lotNo ? { lotNo: line.lotNo } : {}),
-          ...(!line.packingOptionId && line.packingKey ? { packingKey: line.packingKey } : {}),
+          ...(!hasPinnedPacking(line) && line.packingKey ? { packingKey: line.packingKey } : {}),
           referenceType: 'DISPATCH_ORDER', referenceId: String(order._id),
-          idempotencyKey: `dispatch:${order._id}:${line.itemId}` + (line.packingOptionId ? ':' + line.packingOptionId : ''),
-        }, session, line.packingOptionId ? {
+          idempotencyKey: `dispatch:${order._id}:${line.itemId}` + (hasPinnedPacking(line) ? ':' + pinnedPackingId(line) : ''),
+        }, session, hasPinnedPacking(line) ? {
           packingFilter: dispatchPackingFilter(line),
           wholePacks: !isSingleBasePacking(line),
           serialIds: needsScan(line) ? order.scans.filter(scan => dispatchLineKey(scan) === dispatchLineKey(line)).map(scan => scan.serialId) : null,
