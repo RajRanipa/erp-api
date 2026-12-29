@@ -554,7 +554,7 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       assert.equal(events.some(event => event.command.find === 'inventorylots'), false);
     });
 
-    await t.test('mobile stock cards merge packing lots and keep rejected NC and other units distinct', async () => {
+    await t.test('mobile stock cards merge positive on-hand packing and keep rejected NC and other units distinct', async () => {
       const stockCompany = id();
       const main = id();
       const finished = await insert(ItemClass, { companyId: stockCompany, code: 'FINISHED_GOOD', name: 'Finished Good' });
@@ -591,13 +591,16 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       const ncLot = lot(primary, 'rejected', null, null);
       const ncLegacyLot = lot(primary, 'rejected-counted', null, null);
       const thickerLot = lot(thicker, 'thick', null, null);
+      const emptyCartonLot = lot(thicker, 'empty-carton', 'Carton', 'PACK-CARTON');
+      const emptyWovenLot = lot(thicker, 'empty-woven', 'Woven Sack', 'PACK-WOVEN');
+      const legacyResidueLot = lot(primary, 'legacy-residue', 'Paper Sleeve', 'PACK-SLEEVE');
       const intermediateLot = lot(anotherClass, 'other-class', null, null);
       const productLot = lot(anotherProduct, 'other-product', null, null);
       const gradeLot = lot(anotherGrade, 'other-grade', null, null);
       const materialLot = lot(plasticBag, 'bag-item', null, null);
       await InventoryLot.collection.insertMany([
         ...plasticLots, reservedLot, wovenLot, cartonLot, unpackedLot, ncLot, ncLegacyLot,
-        thickerLot, intermediateLot, productLot, gradeLot, materialLot,
+        thickerLot, emptyCartonLot, emptyWovenLot, legacyResidueLot, intermediateLot, productLot, gradeLot, materialLot,
       ]);
       const balance = (row, onHand, fields = {}) => ({
         companyId: stockCompany, itemId: row.itemId, warehouseId: row.warehouseId, lotId: row._id,
@@ -607,12 +610,15 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       await InventoryBalance.collection.insertMany([
         ...plasticLots.map(row => balance(row, 1)),
         balance(reservedLot, 3, { available: 0, reserved: 3 }),
-        balance(wovenLot, 2, { available: 1, reserved: 1 }),
+        balance(wovenLot, 2, { available: 0, reserved: 2 }),
         balance(cartonLot, 4),
         balance(unpackedLot, 5, { qualityStatus: 'HOLD', available: 0 }),
         balance(ncLot, 8, rejection),
         balance(ncLegacyLot, 9, { ...rejection, baseUom: 'nos' }),
         balance(thickerLot, 6),
+        balance(emptyCartonLot, 0),
+        balance(emptyWovenLot, 0),
+        balance(legacyResidueLot, 0.0000001),
         balance(intermediateLot, 7),
         balance(productLot, 10),
         balance(gradeLot, 11),
@@ -633,17 +639,19 @@ test('Inventory and Item Master read paths preserve their client contracts and a
         skus: ['BLANKET-8', 'LEGACY-8'], isNc: false, unit: 'roll',
         productGrade: null,
         temperature: 1260, density: 128, length: 7300, width: 610, thickness: 8,
-        onHand: 215, available: 206, reserved: 4,
+        onHand: 215, available: 205, reserved: 5,
         packing: [
           { label: 'Box', onHand: 4, available: 4 },
           { label: 'Plastic Bag', onHand: 204, available: 201 },
           { label: 'Unpacked', onHand: 5, available: 0 },
-          { label: 'Woven Bag', onHand: 2, available: 1 },
+          { label: 'Woven Bag', onHand: 2, available: 0 },
         ],
       });
       const nc = groups.find(row => row.isNc);
       assert.deepEqual([nc.unit, nc.onHand, nc.available], ['roll', 17, 0]);
-      assert.equal(groups.find(row => row.thickness === 25).onHand, 6);
+      const thickStock = groups.find(row => row.thickness === 25);
+      assert.equal(thickStock.onHand, 6);
+      assert.deepEqual(thickStock.packing, [{ label: 'Unpacked', onHand: 6, available: 6 }]);
       assert.equal(groups.find(row => row.categoryName === 'Intermediate').onHand, 7);
       assert.equal(groups.find(row => row.name === 'Ceramic Blanket').onHand, 10);
       assert.equal(groups.find(row => row.productGrade === 'Premium').onHand, 11);

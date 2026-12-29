@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
+import ApprovedPackingBatch from '../models/ApprovedPackingBatch.js';
 import InventoryBalance from '../models/InventoryBalance.js';
 import InventoryCostBalance from '../models/InventoryCostBalance.js';
 import InventoryLot from '../models/InventoryLot.js';
@@ -1801,7 +1802,7 @@ export async function postConversion(companyId, actorId, input = {}, { chopping 
   return result;
 }
 
-async function allocatePackContents(companyId, item, input, quantity, session) {
+async function readPackSources(companyId, item, input, quantity, session) {
   const { serialNos, sourceLotNo, requireMatchingPacking } = input;
   const filter = issueLotFilter(companyId, item, {
     warehouseId: input.warehouseId,
@@ -1839,6 +1840,12 @@ async function allocatePackContents(companyId, item, input, quantity, session) {
       throw fail('Scan rolls with the same SKU and source packing as the first roll.', 409, 'PACK_MIXED_SOURCE');
     }
   }
+  return { lots, serials };
+}
+
+async function allocatePackContents(companyId, item, input, quantity, session) {
+  const { sourceLotNo } = input;
+  const { lots, serials } = await readPackSources(companyId, item, input, quantity, session);
   const selectedByLot = new Map();
   for (const row of serials) {
     const key = String(row.lotId);
@@ -1985,7 +1992,7 @@ async function packMaterials(companyId, item, option, contents, session) {
   return { toIssue, contentsByMaterial };
 }
 
-export async function postApprovedPacking(companyId, actorId, input = {}, gatewaySelection) {
+function normalizeApprovedPackingRequest(input, { preserveSerialOrder = false } = {}) {
   const packNo = normalizeCode(input.packNo);
   if (!/^[A-Z0-9][A-Z0-9./_-]{0,79}$/.test(packNo)) {
     throw fail('Enter the unique reference printed or written on this physical pack (up to 80 characters)', 400, 'PACK_REFERENCE_REQUIRED');
@@ -1995,7 +2002,8 @@ export async function postApprovedPacking(companyId, actorId, input = {}, gatewa
   if (input.serialNos != null && (!Array.isArray(input.serialNos) || input.serialNos.some(value => typeof value !== 'string'))) {
     throw fail('Provide the serial numbers as a list of scanned codes', 400, 'PACK_SERIALS_REQUIRED');
   }
-  const serialNos = (input.serialNos || []).map(id => id.trim()).sort();
+  const serialNos = (input.serialNos || []).map(id => id.trim());
+  if (!preserveSerialOrder) serialNos.sort();
   const sourceLotNo = normalizeCode(input.sourceLotNo);
   const destinationBin = normalizeOptional(input.destinationBin);
   const packagingWarehouseId = input.packagingWarehouseId || input.warehouseId;
@@ -2003,76 +2011,152 @@ export async function postApprovedPacking(companyId, actorId, input = {}, gatewa
     String(input.itemId), String(input.optionId), Number(input.revision), String(input.warehouseId),
     String(packagingWarehouseId), sourceLotNo, destinationBin, input.repack === true, quantity, serialNos,
   ])).digest('hex');
-  const idempotencyKey = `approved-pack:${packNo}`;
-  const result = await idempotentPost(companyId, idempotencyKey, async session => {
+  return { ...input, packNo, quantity, serialNos, sourceLotNo, destinationBin, packagingWarehouseId, fingerprint,
+    idempotencyKey: `approved-pack:${packNo}` };
+}
+
+async function postApprovedPackingInSession(companyId, actorId, input, option, session, { gatewaySelection, item } = {}) {
+  const { packNo, quantity, serialNos, sourceLotNo, destinationBin, packagingWarehouseId, fingerprint, idempotencyKey } = input;
+  if (gatewaySelection && (option.baseOnly || !option.outerItemId || quantity !== option.unitsPerPack
+    || option.choiceCode !== gatewaySelection.choiceCode
+    || String(option.outerItemId) !== String(gatewaySelection.packingItemId))) {
+    throw fail('The HMI group does not match the approved outer material and full pack size.', 409, 'PACKING_OPTION_STALE');
+  }
+  if (quantity > option.unitsPerPack) throw fail('Actual unit count exceeds this approved packing capacity', 400, 'PACK_CAPACITY_EXCEEDED');
+  item ??= await loadContext(companyId, input.itemId, input.warehouseId, session);
+  const lotNo = `PK-${packNo}`;
+  if (await InventoryLot.exists({ companyId, itemId: item._id, warehouseId: input.warehouseId, lotNo }).session(session)) {
+    throw fail('This pack number is already in use as a stock lot', 409, 'PACK_REFERENCE_IN_USE');
+  }
+  const source = { itemId: item._id, warehouseId: input.warehouseId, sourceLotNo, outputPackingKey: approvedPackingKey(option._id, option.revision), repack: input.repack === true, quantity, serialNos,
+    requireMatchingPacking: !gatewaySelection };
+  const contents = await allocatePackContents(companyId, item, source, quantity, session);
+  const issue = await issueLine(companyId, source, session, { updateAccounting: false, allocatedContents: contents });
+  // Packing moves the actual lot contents within the same SKU. Carry their
+  // physical cost and capitalize only the newly issued packaging.
+  issue.value = roundMoney(contents.allocations.reduce((sum, allocation) => sum + allocation.value, 0));
+  issue.unitCost = roundMoney(issue.value / quantity);
+  const bins = new Set(contents.lots.map(lot => lot.bin || null));
+  if (bins.size > 1 && !destinationBin) throw fail('Enter the destination bin for this pack from multiple bins', 400, 'PACK_DESTINATION_BIN_REQUIRED');
+  const { toIssue, contentsByMaterial } = await packMaterials(companyId, item, option, contents, session);
+  const entries = [issue];
+  let packagingValue = 0;
+  for (const [materialId, count] of toIssue) {
+    const entry = await issueLine(companyId, { itemId: materialId, warehouseId: packagingWarehouseId, quantity: count,
+      referenceType: 'APPROVED_PACKING', referenceId: packNo }, session);
+    entries.push(entry);
+    packagingValue = roundMoney(packagingValue + entry.value);
+  }
+  const campaigns = new Set(contents.lots.map(lot => String(lot.campaignId || '')));
+  const expires = contents.lots.map(lot => lot.expiresAt).filter(Boolean).sort((a, b) => a - b);
+  const receipt = await receiptLine(companyId, {
+    itemId: item._id, warehouseId: input.warehouseId, quantity, catchQuantity: issue.catchQuantity,
+    allowMissingCatchQuantity: issue.catchQuantity == null, lotNo,
+    bin: destinationBin || contents.lots[0].bin, campaignId: campaigns.size === 1 ? contents.lots[0].campaignId : null,
+    expiresAt: expires[0], parentLotIds: contents.allocations.map(row => row.lotId),
+    unitCost: (issue.value + packagingValue) / quantity, processStatus: 'PACKED',
+    sourceType: 'APPROVED_PACKING', sourceId: packNo,
+  }, session, { updateAccounting: false, skipSerials: true, gatewayPacking: {
+    packingKey: approvedPackingKey(option._id, option.revision),
+    packingLabel: `${option.label} · ${option.unitsPerPack} ${item.baseUom}/pack`,
+    packagingComponents: [...contentsByMaterial].map(([itemId, count]) => ({ itemId, quantity: count / quantity, uom: 'nos' })),
+  } });
+  if (contents.serialIds.length) {
+    const moved = await InventorySerial.updateMany({ companyId, _id: { $in: contents.serialIds }, state: 'AVAILABLE',
+      lotId: { $in: contents.allocations.map(row => row.lotId) } }, {
+      $set: { lotId: receipt.lotId, bin: receipt.bin }, $inc: { __v: 1 },
+    }, { session });
+    if (moved.matchedCount !== quantity) throw fail('The selected units changed while packing', 409, 'PACK_SERIAL_CONFLICT');
+    receipt.serialIds = contents.serialIds;
+  }
+  if (packagingValue) await addAccountingValue(companyId, item._id, 0, packagingValue, session);
+  const transaction = await createPostedTransaction(companyId, actorId, {
+    type: 'CONVERSION', idempotencyKey, referenceType: 'APPROVED_PACKING', referenceId: packNo,
+  }, [...entries, receipt], session, { packing: {
+    optionId: option._id, revision: option.revision, label: option.label, choiceCode: option.choiceCode,
+    packingItemId: option.packingItemId, baseOnly: option.baseOnly,
+    unitsPerPack: option.unitsPerPack, outerItemId: option.outerItemId, fingerprint,
+  } });
+  if (gatewaySelection) await gatewaySelection.markClosed(transaction._id, session);
+  return transaction;
+}
+
+export async function postApprovedPacking(companyId, actorId, input = {}, gatewaySelection) {
+  const packing = normalizeApprovedPackingRequest(input);
+  const result = await idempotentPost(companyId, packing.idempotencyKey, async session => {
     const option = await resolvePackingOption(companyId, input.itemId, input.optionId, input.revision, session,
       gatewaySelection?.hmiPackingType);
-    if (gatewaySelection && (option.baseOnly || !option.outerItemId || quantity !== option.unitsPerPack
-      || option.choiceCode !== gatewaySelection.choiceCode
-      || String(option.outerItemId) !== String(gatewaySelection.packingItemId))) {
-      throw fail('The HMI group does not match the approved outer material and full pack size.', 409, 'PACKING_OPTION_STALE');
-    }
-    if (quantity > option.unitsPerPack) throw fail('Actual unit count exceeds this approved packing capacity', 400, 'PACK_CAPACITY_EXCEEDED');
-    const item = await loadContext(companyId, input.itemId, input.warehouseId, session);
-    const lotNo = `PK-${packNo}`;
-    if (await InventoryLot.exists({ companyId, itemId: item._id, warehouseId: input.warehouseId, lotNo }).session(session)) {
-      throw fail('This pack number is already in use as a stock lot', 409, 'PACK_REFERENCE_IN_USE');
-    }
-    const source = { itemId: item._id, warehouseId: input.warehouseId, sourceLotNo, outputPackingKey: approvedPackingKey(option._id, option.revision), repack: input.repack === true, quantity, serialNos,
-      requireMatchingPacking: !gatewaySelection };
-    const contents = await allocatePackContents(companyId, item, source, quantity, session);
-    const issue = await issueLine(companyId, source, session, { updateAccounting: false, allocatedContents: contents });
-    // Packing moves the actual lot contents within the same SKU. Carry their
-    // physical cost and capitalize only the newly issued packaging.
-    issue.value = roundMoney(contents.allocations.reduce((sum, allocation) => sum + allocation.value, 0));
-    issue.unitCost = roundMoney(issue.value / quantity);
-    const bins = new Set(contents.lots.map(lot => lot.bin || null));
-    if (bins.size > 1 && !destinationBin) throw fail('Enter the destination bin for this pack from multiple bins', 400, 'PACK_DESTINATION_BIN_REQUIRED');
-    const { toIssue, contentsByMaterial } = await packMaterials(companyId, item, option, contents, session);
-    const entries = [issue];
-    let packagingValue = 0;
-    for (const [materialId, count] of toIssue) {
-      const entry = await issueLine(companyId, { itemId: materialId, warehouseId: packagingWarehouseId, quantity: count,
-        referenceType: 'APPROVED_PACKING', referenceId: packNo }, session);
-      entries.push(entry);
-      packagingValue = roundMoney(packagingValue + entry.value);
-    }
-    const campaigns = new Set(contents.lots.map(lot => String(lot.campaignId || '')));
-    const expires = contents.lots.map(lot => lot.expiresAt).filter(Boolean).sort((a, b) => a - b);
-    const receipt = await receiptLine(companyId, {
-      itemId: item._id, warehouseId: input.warehouseId, quantity, catchQuantity: issue.catchQuantity,
-      allowMissingCatchQuantity: issue.catchQuantity == null, lotNo,
-      bin: destinationBin || contents.lots[0].bin, campaignId: campaigns.size === 1 ? contents.lots[0].campaignId : null,
-      expiresAt: expires[0], parentLotIds: contents.allocations.map(row => row.lotId),
-      unitCost: (issue.value + packagingValue) / quantity, processStatus: 'PACKED',
-      sourceType: 'APPROVED_PACKING', sourceId: packNo,
-    }, session, { updateAccounting: false, skipSerials: true, gatewayPacking: {
-      packingKey: approvedPackingKey(option._id, option.revision),
-      packingLabel: `${option.label} · ${option.unitsPerPack} ${item.baseUom}/pack`,
-      packagingComponents: [...contentsByMaterial].map(([itemId, count]) => ({ itemId, quantity: count / quantity, uom: 'nos' })),
-    } });
-    if (contents.serialIds.length) {
-      const moved = await InventorySerial.updateMany({ companyId, _id: { $in: contents.serialIds }, state: 'AVAILABLE',
-        lotId: { $in: contents.allocations.map(row => row.lotId) } }, {
-        $set: { lotId: receipt.lotId, bin: receipt.bin }, $inc: { __v: 1 },
-      }, { session });
-      if (moved.matchedCount !== quantity) throw fail('The selected units changed while packing', 409, 'PACK_SERIAL_CONFLICT');
-      receipt.serialIds = contents.serialIds;
-    }
-    if (packagingValue) await addAccountingValue(companyId, item._id, 0, packagingValue, session);
-    const transaction = await createPostedTransaction(companyId, actorId, {
-      type: 'CONVERSION', idempotencyKey, referenceType: 'APPROVED_PACKING', referenceId: packNo,
-    }, [...entries, receipt], session, { packing: {
-      optionId: option._id, revision: option.revision, label: option.label, choiceCode: option.choiceCode,
-      packingItemId: option.packingItemId, baseOnly: option.baseOnly,
-      unitsPerPack: option.unitsPerPack, outerItemId: option.outerItemId, fingerprint,
-    } });
-    if (gatewaySelection) await gatewaySelection.markClosed(transaction._id, session);
-    return transaction;
+    return postApprovedPackingInSession(companyId, actorId, packing, option, session, { gatewaySelection });
   });
-  if (result.transaction.packing?.fingerprint !== fingerprint) throw fail(
+  if (result.transaction.packing?.fingerprint !== packing.fingerprint) throw fail(
     'This physical pack reference already has a different posting. Check its stock movement.', 409, 'PACK_REFERENCE_IN_USE');
   return result;
+}
+
+export async function postApprovedPackingBatch(companyId, actorId, input = {}) {
+  const count = Array.isArray(input?.serialNos) ? input.serialNos.length : 0;
+  if (count < 1 || count > 30 || (input.quantity !== undefined && Number(input.quantity) !== count)) {
+    throw fail('Scan 1 to 30 rolls and confirm the full selection', 400, 'PACK_SERIALS_REQUIRED');
+  }
+  const batch = normalizeApprovedPackingRequest({ ...input, quantity: count }, { preserveSerialOrder: true });
+  if (!batch.serialNos.every(isValidInventorySerial) || new Set(batch.serialNos).size !== count) {
+    throw fail('Scan a different valid serial for each roll', 400, 'PACK_SERIALS_REQUIRED');
+  }
+  const auditFilter = { companyId, batchNo: batch.packNo };
+  const referenceConflict = () => fail('This packing reference is already in use. Check the previous packing or enter a different reference.',
+    409, 'PACK_REFERENCE_IN_USE');
+  const result = (audit, duplicate) => {
+    if (audit.fingerprint !== batch.fingerprint) throw referenceConflict();
+    return { quantity: audit.quantity, packs: audit.packs, duplicate };
+  };
+  try {
+    return await runTransaction(async session => {
+      const prior = await ApprovedPackingBatch.findOne(auditFilter).session(session).lean();
+      if (prior) return result(prior, true);
+      const option = await resolvePackingOption(companyId, batch.itemId, batch.optionId, batch.revision, session);
+      if (!Number.isSafeInteger(option.unitsPerPack) || option.unitsPerPack < 1) {
+        throw fail('This packing option does not have a valid pack capacity', 409, 'PACKING_OPTION_STALE');
+      }
+      const item = await loadContext(companyId, batch.itemId, batch.warehouseId, session);
+      if (!serialTracked(item) || !await ItemFamily.exists({ companyId, _id: item.familyId, code: 'BLANKET' }).session(session)) {
+        throw fail('Batch packing is available for serialized Blanket rolls', 400, 'PACK_BATCH_ITEM_UNSUPPORTED');
+      }
+
+      const split = count > option.unitsPerPack;
+      if (split && batch.repack === true) {
+        throw fail('An existing outer pack must be replaced as a whole. Choose a pack that fits all its rolls.', 409, 'PACK_CONTENTS_INCOMPLETE');
+      }
+      if (split && batch.packNo.length > 77) {
+        throw fail('Use a reference of up to 77 characters so each new pack can have its own number', 400, 'PACK_REFERENCE_REQUIRED');
+      }
+      // Check SKU, warehouse, availability, reservations, and current packing
+      // for the whole selection before issuing materials for any physical pack.
+      const { lots } = await readPackSources(companyId, item, { ...batch, requireMatchingPacking: true }, count, session);
+      if (lots.some(lot => lot.reservedQuantity > 0)) {
+        throw fail('The source lot has insufficient unreserved stock', 409, 'PACK_LOT_UNAVAILABLE');
+      }
+
+      const packs = [];
+      for (let i = 0; i < count; i += option.unitsPerPack) {
+        const serialNos = batch.serialNos.slice(i, i + option.unitsPerPack);
+        const packNo = split ? `${batch.packNo}-${String(packs.length + 1).padStart(2, '0')}` : batch.packNo;
+        const packing = normalizeApprovedPackingRequest({ ...batch, packNo, quantity: serialNos.length, serialNos });
+        if (await findExisting(companyId, packing.idempotencyKey, session)) throw referenceConflict();
+        const transaction = await postApprovedPackingInSession(companyId, actorId, packing, option, session, { item });
+        const output = transaction.entries.find(row => row.direction === 'IN');
+        packs.push({ packNo, lotNo: output.lotNo, quantity: output.quantity, serialNos });
+      }
+      await ApprovedPackingBatch.create([{ ...auditFilter, fingerprint: batch.fingerprint, quantity: count, actorId, packs }], { session });
+      return result({ fingerprint: batch.fingerprint, quantity: count, packs }, false);
+    });
+  } catch (error) {
+    if (error?.code === 11000) {
+      const prior = await ApprovedPackingBatch.findOne(auditFilter).lean();
+      if (prior) return result(prior, true);
+      if (error.keyPattern?.idempotencyKey || error.keyPattern?.lotNo) throw referenceConflict();
+    }
+    throw error;
+  }
 }
 
 export async function postBlanketPacking(companyId, actorId, input = {}) {
@@ -2660,8 +2744,10 @@ export async function listStockCards(company) {
       .map(({ active, skus, packing, ...group }) => ({
         ...group, onHand: roundQuantity(group.onHand), available: roundQuantity(group.available),
         reserved: roundQuantity(group.reserved), skus: [...skus].sort(),
-        packing: [...packing.values()].sort((a, b) => a.label.localeCompare(b.label))
-          .map(row => ({ ...row, onHand: roundQuantity(row.onHand), available: roundQuantity(row.available) })),
+        packing: [...packing.values()]
+          .map(row => ({ ...row, onHand: roundQuantity(row.onHand), available: roundQuantity(row.available) }))
+          .filter(row => row.onHand > 0)
+          .sort((a, b) => a.label.localeCompare(b.label)),
       })),
   };
 }

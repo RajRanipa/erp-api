@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import mongoose from 'mongoose';
+import inventoryRoutes from '../routes/inventoryRoutes.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ItemPackingOption from '../models/ItemPackingOption.js';
 import ItemClass from '../models/ItemClass.js';
@@ -12,12 +13,25 @@ import InventorySerial from '../models/InventorySerial.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import { savePackingOption, approvedPackingKey } from '../services/itemPackingOptionService.js';
-import { postApprovedPacking, postReceipt, postTransfer, postBlanketPacking } from '../services/inventoryService.js';
+import { postApprovedPacking, postApprovedPackingBatch, postReceipt, postTransfer, postBlanketPacking } from '../services/inventoryService.js';
 import {
   activateRecipe, advanceBoardLot, createProductionOrder, createRecipe, drawBoard, inspectBoardLot,
   packBoardLot, releaseProductionOrder,
 } from '../services/manufacturingService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
+
+const packingBatchRoute = () => inventoryRoutes.stack.find(({ route }) =>
+  route?.methods.post && route.path === '/packings/batch')?.route;
+
+test('posting a packing batch requires inventory read and repack permissions', () => {
+  const gate = packingBatchRoute()?.stack[0].handle;
+  assert.ok(gate);
+  const res = { status: code => ({ json: () => code }) };
+  for (const permissions of [[], ['inventory:read'], ['inventory:repack'], ['inventory:adjust']]) {
+    assert.equal(gate({ user: { permissions } }, res, () => 200), 403);
+  }
+  assert.equal(gate({ user: { permissions: ['inventory:read', 'inventory:repack'] } }, res, () => 200), 200);
+});
 
 test('pack closure preserves stock, serial weights and exact approved packaging across retries and transfers', {
   skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1',
@@ -213,6 +227,80 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     const finalLot = await InventoryLot.findOne({companyId, lotNo: 'PK-BAG-TO-BOX'}).lean();
     assert.deepEqual(finalLot.packagingComponents.map(row => [String(row.itemId), row.quantity]),
       [[String(bag), 1], [String(box), 1]]);
+
+    // Gateway-style base packing: one lot holds multiple individually bagged,
+    // weighed rolls. Repacking it into one-roll boxes is one atomic submission.
+    const receiveBaseRolls = async (lotNo, weights, packingKey = 'PACK-HISTORIC') => {
+      const lotId = await receive(blanket, lotNo, weights.length, {
+        catchQuantity: weights.reduce((sum, weight) => sum + weight, 0), processStatus: 'PACKED',
+      });
+      await InventoryLot.updateOne({ _id: lotId }, { $set: { packingKey, packingLabel: 'Plastic Bag',
+        packagingComponents: [{ itemId: bag, quantity: 1, uom: 'nos' }] } });
+      const serialNos = weights.map(() => generateInventorySerial());
+      await InventorySerial.create(weights.map((catchQuantity, i) => ({
+        companyId, itemId: blanket, warehouseId, lotId, serialNo: serialNos[i], catchQuantity, catchUom: 'kg', catchSource: 'PLC_PI',
+      })));
+      return { lotId, serialNos };
+    };
+    const weights = [13.75, 10.12, 14.8];
+    const bulkSource = await receiveBaseRolls('BATCH-BASE', weights);
+    const foreign = await receiveBaseRolls('BATCH-FOREIGN', [11.42], 'PACK-DISTINCT');
+    const request = { itemId: blanket, warehouseId, packNo: 'bulk-order', optionId: next._id,
+      quantity: weights.length, revision: next.revision, serialNos: bulkSource.serialNos };
+    const batch = changes => postApprovedPackingBatch(companyId, null, { ...request, ...changes });
+    const boxStock = async () => (await InventoryCostBalance.findOne({ companyId, itemId: box })).quantity;
+    const rollLot = async () => InventoryLot.findById(bulkSource.lotId).lean();
+    const physicalLots = () => InventoryLot.find({ companyId, lotNo: /^PK-BULK-ORDER/ }).sort({ lotNo: 1 }).lean();
+    await receive(box, 'BULK-BOX-STOCK', 2);
+    await assert.rejects(batch({ serialNos: [...bulkSource.serialNos.slice(0, 2), foreign.serialNos[0]] }), { code: 'PACK_MIXED_SOURCE' });
+    await assert.rejects(batch({ revision: 1 }), { code: 'PACKING_OPTION_STALE' });
+    await InventorySerial.updateOne({ companyId, serialNo: request.serialNos.at(-1) }, { $set: { state: 'RESERVED' } });
+    await assert.rejects(batch(), { code: 'PACK_SERIAL_UNAVAILABLE' });
+    await InventorySerial.updateOne({ companyId, serialNo: request.serialNos.at(-1) }, { $set: { state: 'AVAILABLE' } });
+    await assert.rejects(batch(), { code: 'INSUFFICIENT_COST_BALANCE' });
+    assert.equal((await rollLot()).onHandQuantity, 3);
+    assert.equal((await rollLot()).onHandCatchQuantity, 38.67);
+    assert.equal(await InventorySerial.countDocuments({ companyId, lotId: bulkSource.lotId }), 3);
+    assert.equal((await physicalLots()).length, 0);
+    assert.equal(await InventoryTransaction.countDocuments({ companyId, referenceId: /^BULK-ORDER/ }), 0);
+    assert.equal(await boxStock(), 2);
+
+    await receive(box, 'BULK-BOX-TOPUP', 1);
+    const attempts = await Promise.all([batch(), batch()]);
+    assert.equal(attempts.filter(row => !row.duplicate).length, 1);
+    const expected = request.serialNos.map((serialNo, i) => ({
+      packNo: `BULK-ORDER-0${i + 1}`, lotNo: `PK-BULK-ORDER-0${i + 1}`, quantity: 1, serialNos: [serialNo],
+    }));
+    for (const attempt of attempts) {
+      assert.equal(attempt.quantity, 3);
+      assert.deepEqual(attempt.packs, expected);
+    }
+    assert.equal(await boxStock(), 0);
+    assert.equal((await rollLot()).onHandQuantity, 0);
+    const lots = await physicalLots();
+    assert.deepEqual(lots.map(row => [row.lotNo, row.onHandQuantity, row.onHandCatchQuantity]),
+      expected.map((row, i) => [row.lotNo, 1, weights[i]]));
+    for (const [i, lot] of lots.entries()) {
+      assert.deepEqual(lot.packagingComponents.map(row => [String(row.itemId), row.quantity]),
+        [[String(bag), 1], [String(box), 1]]);
+      assert.equal((await InventorySerial.findOne({ companyId, lotId: lot._id })).serialNo, request.serialNos[i]);
+    }
+    await assert.rejects(batch({ serialNos: [...request.serialNos].reverse() }), { code: 'PACK_REFERENCE_IN_USE' });
+
+    await receive(box, 'SHORT-BOX-STOCK', 2);
+    const shortSource = await receiveBaseRolls('SHORT-BASE', [8.2, 7, 6]);
+    const shortRequest = { ...request, packNo: 'SHORT-BATCH', optionId: opt._id, revision: opt.revision, serialNos: shortSource.serialNos };
+    const handler = packingBatchRoute().stack.at(-1).handle;
+    const submit = expectedStatus => handler({ body: shortRequest, user: { companyId } }, {
+      status(code) { assert.equal(code, expectedStatus); return this; },
+      json(response) { return response.data; },
+    });
+    const shortBatch = await submit(201);
+    assert.deepEqual(shortBatch.packs.map(row => [row.packNo, row.quantity]), [['SHORT-BATCH-01', 2], ['SHORT-BATCH-02', 1]]);
+    assert.deepEqual(await submit(200), { ...shortBatch, duplicate: true });
+    assert.equal(await boxStock(), 0);
+    await assert.rejects(batch({ packNo: 'SPLIT-OUTER', sourceLotNo: 'PK-SHORT-BATCH-01', repack: true,
+      quantity: 2, serialNos: shortSource.serialNos.slice(0, 2) }), { code: 'PACK_CONTENTS_INCOMPLETE' });
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

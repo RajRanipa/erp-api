@@ -16,6 +16,7 @@ import {
   postIssue,
   postBlanketPacking,
   postApprovedPacking,
+  postApprovedPackingBatch,
   postManualProductionReceipt,
   postOpeningStockAdjustment,
   transitionLotProcess,
@@ -234,6 +235,16 @@ export async function getPackingProducts(req, res) {
 
 export const createApprovedPacking = (req, res) =>
   post(req, res, postApprovedPacking, 'Pack posted');
+
+export async function createApprovedPackingBatch(req, res) {
+  try {
+    const data = await postApprovedPackingBatch(companyIdFromRequest(req), actorIdFromRequest(req), req.body);
+    return (data.duplicate ? sendSuccess : sendCreated)(res, { data,
+      message: data.duplicate ? 'Packing batch already posted' : 'Packing batch posted' });
+  } catch (error) {
+    return handleError(res, error, req);
+  }
+}
 
 export const createBlanketPacking = (req, res) =>
   post(req, res, postBlanketPacking, 'Blanket packing posted');

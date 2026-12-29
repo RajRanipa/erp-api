@@ -3,6 +3,7 @@ import {
   createInventoryConversion,
   createBlanketPacking,
   createApprovedPacking,
+  createApprovedPackingBatch,
   getPackingProducts,
   createInventoryIssue,
   createInventoryReceipt,
@@ -65,6 +66,7 @@ router.post('/conversions', roleAuth('inventory:repack'), createInventoryConvers
 router.get('/packing-options/:id', roleAuth('inventory:repack'), getItemPackingOptions);
 router.get('/packing-products', roleAuth('inventory:repack'), getPackingProducts);
 router.post('/packings', roleAuth('inventory:repack'), createApprovedPacking);
+router.post('/packings/batch', roleAuth('inventory:read', 'inventory:repack'), createApprovedPackingBatch);
 router.post('/blanket-packings', roleAuth('inventory:repack'), createBlanketPacking);
 router.post('/lots/:id/reject', roleAuth('inventory:adjust'), rejectInventoryLot);
 
