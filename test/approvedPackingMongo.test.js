@@ -92,6 +92,11 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     await assert.rejects(post({ ...req, serialNos: [ids[0], ids[0]] }), { code: 'PACK_SERIALS_REQUIRED' });
     await assert.rejects(post({ ...req, quantity: 3 }), { code: 'PACK_CAPACITY_EXCEEDED' });
     await assert.rejects(postBlanketPacking(companyId, null, { ...req, idempotencyKey: 'legacy' }), { code: 'APPROVED_PACKING_REQUIRED' });
+    await InventoryLot.updateOne({ companyId, lotNo: 'BASE-B' }, { $set: { packingKey: 'PACK-DISTINCT' } });
+    await assert.rejects(post(req), { code: 'PACK_MIXED_SOURCE' });
+    assert.equal(await InventoryTransaction.countDocuments({ companyId, referenceType: 'APPROVED_PACKING' }), 0);
+    assert.equal((await InventoryCostBalance.findOne({ companyId, itemId: box })).quantity, 1);
+    await InventoryLot.updateOne({ companyId, lotNo: 'BASE-B' }, { $set: { packingKey: 'PACK-HISTORIC' } });
     const simultaneous = await Promise.all([post(req), post({ ...req, serialNos: [...ids].reverse() })]);
     assert.equal(simultaneous.filter(result => !result.duplicate).length, 1);
     const tx = simultaneous[0].transaction;

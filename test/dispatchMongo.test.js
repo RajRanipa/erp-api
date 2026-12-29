@@ -30,7 +30,7 @@ import { getMobileOrderWork, markMobileOrderViewed } from '../services/mobileOrd
 
 const id = () => new mongoose.Types.ObjectId();
 
-test('sales picker view grants sales staff counts without access to inventory lot details', () => {
+test('sales picker view grants sales staff catalog lookup without inventory lot access', () => {
   const [guard] = inventoryRoutes.stack.find(layer => layer.route?.path === '/stock').route.stack;
   const seen = (view, permissions) => {
     let code = 200;
@@ -254,19 +254,21 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
       { packing: 'Plastic Bag', onHand: 1, available: 1 },
     ]);
     const [pickerRow] = await findSalesItems(seller, '1260 128');
-    assert.equal(pickerRow.available, 1);
-    assert.deepEqual(pickerRow.packingStock.map(({ packing, onHand, available }) => ({ packing, onHand, available })),
-      inventoryPacking.map(({ packing, onHand, available }) => ({ packing, onHand, available })));
+    assert.ok(pickerRow);
+    assert.equal(String(pickerRow._id), String(itemId));
+    assert.deepEqual(pickerRow.packingOptions, []);
+    assert.equal('available' in pickerRow, false);
+    assert.equal('packingStock' in pickerRow, false);
+    assert.equal('packingLabels' in pickerRow, false);
     await ItemMaster.collection.updateOne({ _id: itemId }, { $unset: { searchTokens: '' } });
     const legacyProducts = await findSalesItems(seller, '1260°C roll');
     assert.equal(legacyProducts.length, 1);
-    assert.deepEqual(legacyProducts[0].packingLabels, ['Plastic Bag']);
+    assert.equal(String(legacyProducts[0]._id), String(itemId));
     const unpacked = await InventoryLot.create({ companyId, itemId, warehouseId, lotNo: 'AVAILABLE-UNPACKED',
       onHandQuantity: 2, originalQuantity: 2, baseUom: 'roll' });
     const unpackedBalance = await InventoryBalance.create({ companyId, itemId, warehouseId, lotId: unpacked._id,
       onHand: 2, available: 2, baseUom: 'roll' });
-    const unpackedSummary = (await findSalesItems(seller, '1260 128'))[0].packingStock.find(row => row.packing === 'Unpacked');
-    assert.deepEqual({ onHand: unpackedSummary.onHand, available: unpackedSummary.available }, { onHand: 5, available: 2 });
+    assert.equal((await findSalesItems(seller, '1260 128')).length, 1);
     await InventoryBalance.updateOne({ _id: unpackedBalance._id }, { available: 0 });
     const preview = await assign('Unrestricted packing');
     assert.deepEqual((await getDispatchLoadDetails(actor, String(preview._id))).lines[0].packingLabels, ['Plastic Bag']);

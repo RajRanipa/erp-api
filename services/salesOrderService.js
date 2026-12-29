@@ -3,13 +3,15 @@ import mongoose from 'mongoose';
 import { DateTime } from 'luxon';
 import DispatchOrder from '../models/DispatchOrder.js';
 import DocumentSequence from '../models/DocumentSequence.js';
+import InventoryBalance from '../models/InventoryBalance.js';
+import InventoryLot from '../models/InventoryLot.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Party from '../models/Party.js';
 import SalesOrder from '../models/SalesOrder.js';
 import { formatShotName } from '../utils/displayName.js';
 import { AppError } from '../utils/errorHandler.js';
 import { createDispatch, validOrderQuantity, validateOrderLineQuantities } from './dispatchService.js';
-import { groupStockPacking, stockItemFilters } from './inventoryService.js';
+import { stockItemFilters } from './inventoryService.js';
 import { approvedPackingKey, resolvePackingOption, salesPackingOptions } from './itemPackingOptionService.js';
 import { queueMobileAlert } from './mobilePushService.js';
 
@@ -60,24 +62,53 @@ export async function findSalesItems(actor, search, { includeUnserialized = true
     ...(!includeUnserialized && { 'trackingPolicy.serialTracked': true }),
   };
   const stockFilter = stockItemFilters({ search: text(search, 150, 'item search') });
-  const candidates = await ItemMaster.distinct('_id', { ...query, ...stockFilter });
-  const groups = await groupStockPacking(companyId, candidates, { limit: 40 });
-  if (!groups.length) return [];
-  const stockItemIds = groups.map(row => row._id);
-  const [packingByItem, items] = await Promise.all([
-    salesPackingOptions(companyId, stockItemIds),
-    ItemMaster.find({ ...query, _id: { $in: stockItemIds } }).select(`${itemDetails} familyId`)
-      .populate({ path: 'familyId', select: 'code name', match: { companyId } }).lean(),
+  const filter = ItemMaster.find({ ...query, ...stockFilter }).cast();
+  const fields = Object.fromEntries(`${itemDetails} familyId`.split(' ').map(field => [field, 1]));
+  // The picker retains the existing on-hand eligibility without summing stock
+  // or loading a breakdown by packing. Stop at the first qualifying balance.
+  const candidates = await ItemMaster.aggregate([
+    { $match: filter },
+    { $sort: { name: 1, sku: 1, _id: 1 } },
+    { $lookup: {
+      from: InventoryBalance.collection.name,
+      localField: '_id',
+      foreignField: 'itemId',
+      as: 'stockMatch',
+      pipeline: [
+        { $match: { companyId: filter.companyId, onHand: { $gt: 0 } } },
+        { $lookup: {
+          from: InventoryLot.collection.name,
+          localField: 'lotId',
+          foreignField: '_id',
+          let: { needsPacking: { $lte: [{ $ifNull: ['$available', 0] }, 0] } },
+          as: 'packed',
+          pipeline: [
+            { $match: { companyId: filter.companyId, $expr: '$$needsPacking',
+              packingLabel: { $nin: [null, /^\s*unpacked\s*$/i] },
+              packingKey: { $not: /^unpacked$/i } } },
+            { $project: { _id: 1 } },
+          ],
+        } },
+        { $match: { $or: [{ available: { $gt: 0 } }, { 'packed.0': { $exists: true } }] } },
+        { $limit: 1 },
+        { $project: { _id: 1 } },
+      ],
+    } },
+    { $match: { 'stockMatch.0': { $exists: true } } },
+    { $limit: 40 },
+    { $project: fields },
   ]);
-  const byId = new Map(items.map(item => [String(item._id), item]));
-  return groups.flatMap(({ _id, available, packingStock }) => {
-    const item = byId.get(String(_id));
-    const packingOptions = packingByItem.get(String(_id));
+  if (!candidates.length) return [];
+  const [packingByItem, items] = await Promise.all([
+    salesPackingOptions(companyId, candidates.map(item => item._id)),
+    ItemMaster.populate(candidates, { path: 'familyId', select: 'code name', match: { companyId } }),
+  ]);
+  return items.flatMap(item => {
+    const packingOptions = packingByItem.get(String(item._id));
     if (packingOptions?.length === 0) return [];
-    return item ? [{ ...item, name: formatShotName(item.name, item.familyId?.code),
-      serialTracked: item.trackingPolicy?.serialTracked === true, available, packingStock,
-      packingOptions: packingOptions || [],
-      packingLabels: [...new Set(packingStock.map(row => row.packing))] }] : [];
+    return [{ ...item, name: formatShotName(item.name, item.familyId?.code),
+      serialTracked: item.trackingPolicy?.serialTracked === true,
+      packingOptions: packingOptions || [] }];
   });
 }
 

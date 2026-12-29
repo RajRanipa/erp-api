@@ -601,9 +601,11 @@ export async function transitionItemMaster(companyId, itemId, actorId, to, reaso
   return populatedItemQuery(ItemMaster.findById(item._id));
 }
 
-export async function getItemMaster(companyId, itemId) {
+export async function getItemMaster(companyId, itemId, { picker = false } = {}) {
   if (!mongoose.isValidObjectId(itemId)) throw fail('Invalid Item id', 400, 'INVALID_ITEM_ID');
-  const item = await populatedItemQuery(ItemMaster.findOne({ _id: itemId, companyId }));
+  const query = ItemMaster.findOne({ _id: itemId, companyId });
+  if (picker) query.select(ITEM_LIST_VIEWS.get('picker'));
+  const item = await populatedItemQuery(query);
   if (!item) throw fail('Item was not found', 404, 'ITEM_MASTER_NOT_FOUND');
   return item;
 }
@@ -815,7 +817,7 @@ export function stockItemSearchFilter(search) {
 
 const ITEM_LIST_VIEWS = new Map([
   ['catalog', 'sku name familyId itemClassId attributes.displayValue attributes.code baseUom catchUom capabilities.manufacturable status'],
-  ['picker', 'sku name description familyId itemClassId attributes baseUom catchUom catchMode nominalFactor trackingPolicy capabilities minimumStock status'],
+  ['picker', 'sku name description familyId itemClassId attributes baseUom catchUom catchMode nominalFactor trackingPolicy capabilities status'],
 ]);
 
 export async function withCatalogBomStatus(companyId, items) {

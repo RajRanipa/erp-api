@@ -314,7 +314,7 @@ export async function listMasterItemOptions(req, res) {
 export async function getMasterItem(req, res) {
   try {
     return sendSuccess(res, {
-      data: await getItemMaster(companyIdFromRequest(req), req.params.id),
+      data: await getItemMaster(companyIdFromRequest(req), req.params.id, { picker: !req.user.isOwner }),
     });
   } catch (error) {
     return handleError(res, error, req);

@@ -21,6 +21,7 @@ import {
 import { postReceipt } from '../services/inventoryService.js';
 import { canReceiveOperationsAlerts } from '../services/operationsAlertPermissions.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
+import { oneStockBatch, stockBatchKey, stockPackingIdentity } from '../utils/stockBatchIdentity.js';
 
 test('Blanket review privileges are stricter than opening a hold', () => {
   const operator = { permissions: ['inventory:read', 'inventory:quality-hold'] };
@@ -37,6 +38,29 @@ test('Blanket scan preview can identify invalid and duplicate input before stock
   assert.throws(() => blanketSerialSelection([serialNo, serialNo]), { code: 'BLANKET_SERIAL_SELECTION_INVALID' });
   assert.throws(() => blanketSerialSelection([serialNo, 'wrong']), { code: 'BLANKET_SERIAL_SELECTION_INVALID' });
   assert.throws(() => blanketSerialSelection(Array(31).fill(serialNo), { preview: true }), { code: 'BLANKET_SERIAL_SELECTION_INVALID' });
+});
+
+test('batch identity uses SKU and source packing, not the physical lot or label alone', () => {
+  const first = { _id: 'box-1', packingKey: 'OPT-000000000000000000000001-1', packingLabel: 'Plain box' };
+  const second = { ...first, _id: 'box-2', packingLabel: 'Corrugated plain box' };
+  const nextRevision = { ...first, packingKey: 'OPT-000000000000000000000001-2' };
+  const [key, same, differentSku, differentPacking] = [
+    stockBatchKey('sku-1', first), stockBatchKey('sku-1', second),
+    stockBatchKey('sku-2', first), stockBatchKey('sku-1', nextRevision),
+  ];
+  assert.equal(key, same);
+  assert.notEqual(key, differentSku);
+  assert.notEqual(key, differentPacking);
+  assert.equal(oneStockBatch([key, same]), true);
+  assert.equal(oneStockBatch([key, differentSku]), false);
+  assert.equal(oneStockBatch([key, differentPacking]), false);
+  assert.equal(oneStockBatch([null, null]), false);
+  assert.equal(stockPackingIdentity({ processStatus: 'PACKED' }), null);
+  assert.equal(stockPackingIdentity({ processStatus: 'AVAILABLE' }), 'UNPACKED');
+  const legacy = { packingLabel: 'Plastic bag', packagingComponents: [{ itemId: 'bag1', quantity: 1, uom: 'nos' }] };
+  assert.equal(stockPackingIdentity(legacy), stockPackingIdentity({ ...legacy, packingLabel: ' PLASTIC  BAG ' }));
+  assert.notEqual(stockPackingIdentity(legacy), stockPackingIdentity({ ...legacy,
+    packagingComponents: [{ itemId: 'bag2', quantity: 1, uom: 'nos' }] }));
 });
 
 test('Blanket quality rejects associated shared lots and blocks post-dispatch actions', () => {
@@ -94,9 +118,19 @@ test('Blanket actions are atomic, maintain stock balances, audit labels and keep
     assert.equal(rows[0].label.serialNo, a.serialNo);
     assert.equal(rows[1].lot.isOuterPack, true);
     assert.deepEqual(rows[1].lot.serialNos, [packedA.serialNo, packedB.serialNo].sort());
-    assert.match(rows[1].actions.hold, /shares a stock lot/);
+    assert.match(rows[1].error, /same SKU and source packing/);
+    assert.notEqual(rows[1].batchKey, rows[0].batchKey);
+    assert.equal(rows[2].batchKey, rows[0].batchKey);
+    const singlePacked = await previewBlanketStock(operator, { serialNos: [packedA.serialNo] });
+    assert.match(singlePacked.rows[0].actions.hold, /shares a stock lot/);
     assert.match(rows[2].actions.hold, /dispatch/);
     assert.match(rows[3].error, /not a valid/);
+    await assert.rejects(postBlanketStockAction(operator, {
+      action: 'reprint', serialNos: [a.serialNo, packedA.serialNo], idempotencyKey: 'mixed-reprint',
+    }), { code: 'BLANKET_STOCK_MIXED_BATCH' });
+    await InventoryLot.updateOne({ _id: secondLot }, { $set: { packingKey: 'PACK-OTHER', packingLabel: 'Bag' } });
+    await assert.rejects(hold([a.serialNo, b.serialNo], 'mixed-hold'), { code: 'BLANKET_STOCK_MIXED_BATCH' });
+    await InventoryLot.updateOne({ _id: secondLot }, { $set: { packingKey: null, packingLabel: null } });
     const foreign = await previewBlanketStock({ ...operator, companyId: new mongoose.Types.ObjectId() }, { serialNos: [a.serialNo] });
     assert.match(foreign.rows[0].error, /not found/);
     await assert.rejects(hold([a.serialNo, reserved.serialNo], 'bad'), { code: 'BLANKET_ROLL_UNAVAILABLE' });

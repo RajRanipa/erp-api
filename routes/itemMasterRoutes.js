@@ -20,31 +20,38 @@ import auth, { roleAuth } from '../middleware/authMiddleware.js';
 import { getItemPackingMaterials, getItemPackingOptions, putItemPackingOption } from '../controllers/itemPackingOptionController.js';
 
 const router = express.Router();
+const masterOwner = (req, res, next) => {
+  if (req.user?.isOwner) return next();
+  return res.status(403).json({ success: false, code: 'ITEM_MASTER_OWNER_REQUIRED',
+    message: 'Only the workspace owner can open or manage Item Master.' });
+};
+const itemPickerOrOwner = (req, res, next) => req.query.view === 'picker'
+  ? next() : masterOwner(req, res, next);
 
 router.use(auth);
 
 router.get('/setup', roleAuth('items:read'), getItemMasterSetup);
-router.post('/classes', roleAuth('items:update'), createItemClass);
-router.post('/attributes', roleAuth('items:update'), createAttributeDefinition);
-router.post('/families', roleAuth('items:update'), createItemFamily);
-router.put('/families/:id', roleAuth('items:update'), updateItemFamily);
-router.get('/families/:id/form', roleAuth('items:read'), getFamilyForm);
+router.post('/classes', masterOwner, createItemClass);
+router.post('/attributes', masterOwner, createAttributeDefinition);
+router.post('/families', masterOwner, createItemFamily);
+router.put('/families/:id', masterOwner, updateItemFamily);
+router.get('/families/:id/form', masterOwner, getFamilyForm);
 
-router.get('/items', roleAuth('items:read'), listMasterItems);
+router.get('/items', roleAuth('items:read'), itemPickerOrOwner, listMasterItems);
 router.get('/items/options', roleAuth('items:read'), listMasterItemOptions);
-router.post('/items', roleAuth('items:create'), createMasterItem);
+router.post('/items', masterOwner, createMasterItem);
 router.get(
   '/items/:id/deletion-assessment',
-  roleAuth('items:delete'),
+  masterOwner,
   getMasterItemDeletionAssessment,
 );
-router.get('/items/:id/edit-context', roleAuth('items:read'), getMasterItemEditContext);
-router.get('/items/:id/packing-options', roleAuth('items:read'), getItemPackingOptions);
-router.get('/items/:id/packing-materials', roleAuth('items:read'), getItemPackingMaterials);
-router.put('/items/:id/packing-options', roleAuth('items:update'), putItemPackingOption);
+router.get('/items/:id/edit-context', masterOwner, getMasterItemEditContext);
+router.get('/items/:id/packing-options', masterOwner, getItemPackingOptions);
+router.get('/items/:id/packing-materials', masterOwner, getItemPackingMaterials);
+router.put('/items/:id/packing-options', masterOwner, putItemPackingOption);
 router.get('/items/:id', roleAuth('items:read'), getMasterItem);
-router.put('/items/:id', roleAuth('items:update'), updateMasterItem);
-router.patch('/items/:id/status', roleAuth('items:status:update'), changeMasterItemStatus);
-router.delete('/items/:id', roleAuth('items:delete'), deleteMasterItem);
+router.put('/items/:id', masterOwner, updateMasterItem);
+router.patch('/items/:id/status', masterOwner, changeMasterItemStatus);
+router.delete('/items/:id', masterOwner, deleteMasterItem);
 
 export default router;

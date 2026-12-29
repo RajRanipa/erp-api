@@ -33,7 +33,7 @@ const makeOrderNo = () => {
   return `MO-${date}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 };
 const populatedOrder = query => query
-  .populate({ path: 'outputItemId', select: 'sku name baseUom familyId', populate: { path: 'familyId', select: 'code' } })
+  .populate({ path: 'outputItemId', select: 'sku name baseUom familyId attributes', populate: { path: 'familyId', select: 'code' } })
   .populate('recipeId', 'revision status')
   .populate('materials.itemId', 'sku name baseUom')
   .populate('sourceWarehouseId', 'code name')
@@ -954,7 +954,7 @@ export async function listProductionOrders(companyId, query = {}) {
   const rows = ProductionOrder.find(filter).sort({ createdAt: -1 }).limit(200);
   if (query.view === 'summary') {
     return rows.select('orderNo outputItemId plannedQuantity actualOutputQuantity outputUom status outputWarehouseId')
-      .populate('outputItemId', 'sku name')
+      .populate('outputItemId', 'sku name attributes')
       .populate('outputWarehouseId', 'code name')
       .lean();
   }

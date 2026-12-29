@@ -18,6 +18,7 @@ import DispatchOrder, { DispatchSerialClaim } from '../models/DispatchOrder.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import { listItemSetup, stockItemSearchFilter } from './itemMasterService.js';
 import { AppError } from '../utils/errorHandler.js';
+import { oneStockBatch, stockPackingIdentity } from '../utils/stockBatchIdentity.js';
 import {
   flushInventoryFailureAlerts,
   persistInventoryAlertChecks,
@@ -1801,7 +1802,7 @@ export async function postConversion(companyId, actorId, input = {}, { chopping 
 }
 
 async function allocatePackContents(companyId, item, input, quantity, session) {
-  const { serialNos, sourceLotNo } = input;
+  const { serialNos, sourceLotNo, requireMatchingPacking } = input;
   const filter = issueLotFilter(companyId, item, {
     warehouseId: input.warehouseId,
     lotNo: sourceLotNo,
@@ -1831,6 +1832,12 @@ async function allocatePackContents(companyId, item, input, quantity, session) {
     .session(session).lean();
   if (!lots.length || (serials.length && lots.length !== new Set(serials.map(s => String(s.lotId))).size)) {
     throw fail('The selected units are outside the available source lot or warehouse', 409, 'PACK_LOT_UNAVAILABLE');
+  }
+  if (requireMatchingPacking && serials.length > 1) {
+    const byId = new Map(lots.map(lot => [String(lot._id), stockPackingIdentity(lot)]));
+    if (!oneStockBatch(serials.map(serial => byId.get(String(serial.lotId))))) {
+      throw fail('Scan rolls with the same SKU and source packing as the first roll.', 409, 'PACK_MIXED_SOURCE');
+    }
   }
   const selectedByLot = new Map();
   for (const row of serials) {
@@ -2011,7 +2018,8 @@ export async function postApprovedPacking(companyId, actorId, input = {}, gatewa
     if (await InventoryLot.exists({ companyId, itemId: item._id, warehouseId: input.warehouseId, lotNo }).session(session)) {
       throw fail('This pack number is already in use as a stock lot', 409, 'PACK_REFERENCE_IN_USE');
     }
-    const source = { itemId: item._id, warehouseId: input.warehouseId, sourceLotNo, outputPackingKey: approvedPackingKey(option._id, option.revision), repack: input.repack === true, quantity, serialNos };
+    const source = { itemId: item._id, warehouseId: input.warehouseId, sourceLotNo, outputPackingKey: approvedPackingKey(option._id, option.revision), repack: input.repack === true, quantity, serialNos,
+      requireMatchingPacking: !gatewaySelection };
     const contents = await allocatePackContents(companyId, item, source, quantity, session);
     const issue = await issueLine(companyId, source, session, { updateAccounting: false, allocatedContents: contents });
     // Packing moves the actual lot contents within the same SKU. Carry their
@@ -2153,6 +2161,14 @@ export async function postBlanketPacking(companyId, actorId, input = {}) {
       packingKey: fromPackingKey,
       lotNo: input.fromLotNo,
     }, session, { updateAccounting: false });
+    if (blanketIssue.allocations.length > 1) {
+      const sourceLots = await InventoryLot.find({ companyId, itemId: blanket._id,
+        _id: { $in: blanketIssue.allocations.map(allocation => allocation.lotId) } })
+        .select('packingKey packingLabel packagingComponents processStatus').session(session).lean();
+      if (sourceLots.length !== blanketIssue.allocations.length || !oneStockBatch(sourceLots.map(stockPackingIdentity))) {
+        throw fail('Select one SKU and source packing for this pack.', 409, 'PACK_MIXED_SOURCE');
+      }
+    }
     const entries = [blanketIssue];
     for (const component of normalizedComponents) {
       entries.push(await issueLine(companyId, {
@@ -2416,7 +2432,17 @@ export async function listStock(companyId, query = {}) {
     return rows.map(row => ({ ...row, available: roundQuantity(row.available) }));
   }
   const request = InventoryBalance.find(filter).populate('warehouseId', 'code name');
-  if (query.view === 'control') {
+  if (query.view === 'lot-picker') {
+    // A lot selector needs identity, product specs, and condition only.
+    // Posting still checks the current quantities/weights in its transaction.
+    request.select('itemId warehouseId lotId bin qualityStatus processStatus')
+      .populate({
+        path: 'itemId',
+        select: 'sku name attributes baseUom catchUom familyId',
+        populate: { path: 'familyId', select: 'code name' },
+      })
+      .populate('lotId', 'lotNo');
+  } else if (query.view === 'control') {
     // The stock dashboard needs specifications and the reject-action lot ID,
     // but not valuation, packaging-component details, or extra relations.
     request.select('itemId warehouseId lotId bin qualityStatus processStatus onHand available reserved baseUom catchOnHand catchUom')
@@ -2438,6 +2464,7 @@ export async function listStock(companyId, query = {}) {
     .sort({ updatedAt: -1, _id: -1 })
     .limit(limit)
     .lean();
+  if (query.view === 'lot-picker') return rows;
   return rows.map(row => ({
     ...row,
     onHand: roundQuantity(row.onHand),

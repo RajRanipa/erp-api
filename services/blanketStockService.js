@@ -13,6 +13,7 @@ import ItemPackingOption from '../models/ItemPackingOption.js';
 import Warehouse from '../models/Warehouse.js';
 import { AppError } from '../utils/errorHandler.js';
 import { isValidInventorySerial } from '../utils/serialNumber.js';
+import { oneStockBatch, stockBatchKey } from '../utils/stockBatchIdentity.js';
 import { permissionImplies } from './accessControlService.js';
 import { postBlanketSerialQualityInSession, runTransaction, serialTrace } from './inventoryService.js';
 import { approvedPackingKey } from './itemPackingOptionService.js';
@@ -27,6 +28,7 @@ const fail = (message, statusCode = 400, code = 'BLANKET_STOCK_ERROR', details) 
 const key = value => String(value ?? '');
 const byId = rows => new Map(rows.map(row => [key(row._id), row]));
 const hash = input => crypto.createHash('sha256').update(JSON.stringify(input)).digest('hex');
+const mixedBatchMessage = 'Scan rolls with the same SKU and source packing as the first roll.';
 
 export function blanketActionPermissions(actor) {
   const can = permission => actor?.isOwner === true || permissionImplies(actor?.permissions, permission);
@@ -112,7 +114,7 @@ async function loadRows(companyId, serialNos, session = null) {
     const candidate = lots.get(key(serial.lotId));
     const lot = key(candidate?.itemId) === key(serial.itemId) ? candidate : null;
     const live = lot ? liveByLot.get(key(lot._id)) : null;
-    return [[serial.serialNo, { serial, item, lot, warehouse: warehouses.get(key(serial.warehouseId)),
+    return [[serial.serialNo, { serial, item, lot, batchKey: stockBatchKey(item._id, lot), warehouse: warehouses.get(key(serial.warehouseId)),
       liveSerials: live?.serials ?? [], liveCount: live?.count ?? 0, dispatched: dispatched.has(key(serial._id)) }]];
   }));
 }
@@ -149,14 +151,16 @@ export async function previewBlanketStock(actor, input) {
   const campaigns = olderCampaignIds.length
     ? byId(await Campaign.find({ companyId, _id: { $in: olderCampaignIds } }).select('name').lean()) : new Map();
   const isOuter = await previewOuterPack(companyId, entries);
+  const batchAnchor = serialNos.map(serial => found.get(serial)).find(row => row?.batchKey)?.batchKey;
   return { rows: serialNos.map(serialNo => {
     const row = found.get(serialNo);
     if (!row) {
       const error = isValidInventorySerial(serialNo) ? 'Blanket roll was not found in this company.' : 'This is not a valid roll barcode.';
       return { serialNo, error, actions: Object.fromEntries(actions.map(action => [action, error])) };
     }
-    const { serial, item, lot, warehouse, liveSerials, liveCount } = row;
+    const { serial, item, lot, warehouse, liveSerials, liveCount, batchKey } = row;
     const qualityReason = blanketQualityUnavailable(row);
+    const batchError = serialNos.length > 1 && batchKey !== batchAnchor ? mixedBatchMessage : null;
     const isOuterPack = Boolean(isOuter(lot));
     const repackReason = row.dispatched || serial.state === 'RESERVED' || Number(lot?.reservedQuantity || 0) > 0
       ? 'Remove this roll from dispatch or its reservation first.'
@@ -167,17 +171,18 @@ export async function previewBlanketStock(actor, input) {
         : isOuterPack && (liveCount > MAX_BATCH || liveCount !== lot.onHandQuantity)
           ? 'This outer pack is not fully represented by scannable rolls. Contact inventory control.' : null;
     return {
-      serialNo, item, warehouse,
-      lot: lot ? { _id: lot._id, lotNo: lot.lotNo, packingLabel: lot.packingLabel, processStatus: lot.processStatus,
-        onHandQuantity: lot.onHandQuantity, isOuterPack, ...(isOuterPack ? { serialNos: liveSerials.map(value => value.serialNo) } : {}) } : null,
+      serialNo, item, warehouse, batchKey,
+      ...(batchError && { error: batchError }),
+      lot: lot ? { _id: lot._id, lotNo: lot.lotNo, packingKey: lot.packingKey, packingLabel: lot.packingLabel, processStatus: lot.processStatus,
+        isOuterPack, ...(isOuterPack ? { serialNos: liveSerials.map(value => value.serialNo) } : {}) } : null,
       inventory: { state: serial.state, qualityStatus: serial.qualityStatus },
       weight: serial.catchQuantity, weightUom: serial.catchUom,
       label: serialTrace(serial, { item, lot, campaign: campaigns.get(key(serial.campaignId)), company }),
       actions: {
-        hold: permissions.hold ? qualityReason : 'You do not have permission to hold inventory.',
-        reject: permissions.reject ? qualityReason : 'You do not have permission to reject inventory.',
-        reprint: reprintUnavailable(row),
-        repack: permissions.repack ? repackReason : 'You do not have permission to repack inventory.',
+        hold: permissions.hold ? batchError || qualityReason : 'You do not have permission to hold inventory.',
+        reject: permissions.reject ? batchError || qualityReason : 'You do not have permission to reject inventory.',
+        reprint: batchError || reprintUnavailable(row),
+        repack: permissions.repack ? batchError || repackReason : 'You do not have permission to repack inventory.',
       },
     };
   }) };
@@ -230,6 +235,9 @@ export async function postBlanketStockAction(actor, input = {}) {
       if (errors.length) throw fail('Some rolls are no longer eligible. Review the selection and try again.',
         409, 'BLANKET_ROLL_UNAVAILABLE', { rows: errors });
       const rows = checked.map(({ row }) => row);
+      if (!oneStockBatch(rows.map(row => row.batchKey))) {
+        throw fail(mixedBatchMessage, 409, 'BLANKET_STOCK_MIXED_BATCH');
+      }
       const auditId = new mongoose.Types.ObjectId();
       let transactionId = null;
       if (action !== 'reprint') {
@@ -272,7 +280,7 @@ export async function listBlanketQualityHolds(actor, query = {}) {
   const [rows, total] = await Promise.all([
     BlanketQualityHold.find(filter).sort({ createdAt: 1, _id: 1 }).limit(limit)
       .select('serialNo reason createdAt requestedBy itemId warehouseId lotId')
-      .populate({ path: 'itemId', match: { companyId }, select: 'name sku' })
+      .populate({ path: 'itemId', match: { companyId }, select: 'name sku attributes' })
       .populate({ path: 'warehouseId', match: { companyId }, select: 'name code' })
       .populate({ path: 'lotId', match: { companyId }, select: 'lotNo packingLabel' })
       .populate({ path: 'requestedBy', select: 'fullName' }).lean(),

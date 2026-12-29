@@ -72,7 +72,7 @@ function itemRow(item) {
 export async function salesItems({ companyId }, query) {
   const rows = await ItemMaster.find({ companyId, ...items, ...search(query, ['sku','name','attributes.displayValue']) })
     .select(itemFields).sort({ name: 1, sku: 1 }).limit(50).lean();
-  return rows.map(itemRow);
+  return rows.map(item => ({ ...itemRow(item), attributes: item.attributes ?? [] }));
 }
 export async function salesEntry({ companyId }, query) {
   const [company, parties, loads] = await Promise.all([

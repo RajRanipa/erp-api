@@ -145,6 +145,14 @@ test('Inventory and Item Master read paths preserve their client contracts and a
         available: 3, baseUom: 'roll',
       }]);
       assert.equal(events.filter(event => event.command.find === 'itemfamilies').length, 0);
+      const [lotChoice] = await listStock(tenant, { itemId: String(roll), view: 'lot-picker' });
+      assert.equal(String(lotChoice._id), String(stock[0]._id));
+      assert.equal(lotChoice.itemId.familyId.code, 'BLANKET');
+      assert.equal(lotChoice.lotId.lotNo, stock[0].lotId.lotNo);
+      assert.equal(lotChoice.qualityStatus, 'AVAILABLE');
+      for (const field of ['available', 'onHand', 'reserved', 'catchOnHand']) {
+        assert.equal(field in lotChoice, false);
+      }
       assert.deepEqual(await listStock(tenant, { itemId: String(roll), temperature: '1425' }), []);
       const grouped = await listBlanketStockByPacking(tenant, { qualityStatus: 'available' });
       assert.equal(grouped.length, 1);
@@ -621,7 +629,7 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       const { id: groupId, ...packedStock } = packed;
       assert.ok(groupId);
       assert.deepEqual(packedStock, {
-        name: 'Orwool Blanket', categoryId: String(finished), categoryName: 'Finished Good',
+        name: 'Orwool Blanket', categoryId: String(finished), categoryName: 'Finished Good', familyCode: 'BLANKET',
         skus: ['BLANKET-8', 'LEGACY-8'], isNc: false, unit: 'roll',
         productGrade: null,
         temperature: 1260, density: 128, length: 7300, width: 610, thickness: 8,
