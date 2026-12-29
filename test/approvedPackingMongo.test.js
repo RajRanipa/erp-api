@@ -16,7 +16,7 @@ import { savePackingOption, approvedPackingKey } from '../services/itemPackingOp
 import { postApprovedPacking, postApprovedPackingBatch, postReceipt, postTransfer, postBlanketPacking } from '../services/inventoryService.js';
 import {
   activateRecipe, advanceBoardLot, createProductionOrder, createRecipe, drawBoard, inspectBoardLot,
-  packBoardLot, releaseProductionOrder,
+  packBoardLot, releaseProductionOrder, updateRecipe,
 } from '../services/manufacturingService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 
@@ -78,9 +78,40 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     const rawOnlyBom = { outputItemId: board, components: [{ itemId: raw, quantity: 2, stage: 'RELEASE' }] };
     await assert.rejects(createRecipe(companyId, null, rawOnlyBom), { code: 'BOARD_PACKING_MATERIAL_REQUIRED' });
     const boardOpt = await save(board, boardBox, 21, 4);
-    const draftId = await createRecipe(companyId, null, rawOnlyBom);
+    const packingComponents = [bag, box].map(itemId => ({ itemId, quantity: 1, stage: 'PACKING' }));
+    for (const components of [
+      [packingComponents[0]],
+      [packingComponents[1]],
+      [packingComponents[0], { ...packingComponents[1], stage: 'RELEASE' }],
+    ]) {
+      await assert.rejects(createRecipe(companyId, null, { outputItemId: board, components }),
+        { code: 'BOARD_PACKING_MATERIAL_REQUIRED' });
+    }
+    const packingBomId = await createRecipe(companyId, null, {
+      outputItemId: board,
+      basisQuantity: 6,
+      components: packingComponents,
+    });
+    await activateRecipe(companyId, packingBomId, null);
+    const packingOrder = await createProductionOrder(companyId, null, {
+      outputItemId: board, recipeId: packingBomId, plannedQuantity: 6,
+      sourceWarehouseId: warehouseId, outputWarehouseId: warehouseId,
+    });
+    const released = await releaseProductionOrder(companyId, packingOrder._id, null);
+    assert.equal(released.status, 'RELEASED');
+    assert.equal(released.materialIssueTransactionId, null);
+    assert.equal(released.materialValue, 0);
+    assert.ok(released.materials.every(line => line.stage === 'PACKING' && line.issuedQuantity === 0));
+    assert.equal(await InventoryTransaction.countDocuments({ companyId, referenceId: String(packingOrder._id) }), 0);
+
+    const draftId = await createRecipe(companyId, null, {
+      ...rawOnlyBom, bomId: packingBomId, basisQuantity: 5,
+      components: [{ ...packingComponents[0], quantity: 5 }, packingComponents[1], ...rawOnlyBom.components],
+    });
+    await assert.rejects(updateRecipe(companyId, draftId, null, rawOnlyBom), { code: 'BOARD_PACKING_MATERIAL_REQUIRED' });
     const boardBomId = await activateRecipe(companyId, draftId, null);
     assert.equal((await ManufacturingRecipe.findById(boardBomId)).status, 'ACTIVE');
+    assert.equal((await ManufacturingRecipe.findById(packingBomId)).status, 'OBSOLETE');
     // Earlier configurations may still have base-only options in use by stock or orders.
     const [plasticOpt, stripOpt] = await ItemPackingOption.create([
       { companyId, itemId: blanket, packingItemId: bag, baseOnly: true, choiceCode: 10, unitsPerPack: 1, active: true },
@@ -156,26 +187,32 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     const inspected = await inspectBoardLot(companyId, order._id, null, { lotId: drawnId, acceptedQuantity: 5 });
     const acceptedId = inspected.outputLotIds[0]._id;
     await advanceBoardLot(companyId, order._id, null, { lotId: acceptedId, toProcessStatus: 'EDGED' });
+    await receive(bag, 'BOARD-BAG-STOCK', 5);
+    await receive(box, 'BOARD-BOX-STOCK', 1);
     const completed = await packBoardLot(companyId, order._id, null, { lotId: acceptedId });
     const repeated = await packBoardLot(companyId, order._id, null, { lotId: acceptedId });
     assert.equal(completed.status, 'COMPLETED');
     assert.deepEqual(repeated.outputLotIds.map(row => String(row._id)), completed.outputLotIds.map(row => String(row._id)));
     assert.equal(completed.outputLotIds.length, 1);
-    const looseBoard = await InventoryLot.findById(completed.outputLotIds[0]._id).lean();
-    assert.equal(looseBoard.processStatus, 'AVAILABLE');
-    assert.equal(looseBoard.onHandQuantity, 5);
-    assert.equal(looseBoard.packingKey, null);
+    const packedBoard = await InventoryLot.findById(completed.outputLotIds[0]._id).lean();
+    assert.equal(packedBoard.processStatus, 'PACKED');
+    assert.equal(packedBoard.onHandQuantity, 5);
     const completionTxs = await InventoryTransaction.find({ companyId, referenceType: 'BOARD_PACKING' }).lean();
     assert.equal(completionTxs.length, 1);
-    assert.deepEqual(completionTxs[0].entries.map(row => [String(row.itemId), row.direction]), [[String(board), 'OUT'], [String(board), 'IN']]);
+    assert.deepEqual(completionTxs[0].entries.map(row => [String(row.itemId), row.direction]), [
+      [String(board), 'OUT'], [String(bag), 'OUT'], [String(box), 'OUT'], [String(board), 'IN'],
+    ]);
+    const looseBoard = await InventoryLot.findById(await receive(board, 'BOARD-LOOSE', 5)).lean();
     const boardReq = { itemId: board, warehouseId, quantity: 3, packNo: 'T003', sourceLotNo: looseBoard.lotNo, optionId: boardOpt._id, revision: 1 };
     await assert.rejects(post(boardReq), { code: 'INSUFFICIENT_COST_BALANCE' });
     assert.equal((await InventoryLot.findOne({ companyId, lotNo: looseBoard.lotNo })).onHandQuantity, 5);
     await receive(boardBox, 'BOX-STOCK-2', 2);
+    await receive(bag, 'LOOSE-BOARD-BAG-STOCK', 3);
     const boardPack = await post(boardReq);
     assert.equal(boardPack.transaction.entries.at(-1).quantity, 3);
-    assert.equal(boardPack.transaction.entries[1].quantity, 1);
-    assert.equal(String(boardPack.transaction.entries[1].itemId), String(boardBox));
+    const boardPackingIssues = boardPack.transaction.entries.slice(1, -1);
+    assert.deepEqual(new Map(boardPackingIssues.map(row => [String(row.itemId), row.quantity])),
+      new Map([[String(bag), 3], [String(boardBox), 1]]));
     const repeatedPack = await post(boardReq);
     assert.equal(repeatedPack.duplicate, true);
     assert.equal(String(repeatedPack.transaction._id), String(boardPack.transaction._id));

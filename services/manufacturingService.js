@@ -3,7 +3,6 @@ import mongoose from 'mongoose';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
-import ItemPackingOption from '../models/ItemPackingOption.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
@@ -147,22 +146,22 @@ async function validateBomComponents(companyId, output, input, basisQuantity, se
     basisQuantity,
     session,
   );
-  const stages = new Set(preparedComponents.map(component => component.stage));
-  if (output.familyId?.code === 'BOARD' && !stages.has('RELEASE')) {
-    throw fail(
-      'A Board BOM requires at least one raw material component consumed at batch release',
-      409,
-      'BOARD_RAW_MATERIAL_REQUIRED',
-    );
-  }
-  if (output.familyId?.code === 'BOARD' && !stages.has('PACKING') && !await ItemPackingOption.exists({
-    companyId, itemId: output._id, active: true, outerItemId: { $ne: null },
-  }).session(session)) {
-    throw fail(
-      'Configure an outer packing option on this Board or add its packing material to the BOM',
-      409,
-      'BOARD_PACKING_MATERIAL_REQUIRED',
-    );
+  if (output.familyId?.code === 'BOARD') {
+    const packingFamilyIds = preparedComponents
+      .filter(component => component.stage === 'PACKING')
+      .map(component => componentById.get(String(component.itemId)).familyId);
+    const packingFamilies = await ItemFamily.distinct('code', {
+      companyId,
+      _id: { $in: packingFamilyIds },
+      code: { $in: ['PLASTIC_BAG', 'BOX'] },
+    }).session(session);
+    if (packingFamilies.length !== 2) {
+      throw fail(
+        'Add both a plastic bag and a corrugated box to the Board BOM and set both to Packing.',
+        409,
+        'BOARD_PACKING_MATERIAL_REQUIRED',
+      );
+    }
   }
   return preparedComponents;
 }
@@ -548,16 +547,22 @@ export async function releaseProductionOrder(companyId, orderId, actorId, input 
 
     const materials = order.materials.filter(material => material.stage === 'RELEASE');
     const lines = await releaseMaterialLines(companyId, order, materials, input.lotSelections, session);
-    const result = await postMaterialIssueInSession(companyId, actorId, {
-      idempotencyKey: `mo-release:${order._id}`,
-      referenceType: 'PRODUCTION_ORDER',
-      referenceId: String(order._id),
-      note: `Materials issued when ${order.orderNo} was released`,
-      lines,
-    }, session);
-    order.materialIssueTransactionId = result.transaction._id;
-    order.materialValue = result.transaction.totalValueOut;
-    for (const material of materials) material.issuedQuantity = material.plannedQuantity;
+    const output = materials.length === 0
+      ? await ItemMaster.findOne({ _id: order.outputItemId, companyId })
+        .select('familyId').populate('familyId', 'code').session(session).lean()
+      : null;
+    if (output?.familyId?.code !== 'BOARD') {
+      const result = await postMaterialIssueInSession(companyId, actorId, {
+        idempotencyKey: `mo-release:${order._id}`,
+        referenceType: 'PRODUCTION_ORDER',
+        referenceId: String(order._id),
+        note: `Materials issued when ${order.orderNo} was released`,
+        lines,
+      }, session);
+      order.materialIssueTransactionId = result.transaction._id;
+      order.materialValue = result.transaction.totalValueOut;
+      for (const material of materials) material.issuedQuantity = material.plannedQuantity;
+    }
     order.status = 'RELEASED';
     order.startedAt = new Date();
     order.updatedBy = actorId;
