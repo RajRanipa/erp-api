@@ -7,6 +7,8 @@ import {
 } from '../config/itemMasterCatalog.js';
 import InventoryBalance from '../models/InventoryBalance.js';
 import InventoryAlertCheck from '../models/InventoryAlertCheck.js';
+import BlanketQualityHold from '../models/BlanketQualityHold.js';
+import BlanketStockAction from '../models/BlanketStockAction.js';
 import { ensureRunningCampaignIndex } from '../models/Campaign.js';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
 import FurnaceFeed from '../models/FurnaceFeed.js';
@@ -73,6 +75,8 @@ const managedModels = Object.freeze([
   ItemMaster,
   ItemPackingOption,
   InventoryAlertCheck,
+  BlanketQualityHold,
+  BlanketStockAction,
   InventoryBalance,
   InventoryCostBalance,
   InventoryLot,

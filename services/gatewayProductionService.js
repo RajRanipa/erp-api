@@ -549,20 +549,22 @@ const boundedLimit = (value, fallback = 100) =>
 
 const roundWeight = value => Number(Number(value || 0).toFixed(3));
 
-export async function listPendingGatewayInventory(companyId, { limit = 100 } = {}) {
+export async function listPendingGatewayInventory(companyId, { limit = 100, includeCampaigns = false } = {}) {
   const filter = pendingInventoryFilter(companyId);
-  const [documents, total] = await Promise.all([
+  const [documents, total, campaigns] = await Promise.all([
     ProductionBlanketRoll.find(filter)
       .select('-inventoryRecovery.leaseToken -inventoryRecovery.alertPendingAt')
       .populate({ path: 'campaign', match: { companyId }, select: 'name status' })
-      .populate('itemId', 'sku name attributes baseUom catchUom')
+      .populate({ path: 'itemId', match: { companyId }, select: 'sku name attributes baseUom catchUom' })
       .sort({ at: -1, _id: -1 })
       .limit(boundedLimit(limit))
       .lean(),
     ProductionBlanketRoll.countDocuments(filter),
+    includeCampaigns ? Campaign.find({ companyId, status: 'RUNNING' }).select('_id name').lean() : null,
   ]);
   return {
     total,
+    ...(includeCampaigns ? { campaigns } : {}),
     records: documents.map(document => ({
       ...document,
       weightKg: roundWeight(document.weightKg),

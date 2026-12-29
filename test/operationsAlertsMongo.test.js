@@ -31,9 +31,9 @@ test('operations alerts deduplicate across runs and isolate email and push deliv
     const roles = await ensureCompanyRoles(companyId);
     assert.deepEqual(roles.map(role => role.key), ['owner']);
     const role = await Role.create({ companyId, key: 'supervisor', name: 'Supervisor',
-      permissions: ['notifications:operations', 'inventory:receipt'] });
+      permissions: ['notifications:operations', 'gateway:read'] });
     const noGrant = await Role.create({ companyId, key: 'observer', name: 'Observer',
-      permissions: ['inventory:receipt'] });
+      permissions: ['notifications:operations', 'inventory:receipt'] });
     const user = async (email, roleId, override = {}) => {
       const userId = (await User.collection.insertOne({ companyId, role: 'supervisor', status: 'active',
         fullName: 'Fixture', isVerified: true, email, ...override })).insertedId;
@@ -83,7 +83,9 @@ test('BOM and packing alerts reach the owner, and gateway review reaches eligibl
     const itemId = id();
     const owner = (await ensureCompanyRoles(companyId))[0];
     const operator = await Role.create({ companyId, key: 'operator', name: 'Operator',
-      permissions: ['notifications:operations', 'inventory:receipt', 'bom:read'] });
+      permissions: ['notifications:operations', 'gateway:read', 'bom:read'] });
+    const store = await Role.create({ companyId, key: 'store', name: 'Store',
+      permissions: ['notifications:operations', 'inventory:full'] });
     const foreignOwner = (await ensureCompanyRoles(id()))[0];
     async function addPhone(role, name, platform) {
       const { insertedId: userId } = await User.collection.insertOne({
@@ -97,6 +99,7 @@ test('BOM and packing alerts reach the owner, and gateway review reaches eligibl
     }
     await addPhone(owner, 'owner', 'ios');
     await addPhone(operator, 'operator', 'android');
+    await addPhone(store, 'store', 'android');
     await addPhone(foreignOwner, 'foreign-owner');
     await ItemMaster.collection.insertOne({ _id: itemId, companyId, sku: 'TEST-BLANKET' });
     const roll = (recordId, at) => ({ companyId, itemId, gatewayId: 'test', scaleNo: 1,

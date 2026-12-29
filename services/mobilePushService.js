@@ -264,7 +264,7 @@ export const sendOperationsPush = (event, send) => event.source === 'production'
   }, send) : Promise.resolve({ sent: 0, retry: false })) : sendToDevices({
   kind: 'operations', source: event.source, companyId: event.companyId,
   tag: String(event._id), ttl: 3600, event: ['gateway', 'bom', 'packing'].includes(event.source) ? event : undefined,
-  notification: { title: event.title, body: ['backend', 'bom', 'packing'].includes(event.source) ? event.body : event.source === 'gateway'
+  notification: { title: event.title, body: ['backend', 'bom', 'packing', 'blanket_quality'].includes(event.source) ? event.body : event.source === 'gateway'
     ? 'Open Gateway Recovery to see the records that need attention.'
     : 'Sign in to the ERP or check your email for details.' },
 }, send);

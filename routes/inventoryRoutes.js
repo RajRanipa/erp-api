@@ -15,6 +15,10 @@ import {
   getInventorySerials,
   getInventorySerialDetails,
   getScannedRollDetails,
+  getBlanketStockPreview,
+  submitBlanketStockAction,
+  getBlanketQualityHolds,
+  submitBlanketQualityDecision,
   getInventoryTransactions,
   getGatewayInventoryRecovery,
   replayGatewayInventoryRecords,
@@ -29,14 +33,19 @@ const router = express.Router();
 router.use(auth);
 router.get('/summary', roleAuth('inventory:read'), getInventorySummary);
 router.get('/receipt-context', roleAuth('inventory:receipt'), getInventoryReceiptContext);
-router.get('/gateway-recovery', roleAuth('inventory:receipt'), getGatewayInventoryRecovery);
+router.get('/gateway-recovery', roleAuth('gateway:read'), getGatewayInventoryRecovery);
 router.post(
   '/gateway-recovery/replay',
-  roleAuth('inventory:receipt'),
+  roleAuth('gateway:read', 'gateway:replay'),
   replayGatewayInventoryRecords,
 );
 const readSalesPicker = roleAuth('salesorders:submit');
 const readInventory = roleAuth('inventory:read');
+const reviewBlanketStock = roleAuth('inventory:read', 'inventory:adjust');
+router.post('/blanket-stock/preview', readInventory, getBlanketStockPreview);
+router.post('/blanket-stock/actions', readInventory, submitBlanketStockAction);
+router.get('/blanket-stock/holds', reviewBlanketStock, getBlanketQualityHolds);
+router.post('/blanket-stock/holds/:id', reviewBlanketStock, submitBlanketQualityDecision);
 router.get('/stock', (req, res, next) => (req.query.view === 'sales-picker' ? readSalesPicker : readInventory)(req, res, next), getInventoryStock);
 router.get('/stock/filters', roleAuth('inventory:read'), getStockFilters);
 router.get('/transactions', roleAuth('inventory:read'), getInventoryTransactions);

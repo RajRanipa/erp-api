@@ -52,8 +52,12 @@ export const PERMISSION_CATALOG = [
   define('inventory:receipt', 'Post manual production receipts'),
   define('inventory:issue', 'Issue inventory'),
   define('inventory:adjust', 'Adjust inventory'),
+  define('inventory:quality-hold', 'Request Blanket quality holds', 'Hold eligible rolls out of stock until an inventory supervisor reviews them.'),
   define('inventory:transfer', 'Transfer inventory'),
   define('inventory:repack', 'Repack inventory'),
+
+  define('gateway:read', 'View Gateway Recovery', 'Review pending gateway production records and posting errors.'),
+  define('gateway:replay', 'Retry gateway records', 'Requires View Gateway Recovery. Retry selected records and choose a running campaign when the original is missing.'),
 
   define('dispatch:manage', 'Create and view office dispatch orders'),
   define('dispatch:execute', 'Load and complete assigned dispatch orders'),

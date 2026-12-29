@@ -30,6 +30,12 @@ import {
   listPendingGatewayInventory,
   replayGatewayInventory,
 } from '../services/gatewayProductionService.js';
+import {
+  listBlanketQualityHolds,
+  postBlanketStockAction,
+  previewBlanketStock,
+  resolveBlanketQualityHold,
+} from '../services/blanketStockService.js';
 
 export async function getInventorySerialDetails(req, res) {
   try {
@@ -59,6 +65,25 @@ const idempotencyInput = req => ({
     req.get('Idempotency-Key') || req.body?.idempotencyKey || ''
   ).trim(),
 });
+
+const blanketStockRequest = handler => async (req, res) => {
+  try {
+    const data = await handler({
+      ...req.user,
+      companyId: companyIdFromRequest(req),
+      actorId: actorIdFromRequest(req),
+    }, req);
+    res.set('Cache-Control', 'private, no-store');
+    return sendSuccess(res, { data });
+  } catch (error) {
+    return handleError(res, error, req);
+  }
+};
+
+export const getBlanketStockPreview = blanketStockRequest((actor, req) => previewBlanketStock(actor, req.body));
+export const submitBlanketStockAction = blanketStockRequest((actor, req) => postBlanketStockAction(actor, idempotencyInput(req)));
+export const getBlanketQualityHolds = blanketStockRequest((actor, req) => listBlanketQualityHolds(actor, req.query));
+export const submitBlanketQualityDecision = blanketStockRequest((actor, req) => resolveBlanketQualityHold(actor, req.params.id, req.body));
 
 export async function getInventoryStock(req, res) {
   try {
@@ -128,9 +153,12 @@ export async function getInventoryReceiptContext(req, res) {
 
 export async function getGatewayInventoryRecovery(req, res) {
   try {
-    return sendSuccess(res, {
-      data: await listPendingGatewayInventory(companyIdFromRequest(req), req.query),
+    const data = await listPendingGatewayInventory(companyIdFromRequest(req), {
+      limit: req.query.limit,
+      includeCampaigns: req.user.isOwner || permissionImplies(req.user.permissions, 'gateway:replay'),
     });
+    res.set('Cache-Control', 'private, no-store');
+    return sendSuccess(res, { data });
   } catch (error) {
     return handleError(res, error, req);
   }

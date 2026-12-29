@@ -47,6 +47,10 @@ For a new sale where a customer specifies packing, use the web order screen. Cli
 
 ## Prepare an existing installation
 
+The API publishes the Gateway permissions in the role editor at startup. Existing staff roles keep their grants. Assign **View Gateway Recovery** (`gateway:read`) to staff who review pending records. Add **Retry gateway records** (`gateway:replay`) for staff who may retry postings and select a running campaign when the original is unavailable. Retrying requires both permissions. Manual production receipts and inventory permissions do not grant Gateway Recovery access. Workspace owners retain access.
+
+For staff to receive gateway review alerts, assign **Receive operations alerts** (`notifications:operations`) and **View Gateway Recovery**. The automatic retry worker and Pi ingestion continue independently of staff permissions.
+
 The Pi saves each weighing. If the Blanket has no active BOM covering its weighing time, Node holds the original weighing in Gateway Recovery and alerts the owner. Stock, packaging deductions and the roll label wait for a successful receipt. In **Items → Bill of materials**, activate the correct revision for that weighing. The record becomes eligible for automatic retry every five minutes. To retry immediately, select the original weighing in **Inventory → Operations → Gateway Recovery** and choose **Retry selected**. The Pi receives the label once inventory posts.
 
 If the Blanket has an active BOM but the HMI packing choice or capacity does not match an approved option, Node posts the roll, issues the BOM's inner packaging and releases the roll label. It also alerts the owner about the unmatched choice. The outer material remains unissued. After confirming which outer was used, post it against the existing roll serials in **Inventory → Operations → Packing**.

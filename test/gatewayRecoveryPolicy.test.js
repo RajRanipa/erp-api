@@ -50,7 +50,14 @@ test('lot conflicts and missing mappings go directly to review without weakening
 
 test('operations alert permissions require both the alert grant and source access', () => {
   assert.equal(canReceiveOperationsAlerts({ role: { isOwner: true } }, 'gateway'), true);
-  assert.equal(canReceiveOperationsAlerts({ permissions: ['inventory:receipt'] }, 'gateway'), false);
+  assert.equal(canReceiveOperationsAlerts({ permissions: ['gateway:read'] }, 'gateway'), false);
+  for (const permission of ['inventory:receipt', 'inventory:full', 'gateway:replay']) {
+    assert.equal(canReceiveOperationsAlerts({ permissions: ['notifications:operations', permission] }, 'gateway'), false);
+  }
+  const reviewer = { permissions: ['notifications:operations', 'gateway:read'] };
+  assert.equal(canReceiveOperationsAlerts(reviewer), true);
+  assert.equal(canReceiveOperationsAlerts(reviewer, 'gateway'), true);
+  assert.equal(canReceiveOperationsAlerts(reviewer, 'inventory'), false);
   const reader = { permissions: ['notifications:operations', 'inventory:read'] };
   assert.equal(canReceiveOperationsAlerts(reader, 'inventory'), true);
   assert.equal(canReceiveOperationsAlerts(reader, 'gateway'), false);

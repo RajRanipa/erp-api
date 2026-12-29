@@ -1867,7 +1867,7 @@ async function allocatePackContents(companyId, item, input, quantity, session) {
         : 'To open a closed pack, select Replace an existing outer pack and enter its lot number', 409, 'PACK_SOURCE_MISMATCH');
     }
     const sharedBag = baseBag && lot.packagingComponents.reduce((sum, row) => sum + row.quantity, 0) < 1 - EPSILON;
-    if ((hasOuter || sharedBag) && lot.packingKey?.startsWith('OPT-') && count !== lot.onHandQuantity) {
+    if ((hasOuter || sharedBag) && count !== lot.onHandQuantity) {
       throw fail('Repack all remaining contents of the existing pack together', 409, 'PACK_CONTENTS_INCOMPLETE');
     }
     if (!input.repack && lot.packingKey === input.outputPackingKey) {
@@ -2253,6 +2253,11 @@ async function transitionLoadedLot(companyId, actorId, input, lot, session) {
     }
     const item = await ItemMaster.findById(lot.itemId).session(session).lean();
     if (!item) throw fail('Lot Item was not found', 409, 'INVENTORY_ITEM_NOT_FOUND');
+    const entries = await moveLotQuality(companyId, item, lot, toQualityStatus, toProcessStatus, session);
+    return createPostedTransaction(companyId, actorId, { ...input, type: 'QUALITY_CHANGE' }, entries, session);
+}
+
+async function moveLotQuality(companyId, item, lot, toQualityStatus, toProcessStatus, session, serialIds = []) {
     const quantity = lot.onHandQuantity;
     const catchQuantity = lot.onHandCatchQuantity;
     const fromProcessStatus = lot.processStatus;
@@ -2297,11 +2302,9 @@ async function transitionLoadedLot(companyId, actorId, input, lot, session) {
       lotId: lot._id,
       lotNo: lot.lotNo,
       allocations: [],
+      serialIds,
     };
-    return createPostedTransaction(companyId, actorId, {
-      ...input,
-      type: 'QUALITY_CHANGE',
-    }, [
+    return [
       {
         ...common,
         direction: 'OUT',
@@ -2314,7 +2317,27 @@ async function transitionLoadedLot(companyId, actorId, input, lot, session) {
         qualityStatus: toQualityStatus,
         processStatus: toProcessStatus,
       },
-    ], session);
+    ];
+}
+
+// Called only after the company-scoped serial, lot and dispatch checks in the
+// Blanket workflow. Separate serials and lots are changed in the same session.
+export async function postBlanketSerialQualityInSession(companyId, actorId, rows, input, session) {
+  const serialQuality = { hold: 'HOLD', release: 'ACCEPTED', reject: 'REJECTED' }[input.action];
+  const lotQuality = serialQuality === 'ACCEPTED' ? 'AVAILABLE' : serialQuality;
+  if (!session?.inTransaction() || !serialQuality || !rows.length) {
+    throw fail('Invalid Blanket stock quality transaction', 500, 'BLANKET_QUALITY_TRANSACTION_REQUIRED');
+  }
+  const entries = [];
+  for (const { serial, item, lot } of rows) {
+    serial.qualityStatus = serialQuality;
+    await serial.save({ session });
+    entries.push(...await moveLotQuality(companyId, item, lot, lotQuality,
+      serialQuality === 'REJECTED' ? 'REJECTED' : lot.processStatus, session, [serial._id]));
+  }
+  return createPostedTransaction(companyId, actorId, {
+    ...input, note: input.reason, type: 'QUALITY_CHANGE', referenceType: 'BLANKET_STOCK_ACTION',
+  }, entries, session);
 }
 
 function rollRejectionReason(serial, lot) {
@@ -2578,7 +2601,8 @@ export async function listStockCards(company) {
     const active = item?.status === 'active';
     const group = groups.get(id) || {
       id, name: itemName, categoryId, categoryName: item?.category?.[0]?.name || null,
-      isNc, unit, productGrade, ...specifications, onHand: 0, available: 0, reserved: 0,
+      familyCode: familyCode || null, isNc, unit, productGrade, ...specifications,
+      onHand: 0, available: 0, reserved: 0,
       active, skus: new Set(), packing: new Map(),
     };
     if ((active && !group.active) || (active === group.active && itemName.localeCompare(group.name) < 0)) {
@@ -2822,7 +2846,7 @@ export async function inventorySerialDetails(companyId, serialNo) {
   });
 }
 
-function serialTrace(serial, { item, campaign, lot, company }) {
+export function serialTrace(serial, { item, campaign, lot, company }) {
   const snapshot = serial.traceSnapshot || {};
   return {
     valid: true,

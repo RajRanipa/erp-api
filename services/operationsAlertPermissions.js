@@ -2,9 +2,10 @@ import { permissionImplies } from './accessControlService.js';
 
 export const OPERATIONS_ALERT_PERMISSION = 'notifications:operations';
 export const operationsAlertSourcePermission = Object.freeze({
-  gateway: 'inventory:receipt',
+  gateway: 'gateway:read',
   inventory: 'inventory:read',
   production: 'production:read',
+  blanket_quality: 'inventory:adjust',
 });
 
 const objectIdText = value => /^[a-f\d]{24}$/i.test(String(value || ''));
@@ -22,6 +23,7 @@ export function canReceiveOperationsAlerts(actor, source = null) {
   if (source === 'bom' || source === 'packing') return actor?.isOwner === true || actor?.role?.isOwner === true;
   if (source && !Object.hasOwn(operationsAlertSourcePermission, source)) return false;
   if (actor?.isOwner === true || actor?.role?.isOwner === true) return true;
+  if (source === 'blanket_quality' && !permissionImplies(actor?.permissions, 'inventory:read')) return false;
   if (!source && canReceiveBackendAlerts(actor)) return true;
   return permissionImplies(actor?.permissions, OPERATIONS_ALERT_PERMISSION)
     && (source ? permissionImplies(actor?.permissions, operationsAlertSourcePermission[source])

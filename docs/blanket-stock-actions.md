@@ -1,0 +1,11 @@
+# Mobile Blanket Stock Actions
+
+The mobile app can preview up to 30 serials per selection. The preview is not a reservation: every write rechecks current company, serial, lot, warehouse and dispatch state. The application submits only explicitly confirmed eligible serials. A batch rejects atomically if any serial became ineligible; no eligible subset is silently posted.
+
+- **Reprint label:** `inventory:read`. Records a print request, not proof of physical printing, and does not create an inventory transaction. Uses the serial's original label trace. Held, rejected, and no-longer-in-stock rolls are blocked in this workflow.
+- **Quality hold:** `inventory:read` with `inventory:quality-hold` or `inventory:adjust`. Requires a reason and an available, unreserved one-roll lot. The lot balance moves to HOLD and the serial is excluded from dispatch; a pending review and permission-scoped alert are created in the same transaction.
+- **Review:** `inventory:read` with `inventory:adjust`. An authorized reviewer records a reason and releases the held roll back to saleable stock or marks it rejected. The movement and reviewer are recorded. The queue only shows open reviews.
+- **Reject directly:** `inventory:read` with `inventory:adjust`. Requires a reason and an available, unreserved one-roll lot. Rejected stock stays in inventory in the REJECTED condition; this is not a scrap or quantity adjustment.
+- **Repack:** `inventory:repack`, using the existing approved packing transaction and physical pack reference. Pack eligible roll serials of one SKU and warehouse. Replacing a closed outer pack requires its lot number and all its remaining contents; mixed boxes and partial old boxes cannot be changed in one operation. If a roll shares a stock lot or box, an individual quality outcome is blocked until the stock is separated through inventory control. The action never silently applies the same result to its siblings.
+
+The new local collections are `blanketqualityholds` and `blanketstockactions`. Their unique indexes enforce one open review per serial and one audit record per user/operation reference, respectively. Keep MongoDB transaction support enabled. Deployment of the Android build alone does not enable the new backend endpoints on an older server.
