@@ -59,12 +59,22 @@ export function buildPackagingSku(family, specs = {}) {
   if (family === 'WOVEN_BAG' && (specs.width != null || specs.length != null)) {
     throw invalid('bag_width_in', 'Enter woven bag width and length in inches in the bag measurement fields.');
   }
-  const size = format.dimensions.map(field => {
-    const [whole, fraction = ''] = packagingDimensionValue(field, specs[field]).split('.');
-    const places = family === 'BOX' ? 3 : 2;
-    if (whole.length > places) throw invalid(field, `The whole-number part of each ${family === 'BOX' ? 'box' : 'bag'} size must fit in ${places} digits.`);
-    return whole.padStart(places, '0') + fraction;
-  }).join('');
+  const isBox = family === 'BOX';
+  const maxDigits = isBox ? 4 : 2;
+  const dimensions = format.dimensions.map(field => {
+    const value = packagingDimensionValue(field, specs[field]);
+    if (value.split('.')[0].length > maxDigits) {
+      throw invalid(field, `The whole-number part of each ${isBox ? 'box' : 'bag'} size must fit in ${maxDigits} digits.`);
+    }
+    return value;
+  });
+  // Delimit larger boxes so their new codes cannot collide with compact legacy codes.
+  const size = isBox && dimensions.some(value => Number(value) >= 1000)
+    ? dimensions.map(value => value.replace('.', 'P')).join('X')
+    : dimensions.map(value => {
+      const [whole, fraction = ''] = value.split('.');
+      return whole.padStart(isBox ? 3 : 2, '0') + fraction;
+    }).join('');
   let suffix = '';
   if (family === 'WOVEN_BAG') {
     const color = String(specs.print_color ?? '').trim().toUpperCase();

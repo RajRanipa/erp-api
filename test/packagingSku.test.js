@@ -27,6 +27,8 @@ test('generates each packaging SKU from width, length and the family-specific sp
     ['WOVEN_BAG', woven, 'PAWOBR3548R'],
     ['WOVEN_BAG', { ...woven, brand_type: 'plain', print_color: 'Blue' }, 'PAWOPL3548B'],
     ['BOX', box, 'PABOPL420420620'],
+    ['BOX', { brand_type: 'branded', width: 1050, length: 550, thickness: 185 }, 'PABOBR1050X550X185'],
+    ['BOX', { ...box, length: 1000, thickness: '9999.5' }, 'PABOPL420X1000X9999P5'],
     ['BOX', { ...box, width: '95.50', length: 8, thickness: 30.25 }, 'PABOPL095500803025'],
     ['PLASTIC_BAG', { ...plastic, grade: 'ld', bag_width_in: 8, bag_length_in: '33.50' }, 'PAPLLD08335'],
   ]) {
@@ -42,7 +44,7 @@ test('validates packaging code inputs and never silently drops conflicting manua
   for (const input of [null, '', 0, -1, 100, [33], '33.50000000000000004', 'NaN', '0x21']) {
     assert.throws(() => buildPackagingSku('PLASTIC_BAG', { ...plastic, bag_width_in: input }), invalid);
   }
-  assert.throws(() => buildPackagingSku('BOX', { ...box, length: 1000 }), invalid);
+  assert.throws(() => buildPackagingSku('BOX', { ...box, length: 10000 }), invalid);
   assert.throws(() => buildPackagingSku('PLASTIC_BAG', { ...plastic, grade: 'heavy duty' }), invalid);
   for (const print_color of ['', 'burnt orange']) {
     assert.throws(() => buildPackagingSku('WOVEN_BAG', { ...woven, brand_type: 'plain', print_color }), invalid);
