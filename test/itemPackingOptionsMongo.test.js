@@ -268,6 +268,7 @@ test('packing mappings, revision-pinned sales, scanned or bulk dispatch and sour
       assert.equal(await ItemPackingOption.countDocuments({companyId,itemId:productId}),catalogRows,'picker makes no catalog writes');
       const [baseChoice] = pick.packingOptions;
       const explicit = await createSalesOrder(actor,orderInput([line(productId,baseChoice,1)]));
+      assert.equal(explicit.fulfillmentStatusAtSubmission, 'NEEDS_PRODUCTION_PLANNING');
       const currentReceipt = await lot(productId,'BOM-BAG',blanketBaseReceiptKey(bomBag),'Plastic Bag',{sourceType:'PROD_GATEWAY',
         processStatus:'PACKED',packagingComponents:[{itemId:bomBag,quantity:1,uom:'nos'}]});
       const both = await save(productId,setup);
@@ -276,6 +277,7 @@ test('packing mappings, revision-pinned sales, scanned or bulk dispatch and sour
       assert.equal(pick.packingOptions[1].isDefault,undefined);
       await assert.rejects(createSalesOrder(actor,orderInput([first.lines[0],line(productId,baseChoice,1)])),{code:'DUPLICATE_SALES_ITEM'});
       const order = await createSalesOrder(actor,first);
+      assert.equal(order.fulfillmentStatusAtSubmission, 'AVAILABLE');
       assert.equal(String(order.lines[0].packingBomId),String(baseChoice._id));
       assert.equal(String(order.lines[0].packingItemId),String(bomBag));
       assert.equal(String(explicit.lines[0].packingBomId),String(baseChoice._id));

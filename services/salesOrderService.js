@@ -14,6 +14,7 @@ import { stockItemFilters } from './inventoryService.js';
 import { approvedPackingKey, blanketBaseReceiptKey, pinnedPackingId, resolvePackingOption,
   salesPackingLabel, salesPackingOptions } from './itemPackingOptionService.js';
 import { queueMobileAlert } from './mobilePushService.js';
+import { assessSalesFulfillment } from './salesFulfillmentService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_SALES_ORDER') => new AppError(message, { statusCode, code });
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -164,6 +165,7 @@ export async function createSalesOrder(actor, input) {
         if (duplicate) throw fail('A business partner with this name already exists. Search for the customer or ask the office to review it.', 409, 'CUSTOMER_ALREADY_EXISTS');
         [customer] = await Party.create([{ companyId, code, name, roles: ['CUSTOMER'], status: 'inactive', lifecycleStage: 'ONBOARDING', createdBy: userId, updatedBy: userId }], { session });
       }
+      const [fulfillment] = await assessSalesFulfillment(companyId, [{ lines }], session);
       const year = DateTime.now().setZone('Asia/Kolkata').year;
       const sequence = await DocumentSequence.findOneAndUpdate({ companyId, type: 'SALES_ORDER', year }, { $inc: { value: 1 } }, { new: true, upsert: true, session });
       const { _id, transportName, vehicleNo, notes, requestedDispatchDate } = data;
@@ -172,7 +174,10 @@ export async function createSalesOrder(actor, input) {
         customerId: customer._id, customerName: customer.name,
         requiresCustomerSetup: customer.lifecycleStage === 'ONBOARDING' || customer.code?.startsWith('BP-LEAD-'),
         createdBy: userId, transportName, vehicleNo, notes, requestedDispatchDate,
-        lines,
+        fulfillmentStatusAtSubmission: fulfillment.status,
+        lines: lines.map((line, index) => ({
+          ...line, fulfillmentStatusAtSubmission: fulfillment.lineStatuses[index],
+        })),
       }], { session });
       await queueMobileAlert('sales', order, session);
       return order;
@@ -197,11 +202,20 @@ async function decorate(actor, orders) {
   ]);
   const parties = new Map(customers.map(customer => [String(customer._id), customer]));
   const loads = new Map(dispatches.map(load => [String(load._id), load]));
+  const openOrders = orders.filter(order => order.lines.length && !order.cancelledAt
+    && loads.get(String(order.dispatchOrderId))?.status !== 'COMPLETED');
+  const assessments = await assessSalesFulfillment(actor.companyId, openOrders);
+  const fulfillmentById = new Map(openOrders.map((order, index) => [String(order._id), assessments[index]]));
   return orders.map(order => {
     const customer = parties.get(String(order.customerId));
     const dispatch = loads.get(String(order.dispatchOrderId));
+    const fulfillment = fulfillmentById.get(String(order._id));
     return { ...order, customerName: customer?.name || order.customerName, customerReady: customerReady(customer, order.requiresCustomerSetup),
       status: order.cancelledAt ? 'CANCELLED' : dispatch?.status === 'COMPLETED' ? 'DISPATCHED' : order.dispatchOrderId ? 'DISPATCH_ASSIGNED' : 'CONFIRMED',
+      ...(fulfillment && {
+        fulfillmentStatus: fulfillment.status,
+        lines: order.lines.map((line, index) => ({ ...line, fulfillmentStatus: fulfillment.lineStatuses[index] })),
+      }),
       dispatch: dispatch || null };
   });
 }

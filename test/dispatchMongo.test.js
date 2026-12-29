@@ -12,6 +12,7 @@ import ItemMaster from '../models/ItemMaster.js';
 import ItemClass from '../models/ItemClass.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
+import ProductionOrder from '../models/ProductionOrder.js';
 import InventoryBalance from '../models/InventoryBalance.js';
 import ProductionBlanketRoll from '../models/ProductionBlanketRoll.js';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
@@ -280,6 +281,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     assert.equal((await findSalesItems({ ...seller, companyId: String(id()) }, 'TEST-RO')).length, 0);
     await assert.rejects(createSalesOrder(seller, { ...saleInput, lines: [...saleInput.lines, ...saleInput.lines] }), { code: 'DUPLICATE_SALES_ITEM' });
     const sale = await createSalesOrder(seller, saleInput);
+    assert.equal(sale.fulfillmentStatusAtSubmission, 'AVAILABLE');
     const saleId = String(sale._id);
     assert.deepEqual((await getMobileOrderWork(owner)).sales, { unseen: 1, reviewed: 0 });
     assert.equal((await getMobileOrderWork(phoneOwner)).sales, null);
@@ -366,11 +368,31 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
       customerName: sale.customerName, createdBy: seller.userId, lines: sale.lines.map(line => line.toObject()),
     })));
     const first = await listSalesOrders(seller, false);
+    assert.ok(first.orders.every(order => order.status === 'DISPATCHED' || order.fulfillmentStatus === 'NEEDS_PRODUCTION_PLANNING'));
     const second = await listSalesOrders(seller, false, { cursor: first.nextCursor });
     assert.equal(first.orders.length, 40);
     assert.equal(second.orders.length, 1);
     assert.equal(second.nextCursor, null);
     assert.equal(new Set([...first.orders, ...second.orders].map(row => String(row._id))).size, pad.length + 1);
+
+    const futureSale = await createSalesOrder(seller, {
+      clientId: String(id()), customerId: String(sale.customerId),
+      lines: [{ itemId: String(futureItemId), quantity: 5 }],
+    });
+    const fulfillment = async () => (await getSalesOrder(seller, String(futureSale._id), false)).fulfillmentStatus;
+    assert.equal(futureSale.fulfillmentStatusAtSubmission, 'NEEDS_PRODUCTION_PLANNING');
+    assert.equal(futureSale.lines[0].fulfillmentStatusAtSubmission, 'NEEDS_PRODUCTION_PLANNING');
+    const queued = await ProductionOrder.collection.insertOne({
+      companyId, outputItemId: futureItemId, status: 'DRAFT', plannedQuantity: 4,
+    });
+    assert.equal(await fulfillment(), 'NEEDS_PRODUCTION_PLANNING');
+    await ProductionOrder.collection.updateOne({ _id: queued.insertedId }, { $set: { plannedQuantity: 5 } });
+    assert.equal(await fulfillment(), 'IN_PRODUCTION_QUEUE');
+    await postReceipt(companyId, officeId, {
+      itemId: futureItemId, warehouseId, quantity: 5, unitCost: 1, lotNo: 'FUTURE-BOARD', idempotencyKey: 'future-board',
+    });
+    assert.equal(await fulfillment(), 'AVAILABLE');
+    assert.equal((await SalesOrder.findById(futureSale._id)).fulfillmentStatusAtSubmission, 'NEEDS_PRODUCTION_PLANNING');
 
     const campaign = await Campaign.findOne({ companyId, status: 'RUNNING' });
     const bulkFamily = id();
