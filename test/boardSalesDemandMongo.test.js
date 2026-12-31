@@ -7,10 +7,11 @@ import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
+import OperationsAlert from '../models/OperationsAlert.js';
 import ProductionOrder from '../models/ProductionOrder.js';
 import SalesOrder from '../models/SalesOrder.js';
 import Warehouse from '../models/Warehouse.js';
-import { cancelSalesOrder } from '../services/salesOrderService.js';
+import { cancelSalesOrder, createSalesOrder } from '../services/salesOrderService.js';
 import { assessSalesFulfillment } from '../services/salesFulfillmentService.js';
 import { createProductionOrder, listBoardSalesDemand, planBoardSalesLine, releaseProductionOrder, updateBoardDraft } from '../services/manufacturingService.js';
 
@@ -106,6 +107,15 @@ test('Board sales demand is scoped, uses current uncovered quantity, and drafts 
     assert.equal(String(first.sourceSalesOrderId), String(mixed._id));
     assert.equal(first.sourceSalesOrderLineIndex, 1);
     assert.equal(first.sourceSalesPlanKey, undefined);
+    const draftAlerts = await OperationsAlert.find({
+      companyId, source: { $in: ['board_drawing_planned', 'board_drawing', 'board_release'] },
+    }).lean();
+    assert.deepEqual(draftAlerts.map(alert => [alert.source, alert.channel]).sort(), [
+      ['board_drawing_planned', 'email'], ['board_drawing_planned', 'push'],
+      ['board_release', 'email'], ['board_release', 'push'],
+    ]);
+    assert.ok(draftAlerts.filter(alert => alert.source === 'board_drawing_planned').every(
+      alert => alert.body.includes(first.orderNo) && alert.body.includes('4 boards') && alert.body.includes('Priority: Normal')));
     assert.equal(await InventoryTransaction.countDocuments({ companyId }), 0);
     assert.equal((await demand(mixed)).lines[0].canPlan, false);
     assert.equal((await demand(another)).lines[0].suggestedQuantity, 11);
@@ -160,6 +170,53 @@ test('Board sales demand is scoped, uses current uncovered quantity, and drafts 
     assert.equal(secondPage.orders.length, 1);
     assert.equal(secondPage.nextCursor, null);
     assert.ok(firstPage.orders.every(row => String(row._id) !== String(secondPage.orders[0]._id)));
+  } finally {
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+  }
+});
+
+test('saving a sales order alerts Board managers once, including when all Board stock is available', {
+  skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1',
+  timeout: 30000,
+}, async () => {
+  const objectId = () => new mongoose.Types.ObjectId();
+  const companyId = objectId();
+  const actor = { companyId, userId: objectId() };
+  await mongoose.connect(`mongodb://127.0.0.1:28149/orient_board_sales_alert_${companyId}?replicaSet=orient_dispatch_test`,
+    { serverSelectionTimeoutMS: 5000 });
+  try {
+    await Promise.all(Object.values(mongoose.models).map(model => model.init()));
+    const insert = async (model, row) => (await model.collection.insertOne({ companyId, ...row })).insertedId;
+    const item = async (family, sku) => {
+      const familyId = await insert(ItemFamily, { code: family });
+      return insert(ItemMaster, { familyId, name: sku, sku, attributeFingerprint: sku, baseUom: 'nos', status: 'active',
+        capabilities: { sellable: true, inventory: true } });
+    };
+    const board = await item('BOARD', 'BOARD-1');
+    const module = await item('MODULE', 'MODULE-1');
+    const warehouseId = await insert(Warehouse, { code: 'MAIN', status: 'active' });
+    const lotId = await insert(InventoryLot, { itemId: board, warehouseId, lotNo: 'IN-STOCK',
+      onHandQuantity: 3, status: 'OPEN', qualityStatus: 'AVAILABLE', processStatus: 'PACKED' });
+    await insert(InventoryBalance, { itemId: board, warehouseId, lotId, baseUom: 'nos',
+      onHand: 3, available: 3, qualityStatus: 'AVAILABLE', processStatus: 'PACKED' });
+    const line = (itemId, quantity) => ({ itemId: String(itemId), quantity });
+    const orderInput = (suffix, lines) => ({ clientId: String(objectId()), newCustomerName: `Private customer ${suffix}`, lines });
+    const ready = orderInput('A', [line(board, 3), line(module, 10)]);
+    const available = await createSalesOrder(actor, ready);
+    assert.equal(available.lines[0].fulfillmentStatusAtSubmission, 'AVAILABLE');
+    assert.equal(String((await createSalesOrder(actor, ready))._id), String(available._id));
+    const short = await createSalesOrder(actor, orderInput('B', [line(board, 2)]));
+    assert.equal(short.lines[0].fulfillmentStatusAtSubmission, 'NEEDS_PRODUCTION_PLANNING');
+    await createSalesOrder(actor, orderInput('C', [line(module, 1)]));
+    const alerts = await OperationsAlert.find({ companyId, source: 'board_orders' }).lean();
+    assert.equal(alerts.length, 4);
+    for (const [order, message] of [[available, '3 boards. Board stock is available.'],
+      [short, '2 boards. Check Board Orders for fulfillment and planning.']]) {
+      const matching = alerts.filter(alert => alert.body === `${order.number} · ${message}`);
+      assert.deepEqual(matching.map(alert => alert.channel).sort(), ['email', 'push']);
+      assert.ok(matching.every(alert => alert.title === 'New Board sales order'));
+    }
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

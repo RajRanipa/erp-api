@@ -17,10 +17,73 @@ import {
   deliverOneOperationsAlert, queueOperationsAlert, queuePendingGatewayBomAlerts, queuePendingGatewayPackingChoiceAlerts,
 } from '../services/operationsAlertService.js';
 import { sendOperationsPush } from '../services/mobilePushService.js';
+import { queueBoardWorkAlert } from '../services/boardNotifications.js';
 
 const id = () => new mongoose.Types.ObjectId();
 const mongo = database => `mongodb://127.0.0.1:28149/${database}?replicaSet=orient_dispatch_test`;
 const mongoOptions = { skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1', timeout: 30000 };
+
+test('Board alerts follow current company roles and publish stage-specific mobile routes', mongoOptions, async () => {
+  await mongoose.connect(mongo(`orient_test_board_alerts_${id()}`), { serverSelectionTimeoutMS: 5000 });
+  try {
+    const companyId = id();
+    const receive = 'board:notifications:receive';
+    const draw = [receive, 'board:drawing:read', 'board:drawing:update'];
+    const pack = [receive, 'board:packing:read', 'board:packing:update'];
+    const addRecipient = async (name, permissions, { company = companyId, platform = 'android',
+      phone = true, orderCard = true, emailUpdates = true } = {}) => {
+      const role = await Role.create({ companyId: company, key: name, name, permissions });
+      const { insertedId: userId } = await User.collection.insertOne({ companyId: company, status: 'active',
+        isVerified: true, email: `${name}@example.test`, preferences: { notifications: { emailUpdates } } });
+      const membership = await Membership.create({ companyId: company, userId, roleId: role._id });
+      const login = await RefreshToken.create({ companyId: company, userId, membershipId: membership._id,
+        token: name, expiresAt: new Date(Date.now() + 60_000) });
+      if (phone) await mongoose.model('MobilePushDevice').create({ _id: name, companyId: company, userId,
+        loginId: login._id, mobileEnabled: true, orderCard, platform });
+      return role;
+    };
+    await addRecipient('manager', [receive, 'board:notifications:manager', 'board:orders:read', 'board:plans:read'],
+      { orderCard: false, platform: 'ios' });
+    await addRecipient('planner', [receive, 'board:orders:read', 'board:plans:create']);
+    await addRecipient('drawer', draw, { emailUpdates: false });
+    await addRecipient('packer', pack);
+    const revoked = await addRecipient('revoked', draw);
+    await addRecipient('other-company-drawer', draw, { company: id() });
+    await addRecipient('draw-email-only', draw, { phone: false });
+
+    const push = [];
+    const email = [];
+    const simulate = async (stage, phones, emails, route = stage) => {
+      push.length = email.length = 0;
+      await queueBoardWorkAlert(companyId, stage, id(), 'REF-101', 12);
+      await deliverOneOperationsAlert({ channels: ['push'], sendPush: event =>
+        sendOperationsPush(event, async message => { push.push(message); }) });
+      await deliverOneOperationsAlert({ channels: ['email'], sendEmail: async message => { email.push(message); } });
+      assert.deepEqual(push.map(message => message.token).sort(), phones);
+      assert.deepEqual(email.map(message => message.to).sort(), emails.map(name => `${name}@example.test`));
+      for (const message of push) {
+        assert.deepEqual([message.data.kind, message.data.companyId, message.data.boardStage],
+          ['board-work', String(companyId), route]);
+        assert.match(message.apns.payload.aps.alert.body, /REF-101 · 12 boards/);
+        if (message.token === 'manager') assert.match(message.notification.body, /REF-101/);
+        else {
+          assert.equal(message.notification, undefined);
+          assert.equal(message.data.format, 'erp-order-card-v1');
+          assert.match(message.data.body, /REF-101/);
+        }
+      }
+    };
+    await simulate('orders', ['manager'], ['manager']);
+    await Role.updateOne({ _id: revoked._id }, { $set: { permissions: [receive, 'board:drawing:read'] } });
+    await simulate('drawing_planned', ['drawer'], ['draw-email-only'], 'drawing');
+    await simulate('drawing', ['drawer'], ['draw-email-only']);
+    await simulate('packing', ['packer'], ['packer']);
+    await simulate('packed', ['manager'], ['manager']);
+  } finally {
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+  }
+});
 
 test('operations alerts deduplicate across runs and isolate email and push delivery', mongoOptions, async () => {
   await mongoose.connect(mongo(`orient_test_notifications_${id()}`), { serverSelectionTimeoutMS: 5000 });

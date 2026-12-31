@@ -656,6 +656,8 @@ export async function planBoardSalesLine(companyId, salesOrderId, actorId, input
           sourceSalesOrderNumber: order.number, sourceSalesPlanKey: idempotencyKey },
       });
       await queueBoardWorkAlert(companyId, 'release', planned._id, planned.orderNo, planned.plannedQuantity, session);
+      await queueBoardWorkAlert(companyId, 'drawing_planned', planned._id, planned.orderNo, planned.plannedQuantity, session,
+        `Priority: ${{ 1: 'First', 2: 'Normal', 3: 'Later' }[priority]}. Check the drawing queue for release status.`);
       return { orderId: planned._id, duplicate: false };
     });
   } catch (error) {

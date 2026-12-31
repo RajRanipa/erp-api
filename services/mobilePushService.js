@@ -217,6 +217,10 @@ async function sendToDevices({ kind, companyId, userId, recipientIds, createdAt,
     ? 'Notification test only. No inventory or production records were changed.'
     : 'Notification test only. No order was created.') : alert.body;
   const android = { priority: 'HIGH', ttl: `${ttl}s` };
+  const boardStage = boardAlertSources.includes(source)
+    ? (source === 'board_drawing_planned' ? 'drawing' : source.slice('board_'.length))
+    : null;
+  const boardData = boardStage ? { kind: 'board-work', boardStage, companyId: String(companyId) } : null;
   for (const device of devices) {
     const login = active.get(String(device.loginId));
     if (!login || String(login.userId) !== String(device.userId)) {
@@ -230,16 +234,17 @@ async function sendToDevices({ kind, companyId, userId, recipientIds, createdAt,
     if (fingerprint && delivered.has(fingerprint)) continue;
     try {
       const message = kind === 'productionReports' && event ? productionReportPushPayload(event, device, ttl) : device.orderCard === true ? {
-        token: device._id, android, data: { format: 'erp-order-card-v1', kind, title, body, tag },
+        token: device._id, android, data: { format: 'erp-order-card-v1', kind, title, body, tag, ...boardData },
       } : {
         token: device._id, notification: { title, body },
+        ...(boardData ? { data: boardData } : {}),
         android: { ...android, notification: {
           channel_id: 'erp_order_alerts', tag, icon: alert.icon || 'ic_erp_notification', visibility: 'PRIVATE',
         } },
       };
       // FCM applies this override only on Apple devices, including registrations
       // that predate the platform field. Android draws its card from message.data.
-      if (kind === 'operations') message.apns = appleAlert(ttl, 'erp-operations', title, body);
+      if (kind === 'operations') message.apns = appleAlert(ttl, boardStage ? 'erp-board-work' : 'erp-operations', title, body);
       await send(message);
       if (fingerprint) await OperationsAlert.updateOne({ _id: event._id, attempts: event.attempts }, {
         $addToSet: { pushedDevices: fingerprint },

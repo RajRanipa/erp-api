@@ -183,10 +183,17 @@ export async function createSalesOrder(actor, input) {
         })),
       }], { session });
       await queueMobileAlert('sales', order, session);
-      const boardQuantity = lines.reduce((total, line, index) => total
-        + (byId.get(line.itemId)?.familyId?.code === 'BOARD' && fulfillment.lineStatuses[index] !== 'AVAILABLE'
-          ? line.quantity : 0), 0);
-      if (boardQuantity) await queueBoardWorkAlert(companyId, 'orders', order._id, order.number, boardQuantity, session);
+      let boardQuantity = 0;
+      let boardNeedsWork = false;
+      for (const [index, line] of lines.entries()) {
+        if (byId.get(line.itemId)?.familyId?.code !== 'BOARD') continue;
+        boardQuantity += line.quantity;
+        boardNeedsWork ||= fulfillment.lineStatuses[index] !== 'AVAILABLE';
+      }
+      if (boardQuantity) {
+        await queueBoardWorkAlert(companyId, 'orders', order._id, order.number, boardQuantity, session,
+          boardNeedsWork ? 'Check Board Orders for fulfillment and planning.' : 'Board stock is available.');
+      }
       return order;
     });
   } catch (error) {

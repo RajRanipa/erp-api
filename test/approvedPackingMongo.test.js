@@ -257,7 +257,8 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     await assert.rejects(voidBoardMix(companyId, null, mixed._id, { reason: 'Already reversed' }),
       { code: 'BOARD_MIX_NOT_OPEN' });
     assert.deepEqual((await OperationsAlert.distinct('source', { companyId })).sort(),
-      ['board_drawing', 'board_drying', 'board_edging', 'board_mixing', 'board_packed', 'board_packing', 'board_rejects', 'board_release']);
+      ['board_drawing', 'board_drawing_planned', 'board_drying', 'board_edging', 'board_mixing', 'board_packed', 'board_packing',
+        'board_rejects', 'board_release']);
     const completionTxs = await InventoryTransaction.find({ companyId, referenceType: 'BOARD_PACKING' }).lean();
     assert.equal(completionTxs.length, 2);
     assert.deepEqual(completionTxs[0].entries.map(row => [String(row.itemId), row.direction]), [

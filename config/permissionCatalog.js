@@ -116,7 +116,8 @@ export const PERMISSION_CATALOG = [
   define('board:packing:update', 'Pack Boards and post finished stock'),
   define('board:quality:update', 'Record Board rejects', 'Use with View the Board edging and sizing queue or View the Board packing queue.'),
   define('board:reports:read', 'View the Board daily work report'),
-  define('board:notifications:receive', 'Receive Board work notifications', 'Sends alerts for stages this role can perform, with email and mobile preferences respected.'),
+  define('board:notifications:receive', 'Receive Board work notifications', 'Receive alerts for this role’s Board responsibilities. Email and mobile preferences apply.'),
+  define('board:notifications:manager', 'Receive Board manager alerts', 'Use with Receive Board work notifications. View Board sales orders enables new-order alerts. View Board production plans enables packing and reject updates.'),
   define('electricity:read', 'View electricity readings'),
   define('electricity:create', 'Record electricity readings'),
 

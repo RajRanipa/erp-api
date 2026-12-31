@@ -9,15 +9,16 @@ export const operationsAlertSourcePermission = Object.freeze({
 });
 
 const boardAlertRoles = Object.freeze({
-  board_orders: ['board:orders:read', 'board:plans:create'],
+  board_orders: ['board:notifications:manager', 'board:orders:read'],
   board_release: ['board:plans:release'],
   board_mixing: ['board:mixing:read', 'board:mixing:create'],
+  board_drawing_planned: ['board:drawing:read', 'board:drawing:update'],
   board_drawing: ['board:drawing:read', 'board:drawing:update'],
   board_drying: ['board:drying:read', 'board:drying:update'],
   board_edging: ['board:edging:read', 'board:edging:update'],
   board_packing: ['board:packing:read', 'board:packing:update'],
-  board_packed: ['board:plans:read'],
-  board_rejects: ['board:plans:read'],
+  board_packed: ['board:notifications:manager', 'board:plans:read'],
+  board_rejects: ['board:notifications:manager', 'board:plans:read'],
 });
 export const boardAlertSources = Object.freeze(Object.keys(boardAlertRoles));
 const mayReceiveBoardAlert = (actor, source) =>
