@@ -688,10 +688,13 @@ function issueLotFilter(companyId, item, input) {
   return filter;
 }
 
-const issueLotFields = 'onHandQuantity onHandCatchQuantity remainingValue bin qualityStatus processStatus lotNo unitCost';
+const issueLotFields = 'onHandQuantity reservedQuantity onHandCatchQuantity remainingValue bin qualityStatus processStatus lotNo unitCost';
 const liveRollStates = ['AVAILABLE', 'RESERVED'];
 
 async function debitIssueLot(companyId, item, input, lot, quantity, catchQuantity, session, exactWeight = false) {
+  if (roundQuantity(lot.onHandQuantity - (lot.reservedQuantity || 0)) < quantity) {
+    throw fail('This quantity is reserved for a sales order.', 409, 'STOCK_RESERVED');
+  }
   const physicalValue = roundMoney(lot.remainingValue * (quantity / lot.onHandQuantity));
   const closesLot = lot.onHandQuantity - quantity <= EPSILON;
   const updated = await InventoryLot.updateOne(
@@ -777,7 +780,9 @@ async function allocateIssueLots(companyId, item, input, quantity, session, prot
       if (liveSerials.length) heldSerializedStock = true;
       const untracked = untrackedRollStock(lot, liveSerials);
       if (!untracked.valid || untracked.quantity <= EPSILON) continue;
-      const allocated = roundQuantity(Math.min(untracked.quantity, remaining));
+      const free = roundQuantity(lot.onHandQuantity - (lot.reservedQuantity || 0));
+      if (free <= EPSILON) continue;
+      const allocated = roundQuantity(Math.min(untracked.quantity, remaining, free));
       const catchQuantity = untracked.catchQuantity === null
         ? null
         : roundQuantity(untracked.catchQuantity * (allocated / untracked.quantity));
@@ -1710,8 +1715,7 @@ export async function postTransfer(companyId, actorId, input = {}) {
   });
 }
 
-export async function postConversion(companyId, actorId, input = {}, { chopping = false } = {}) {
-  const result = await idempotentPost(companyId, input.idempotencyKey, async session => {
+async function createConversion(companyId, actorId, input, session, { chopping = false } = {}) {
     if (!Array.isArray(input.inputs) || !input.inputs.length) {
       throw fail('Conversion requires at least one input', 400, 'CONVERSION_INPUT_REQUIRED');
     }
@@ -1790,7 +1794,17 @@ export async function postConversion(companyId, actorId, input = {}, { chopping 
       type: 'CONVERSION',
       processMetrics,
     }, entries, session);
-  });
+}
+
+export async function postConversionInSession(companyId, actorId, input, session) {
+  const existing = await findExisting(companyId, input.idempotencyKey, session);
+  if (existing) return { transaction: existing, duplicate: true };
+  return { transaction: await createConversion(companyId, actorId, input, session), duplicate: false };
+}
+
+export async function postConversion(companyId, actorId, input = {}, options = {}) {
+  const result = await idempotentPost(companyId, input.idempotencyKey,
+    session => createConversion(companyId, actorId, input, session, options));
   const serialIds = (result.transaction?.entries || [])
     .flatMap(entry => entry.serialIds || []);
   result.serials = serialIds.length

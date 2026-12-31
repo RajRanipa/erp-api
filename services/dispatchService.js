@@ -17,6 +17,7 @@ import { plannedDispatchPacks, postIssueInSession, runTransaction } from './inve
 import { dispatchPackingFilter, hasPinnedPacking, isSingleBasePacking,
   matchesBomPackingLot, pinnedPackingId } from './itemPackingOptionService.js';
 import { mobilePushConfigured, queueMobileAlert } from './mobilePushService.js';
+import { releaseSalesReservations } from './salesStockReservationService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_DISPATCH') =>
   new AppError(message, { statusCode, code });
@@ -216,6 +217,10 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
     const lots = transactions.flatMap(row => row.entries.flatMap(entry => entry.allocations.map(allocation => allocation.lotId)));
     packing = InventoryLot.find({ companyId, warehouseId, _id: { $in: lots } }).select('itemId packingLabel').lean();
   } else if (order.status === 'ASSIGNED') {
+    const sale = order.salesOrderId && await SalesOrder.findOne({
+      companyId, _id: order.salesOrderId, dispatchOrderId: order._id,
+    }).select('lines.reservations').lean();
+    const heldLots = (sale?.lines || []).flatMap(line => (line.reservations || []).map(row => row.lotId));
     packing = InventoryLot.aggregate([
       { $match: { companyId, warehouseId, status: 'OPEN', qualityStatus: 'AVAILABLE',
         processStatus: { $in: ['AVAILABLE', 'PACKED'] }, onHandQuantity: { $gt: 0 },
@@ -223,7 +228,7 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
       } },
       { $lookup: { from: InventoryBalance.collection.name, localField: '_id', foreignField: 'lotId', as: 'availableBalance',
         pipeline: [{ $match: { companyId, qualityStatus: 'AVAILABLE', available: { $gt: 0 } } }, { $limit: 1 }, { $project: { _id: 1 } }] } },
-      { $match: { 'availableBalance.0': { $exists: true } } },
+      { $match: { $or: [{ 'availableBalance.0': { $exists: true } }, { _id: { $in: heldLots } }] } },
       { $group: { _id: { itemId: '$itemId', packingLabel: '$packingLabel' } } },
       { $replaceWith: '$_id' },
     ]);
@@ -418,17 +423,23 @@ export async function completeDispatch(actor, id, { confirmUnserialized = false 
       }
       await reserveDispatchSerials(order, order.scans.map(scan => scan.serialId), session);
       const transactions = [];
+      const sale = order.salesOrderId && await SalesOrder.findOne({
+        _id: order.salesOrderId, companyId: actor.companyId, dispatchOrderId: order._id,
+      }).session(session);
+      if (sale) await releaseSalesReservations(actor.companyId, sale.lines, session);
       for (const line of order.lines) {
+        const needsPinnedPacking = hasPinnedPacking(line);
+        const serialIds = needsScan(line) ? order.scans.filter(scan => dispatchLineKey(scan) === dispatchLineKey(line)).map(scan => scan.serialId) : null;
         const result = await postIssueInSession(actor.companyId, actor.userId, {
           itemId: line.itemId, warehouseId: order.warehouseId, quantity: line.quantity,
           ...(line.lotNo ? { lotNo: line.lotNo } : {}),
           ...(!hasPinnedPacking(line) && line.packingKey ? { packingKey: line.packingKey } : {}),
           referenceType: 'DISPATCH_ORDER', referenceId: String(order._id),
           idempotencyKey: `dispatch:${order._id}:${line.itemId}` + (hasPinnedPacking(line) ? ':' + pinnedPackingId(line) : ''),
-        }, session, hasPinnedPacking(line) ? {
-          packingFilter: dispatchPackingFilter(line),
-          wholePacks: !isSingleBasePacking(line),
-          serialIds: needsScan(line) ? order.scans.filter(scan => dispatchLineKey(scan) === dispatchLineKey(line)).map(scan => scan.serialId) : null,
+        }, session, needsPinnedPacking || (sale && serialIds) ? {
+          packingFilter: needsPinnedPacking ? dispatchPackingFilter(line) : undefined,
+          wholePacks: needsPinnedPacking && !isSingleBasePacking(line),
+          serialIds,
         } : undefined);
         transactions.push(result.transaction._id);
       }
@@ -438,6 +449,7 @@ export async function completeDispatch(actor, id, { confirmUnserialized = false 
       order.completedAt = new Date();
       await DispatchSerialClaim.updateMany(reservationsOf(order), { $set: { state: 'DISPATCHED' } }, { session });
       await order.save({ session });
+      if (sale) await sale.save({ session });
       return order;
     });
   } catch (error) {

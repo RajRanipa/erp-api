@@ -2,8 +2,14 @@ import mongoose from 'mongoose';
 
 const { Schema } = mongoose;
 const ref = (model, required = true) => ({ type: Schema.Types.ObjectId, ref: model, required });
-const fulfillmentStatuses = ['AVAILABLE', 'IN_PRODUCTION_QUEUE', 'NEEDS_PRODUCTION_PLANNING'];
+const fulfillmentStatuses = ['AVAILABLE', 'NEEDS_PACKING', 'IN_PRODUCTION', 'IN_PRODUCTION_QUEUE', 'NEEDS_PRODUCTION_PLANNING'];
 const fulfillmentStatus = { type: String, enum: fulfillmentStatuses };
+const reservation = new Schema({
+  balanceId: ref('InventoryBalance'),
+  lotId: ref('InventoryLot'),
+  warehouseId: ref('Warehouse'),
+  quantity: { type: Number, required: true, min: 0.000001 },
+}, { _id: false });
 const line = new Schema({
   itemId: ref('ItemMaster'), name: String, sku: String, baseUom: String,
   attributes: [Schema.Types.Mixed],
@@ -19,6 +25,7 @@ const line = new Schema({
   unitsPerPack: Number,
   packingLabel: String,
   fulfillmentStatusAtSubmission: fulfillmentStatus,
+  reservations: { type: [reservation], default: undefined },
 }, { _id: false });
 
 const order = new Schema({

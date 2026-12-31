@@ -118,7 +118,10 @@ test('Board sales demand is scoped, uses current uncovered quantity, and drafts 
     await ProductionOrder.updateOne({ _id: first._id }, { $set: { status: 'COMPLETED', rejectedQuantity: 4 } });
     assert.equal((await demand(mixed)).lines[0].canPlan, true);
     assert.equal((await plan(firstInput)).duplicate, true);
-    const { order: followup } = await plan({ ...firstInput, idempotencyKey: 'followup', plannedQuantity: 5 });
+    const { order: followup } = await plan({ ...firstInput, recipeId: undefined, priority: 1,
+      idempotencyKey: 'followup', plannedQuantity: 5 });
+    assert.equal(followup.recipeId, undefined);
+    assert.equal(followup.priority, 1);
     assert.notEqual(String(followup._id), String(first._id));
     assert.equal(String((await demand(mixed)).lines[0].productionOrder._id), String(followup._id));
     const assessments = await assessSalesFulfillment(companyId, [

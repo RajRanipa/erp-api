@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import InventoryBalance from '../models/InventoryBalance.js';
 import InventoryLot from '../models/InventoryLot.js';
 import ProductionOrder, { activeProductionOrderStatuses } from '../models/ProductionOrder.js';
+import Warehouse from '../models/Warehouse.js';
 import {
   approvedPackingKey, hasPinnedPacking, isSingleBasePacking, matchesBomPackingLot,
 } from './itemPackingOptionService.js';
@@ -21,8 +22,9 @@ function matchesPacking(line, lot) {
 }
 
 async function availableLots(companyId, itemIds, session) {
+  const warehouseIds = await Warehouse.distinct('_id', { companyId, status: 'active' }).session(session || null);
   return InventoryBalance.aggregate([
-    { $match: { companyId, itemId: { $in: itemIds }, qualityStatus: 'AVAILABLE',
+    { $match: { companyId, warehouseId: { $in: warehouseIds }, itemId: { $in: itemIds }, qualityStatus: 'AVAILABLE',
       processStatus: { $in: readyProcesses }, available: { $gt: 0 } } },
     { $group: { _id: '$lotId', available: { $sum: '$available' } } },
     { $lookup: { from: InventoryLot.collection.name, localField: '_id', foreignField: '_id', as: 'lot',
@@ -59,7 +61,7 @@ export async function assessSalesFulfillment(companyId, orders, session, { board
           qualityStatus: { $ne: 'REJECTED' }, processStatus: { $in: ['DRAWN', 'DRYING', 'DRIED_AWAITING_QC', 'EDGED'] } } },
         { $project: { onHandQuantity: 1 } },
       ] } },
-    { $group: { _id: { itemId: '$outputItemId', salesId: '$sourceSalesOrderId', lineIndex: '$sourceSalesOrderLineIndex' },
+    { $group: { _id: { itemId: '$outputItemId', salesId: '$sourceSalesOrderId', lineIndex: '$sourceSalesOrderLineIndex', status: '$status' },
       quantity: { $sum: { $add: [
       { $max: [0, { $subtract: ['$plannedQuantity', { $ifNull: ['$actualOutputQuantity', 0] }] }] },
       { $sum: '$workInProcess.onHandQuantity' },
@@ -74,12 +76,18 @@ export async function assessSalesFulfillment(companyId, orders, session, { board
   }
   const plannedByItem = new Map();
   const plannedByLine = new Map();
+  const runningItems = new Set();
+  const runningLines = new Set();
   for (const { _id, quantity } of production) {
+    const active = quantity > 0 && _id.status === 'IN_PROGRESS';
     if (_id.salesId) {
-      plannedByLine.set(`${_id.salesId}:${_id.lineIndex}`, quantity);
+      const key = `${_id.salesId}:${_id.lineIndex}`;
+      plannedByLine.set(key, (plannedByLine.get(key) || 0) + quantity);
+      if (active) runningLines.add(key);
     } else {
       const key = String(_id.itemId);
       plannedByItem.set(key, (plannedByItem.get(key) || 0) + quantity);
+      if (active) runningItems.add(key);
     }
   }
 
@@ -94,9 +102,13 @@ export async function assessSalesFulfillment(companyId, orders, session, { board
     for (const index of indexes) {
       const line = order.lines[index];
       const itemId = String(line.itemId);
-      let shortage = line.quantity;
+      let shortage = Math.max(0, roundQuantity(line.quantity
+        - (line.reservations || []).reduce((total, row) => total + row.quantity, 0)));
       for (const lot of lotsByItem.get(itemId) || []) {
+        if (!shortage) break;
         if (!matchesPacking(line, lot)) continue;
+        if (hasPinnedPacking(line) && !isSingleBasePacking(line)
+          && (lot.available !== lot.onHandQuantity || lot.available > shortage)) continue;
         const key = String(lot._id);
         const used = usedStock.get(key) || 0;
         const taken = Math.min(shortage, roundQuantity(lot.available - used));
@@ -109,16 +121,37 @@ export async function assessSalesFulfillment(companyId, orders, session, { board
         lineQuantitiesToPlan[index] = 0;
         continue;
       }
-      const linked = roundQuantity(plannedByLine.get(`${order._id}:${index}`) || 0);
-      const uncovered = Math.max(0, roundQuantity(shortage - linked));
+      let packing = 0;
+      if (hasPinnedPacking(line)) {
+        for (const lot of lotsByItem.get(itemId) || []) {
+          if (matchesPacking(line, lot)) continue;
+          const key = String(lot._id);
+          const used = usedStock.get(key) || 0;
+          const taken = Math.min(roundQuantity(shortage - packing), roundQuantity(lot.available - used));
+          usedStock.set(key, used + taken);
+          packing = roundQuantity(packing + taken);
+          if (packing >= shortage) break;
+        }
+      }
+      const productionShortage = roundQuantity(shortage - packing);
+      if (!productionShortage) {
+        lineStatuses[index] = 'NEEDS_PACKING';
+        lineQuantitiesToPlan[index] = 0;
+        continue;
+      }
+      const lineKey = `${order._id}:${index}`;
+      const linked = roundQuantity(plannedByLine.get(lineKey) || 0);
+      const uncovered = Math.max(0, roundQuantity(productionShortage - linked));
       const used = usedProduction.get(itemId) || 0;
       const remaining = roundQuantity((plannedByItem.get(itemId) || 0) - used);
       usedProduction.set(itemId, used + Math.min(uncovered, remaining));
       lineQuantitiesToPlan[index] = Math.max(0, roundQuantity(uncovered - remaining));
-      lineStatuses[index] = remaining >= uncovered ? 'IN_PRODUCTION_QUEUE' : 'NEEDS_PRODUCTION_PLANNING';
+      lineStatuses[index] = remaining < uncovered ? 'NEEDS_PRODUCTION_PLANNING'
+        : runningLines.has(lineKey) || (uncovered > 0 && runningItems.has(itemId)) ? 'IN_PRODUCTION'
+          : 'IN_PRODUCTION_QUEUE';
     }
-    const status = lineStatuses.includes('NEEDS_PRODUCTION_PLANNING') ? 'NEEDS_PRODUCTION_PLANNING'
-      : lineStatuses.includes('IN_PRODUCTION_QUEUE') ? 'IN_PRODUCTION_QUEUE' : 'AVAILABLE';
+    const status = ['NEEDS_PRODUCTION_PLANNING', 'IN_PRODUCTION', 'IN_PRODUCTION_QUEUE', 'NEEDS_PACKING', 'AVAILABLE']
+      .find(value => lineStatuses.includes(value));
     return { status, lineStatuses, ...(boardDemand && { lineQuantitiesToPlan }) };
   });
 }

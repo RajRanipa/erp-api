@@ -9,6 +9,7 @@ import {
   createManufacturingRecipe,
   deleteManufacturingRecipe,
   getBoardSalesDemand,
+  getBoardWorkDay,
   getBomItemOptions,
   getManufacturingBoms,
   getOrderBomOptions,
@@ -21,8 +22,10 @@ import {
   getMixingReport,
   getMixingWarehouses,
   getPendingMixingBatches,
+  getSalesProductionWork,
   packBoard,
   postMixingBatch,
+  postBoardMix,
   postFurnaceFeed,
   recordBoardInspection,
   releaseManufacturingOrder,
@@ -53,6 +56,9 @@ router.get('/orders', roleAuth('production:read'), getManufacturingOrders);
 router.post('/orders', roleAuth('production:create'), createManufacturingOrder);
 router.get('/orders/bom-options', roleAuth('production:create'), getOrderBomOptions);
 router.get('/orders/board-sales-demand', roleAuth('production:read'), getBoardSalesDemand);
+router.get('/orders/sales-work', roleAuth('production:read'), getSalesProductionWork);
+router.get('/board-work/day', roleAuth('production:read'), getBoardWorkDay);
+router.post('/board-work/mixes', roleAuth('production:read', 'production:create'), postBoardMix);
 router.post('/orders/board-sales-demand/:salesOrderId/plan', roleAuth('production:read', 'production:create'), createBoardSalesPlan);
 router.get('/orders/:id', roleAuth('production:read'), getManufacturingOrder);
 router.post('/orders/:id/release', roleAuth('production:update'), releaseManufacturingOrder);

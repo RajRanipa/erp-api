@@ -14,6 +14,7 @@ import {
   listOrderBomOptions,
   listProductionOrders,
   listRecipes,
+  listSalesProductionWork,
   packBoardLot,
   planBoardSalesLine,
   processChopping,
@@ -23,6 +24,7 @@ import {
 import { sendCreated, sendSuccess } from '../utils/apiResponse.js';
 import { listItemMasters } from '../services/itemMasterService.js';
 import { AppError, handleError } from '../utils/errorHandler.js';
+import { boardWorkDay, recordBoardMix } from '../services/boardWorkService.js';
 import { findMixingMaterialItems, listMixingWarehouses } from '../services/campaignOperationsService.js';
 import {
   createMixingBatch, getMixingBatchReport, listMixingBatches, listPendingMixingBatches, recordFurnaceFeed,
@@ -136,6 +138,16 @@ export const getManufacturingOrders = execute(async (req, res) =>
 export const getBoardSalesDemand = execute(async (req, res) =>
   sendSuccess(res, { data: await listBoardSalesDemand(companyIdFromRequest(req), req.query) }));
 
+export const getSalesProductionWork = execute(async (req, res) =>
+  sendSuccess(res, { data: await listSalesProductionWork(companyIdFromRequest(req), req.query) }));
+
+export const getBoardWorkDay = execute(async (req, res) =>
+  sendSuccess(res, { data: await boardWorkDay(companyIdFromRequest(req), req.query.date) }));
+
+export const postBoardMix = execute(async (req, res) =>
+  sendCreated(res, { data: await recordBoardMix(companyIdFromRequest(req), actorIdFromRequest(req), requestInput(req)),
+    message: 'Board mix recorded and ingredients issued' }));
+
 export const createBoardSalesPlan = execute(async (req, res) => {
   const { order, duplicate } = await planBoardSalesLine(
     companyIdFromRequest(req), req.params.salesOrderId, actorIdFromRequest(req), requestInput(req),
@@ -159,7 +171,7 @@ export const releaseManufacturingOrder = execute(async (req, res) =>
       actorIdFromRequest(req),
       requestInput(req),
     ),
-    message: 'Production Order released and raw materials consumed',
+    message: 'Production order released',
   }));
 
 export const createBoardDraw = execute(async (req, res) =>

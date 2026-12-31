@@ -21,6 +21,7 @@ import {
   packBoardLot, planBoardSalesLine, releaseProductionOrder, updateRecipe,
 } from '../services/manufacturingService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
+import { boardWorkDay, recordBoardMix } from '../services/boardWorkService.js';
 
 const packingBatchRoute = () => inventoryRoutes.stack.find(({ route }) =>
   route?.methods.post && route.path === '/packings/batch')?.route;
@@ -186,6 +187,10 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'TRANSFER' }), 1);
 
     await receive(raw, 'BOARD-RAW', 10);
+    const mix = { warehouseId, idempotencyKey: 'test-board-mix', materials: [{ itemId: raw, quantity: 2 }] };
+    const mixed = await recordBoardMix(companyId, null, mix);
+    assert.equal(String((await recordBoardMix(companyId, null, mix))._id), String(mixed._id));
+    assert.deepEqual(mixed.entries.map(entry => [entry.direction, entry.quantity]), [['OUT', 2]]);
     // A historic manually-created order still progresses through later stages.
     const boardRecipe = await ManufacturingRecipe.findById(boardBomId).lean();
     const order = await ProductionOrder.create({ companyId, orderNo: 'MO-HISTORY', outputItemId: board,
@@ -197,24 +202,41 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     await releaseProductionOrder(companyId, order._id, null);
     const drawn = await drawBoard(companyId, order._id, null, { quantity: 5, lotNo: 'DRAW-BOARD' });
     const drawnId = drawn.outputLotIds[0]._id;
-    for (const toProcessStatus of ['DRYING', 'DRIED_AWAITING_QC']) {
-      await advanceBoardLot(companyId, order._id, null, { lotId: drawnId, toProcessStatus });
-    }
-    const inspected = await inspectBoardLot(companyId, order._id, null, { lotId: drawnId, acceptedQuantity: 5 });
-    const acceptedId = inspected.outputLotIds[0]._id;
-    await advanceBoardLot(companyId, order._id, null, { lotId: acceptedId, toProcessStatus: 'EDGED' });
-    await receive(bag, 'BOARD-BAG-STOCK', 5);
-    await receive(box, 'BOARD-BOX-STOCK', 1);
+    await assert.rejects(inspectBoardLot(companyId, order._id, null, { lotId: drawnId, rejectedQuantity: 1 }),
+      { code: 'INVALID_BOARD_STEP' });
+    const drying = await advanceBoardLot(companyId, order._id, null, { lotId: drawnId, toProcessStatus: 'DRYING' });
+    const dryingId = drying.outputLotIds[0]._id;
+    const partialDry = await advanceBoardLot(companyId, order._id, null,
+      { lotId: dryingId, toProcessStatus: 'DRIED_AWAITING_QC', quantity: 2, idempotencyKey: 'partial-dry' });
+    assert.deepEqual(partialDry.outputLotIds.map(lot => [lot.processStatus, lot.onHandQuantity]),
+      [['DRYING', 3], ['DRIED_AWAITING_QC', 2]]);
+    const partialEdge = await advanceBoardLot(companyId, order._id, null,
+      { lotId: partialDry.outputLotIds[1]._id, toProcessStatus: 'EDGED' });
+    const partialReject = await inspectBoardLot(companyId, order._id, null,
+      { lotId: partialEdge.outputLotIds[1]._id, rejectedQuantity: 1 });
+    assert.equal(partialReject.rejectedQuantity, 1);
+    await receive(bag, 'BOARD-BAG-STOCK', 10);
+    await receive(box, 'BOARD-BOX-STOCK', 2);
+    const firstPack = await packBoardLot(companyId, order._id, null, { lotId: partialEdge.outputLotIds[1]._id });
+    assert.equal(firstPack.packedQuantity, 1);
+    assert.equal(firstPack.status, 'IN_PROGRESS');
+    const dried = await advanceBoardLot(companyId, order._id, null, { lotId: dryingId, toProcessStatus: 'DRIED_AWAITING_QC' });
+    const edged = await advanceBoardLot(companyId, order._id, null, {
+      lotId: dried.outputLotIds.find(lot => lot.processStatus === 'DRIED_AWAITING_QC')._id, toProcessStatus: 'EDGED',
+    });
+    const acceptedId = edged.outputLotIds.find(lot => lot.processStatus === 'EDGED')._id;
     const completed = await packBoardLot(companyId, order._id, null, { lotId: acceptedId });
     const repeated = await packBoardLot(companyId, order._id, null, { lotId: acceptedId });
     assert.equal(completed.status, 'COMPLETED');
     assert.deepEqual(repeated.outputLotIds.map(row => String(row._id)), completed.outputLotIds.map(row => String(row._id)));
-    assert.equal(completed.outputLotIds.length, 1);
-    const packedBoard = await InventoryLot.findById(completed.outputLotIds[0]._id).lean();
-    assert.equal(packedBoard.processStatus, 'PACKED');
-    assert.equal(packedBoard.onHandQuantity, 5);
+    assert.equal(completed.packedQuantity, 4);
+    const packedBoards = completed.outputLotIds.filter(lot => lot.processStatus === 'PACKED');
+    assert.equal(packedBoards.reduce((total, lot) => total + lot.onHandQuantity, 0), 4);
+    const day = await boardWorkDay(companyId);
+    assert.deepEqual(day.totals, { mixes: 1, drawn: 5, dried: 5, edged: 5, packed: 4, rejected: 1 });
+    assert.equal(day.ingredients[0].quantity, 2);
     const completionTxs = await InventoryTransaction.find({ companyId, referenceType: 'BOARD_PACKING' }).lean();
-    assert.equal(completionTxs.length, 1);
+    assert.equal(completionTxs.length, 2);
     assert.deepEqual(completionTxs[0].entries.map(row => [String(row.itemId), row.direction]), [
       [String(board), 'OUT'], [String(bag), 'OUT'], [String(box), 'OUT'], [String(board), 'IN'],
     ]);

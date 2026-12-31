@@ -25,7 +25,7 @@ import User from '../models/User.js';
 import Warehouse from '../models/Warehouse.js';
 import { cancelDispatch, captureScan, completeDispatch, createDispatch, dispatchAssignees, getDispatch, getDispatchLoadDetails, listDispatch, removeDispatchScan } from '../services/dispatchService.js';
 import { inventorySerialDetails, listBlanketStockByPacking, listStock, postReceipt } from '../services/inventoryService.js';
-import { assignSalesDispatch, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
+import { assignSalesDispatch, cancelSalesOrder, createSalesOrder, findSalesCustomers, findSalesItems, getSalesOrder, listSalesOrders } from '../services/salesOrderService.js';
 import { recordCampaignOperation, voidCampaignOperation } from '../services/campaignOperationsService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
 import { mobilePushSettings, sendMobileTestAlert, sendOperationsPush } from '../services/mobilePushService.js';
@@ -282,6 +282,8 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await assert.rejects(createSalesOrder(seller, { ...saleInput, lines: [...saleInput.lines, ...saleInput.lines] }), { code: 'DUPLICATE_SALES_ITEM' });
     const sale = await createSalesOrder(seller, saleInput);
     assert.equal(sale.fulfillmentStatusAtSubmission, 'AVAILABLE');
+    assert.equal(sale.lines[0].reservations[0].quantity, 1);
+    assert.equal((await InventoryBalance.findOne({ lotId, available: 0 })).reserved, 1);
     const saleId = String(sale._id);
     assert.deepEqual((await getMobileOrderWork(owner)).sales, { unseen: 1, reviewed: 0 });
     assert.equal((await getMobileOrderWork(phoneOwner)).sales, null);
@@ -345,6 +347,8 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
       { unseen: beforeCompleted.unseen - 1, reviewed: beforeCompleted.reviewed });
     assert.equal((await getSalesOrder(seller, saleId, false)).status, 'DISPATCHED');
     assert.equal((await InventoryLot.findById(lotId)).onHandQuantity, 0);
+    assert.equal((await InventoryLot.findById(lotId)).reservedQuantity, 0);
+    assert.equal((await SalesOrder.findById(saleId)).lines[0].reservations, undefined);
     assert.deepEqual((await findSalesItems(seller, 'Test roll')).map(row => row._id), [itemId]);
     const byProductClass = await ItemClass.create({ companyId, code: 'BY_PRODUCT', name: 'By-product' });
     const pickerItem = suffix => ({
@@ -365,7 +369,9 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
 
     const pad = await SalesOrder.insertMany(Array.from({ length: 40 }, (_, index) => ({
       companyId, number: `PAGINATION-${index}`, customerId: sale.customerId,
-      customerName: sale.customerName, createdBy: seller.userId, lines: sale.lines.map(line => line.toObject()),
+      customerName: sale.customerName, createdBy: seller.userId, lines: sale.lines.map(line => ({
+        ...line.toObject(), reservations: undefined,
+      })),
     })));
     const first = await listSalesOrders(seller, false);
     assert.ok(first.orders.every(order => order.status === 'DISPATCHED' || order.fulfillmentStatus === 'NEEDS_PRODUCTION_PLANNING'));
@@ -393,6 +399,20 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     });
     assert.equal(await fulfillment(), 'AVAILABLE');
     assert.equal((await SalesOrder.findById(futureSale._id)).fulfillmentStatusAtSubmission, 'NEEDS_PRODUCTION_PLANNING');
+    const contendForStock = () => createSalesOrder(seller, {
+      clientId: String(id()), customerId: String(sale.customerId),
+      lines: [{ itemId: String(futureItemId), quantity: 5 }],
+    });
+    const competing = await Promise.all([contendForStock(), contendForStock()]);
+    const reservedOrders = competing.filter(order => order.lines[0].reservations?.length);
+    assert.equal(reservedOrders.length, 1);
+    const stock = await InventoryBalance.findOne({ itemId: futureItemId, warehouseId });
+    assert.equal(stock.available, 0);
+    assert.equal(stock.reserved, 5);
+    await cancelSalesOrder(seller, String(reservedOrders[0]._id));
+    const releasedStock = await InventoryBalance.findById(stock._id);
+    assert.equal(releasedStock.available, 5);
+    assert.equal(releasedStock.reserved, 0);
 
     const campaign = await Campaign.findOne({ companyId, status: 'RUNNING' });
     const bulkFamily = id();

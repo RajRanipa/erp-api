@@ -15,6 +15,7 @@ import { approvedPackingKey, blanketBaseReceiptKey, pinnedPackingId, resolvePack
   salesPackingLabel, salesPackingOptions } from './itemPackingOptionService.js';
 import { queueMobileAlert } from './mobilePushService.js';
 import { assessSalesFulfillment } from './salesFulfillmentService.js';
+import { releaseSalesReservations, reserveSalesStock } from './salesStockReservationService.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_SALES_ORDER') => new AppError(message, { statusCode, code });
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -165,6 +166,7 @@ export async function createSalesOrder(actor, input) {
         if (duplicate) throw fail('A business partner with this name already exists. Search for the customer or ask the office to review it.', 409, 'CUSTOMER_ALREADY_EXISTS');
         [customer] = await Party.create([{ companyId, code, name, roles: ['CUSTOMER'], status: 'inactive', lifecycleStage: 'ONBOARDING', createdBy: userId, updatedBy: userId }], { session });
       }
+      await reserveSalesStock(companyId, lines, session);
       const [fulfillment] = await assessSalesFulfillment(companyId, [{ lines }], session);
       const year = DateTime.now().setZone('Asia/Kolkata').year;
       const sequence = await DocumentSequence.findOneAndUpdate({ companyId, type: 'SALES_ORDER', year }, { $inc: { value: 1 } }, { new: true, upsert: true, session });
@@ -277,6 +279,15 @@ export async function assignSalesDispatch(actor, orderId, input) {
     if (dispatch.status === 'CANCELLED') {
       throw fail('That dispatch was cancelled. Reopen the dispatch form to create a new assignment.', 409, 'SALES_DISPATCH_CANCELLED');
     }
+    if (order.lines.some(line => line.reservations?.some(row => String(row.warehouseId) !== String(dispatch.warehouseId)))) {
+      // A dispatch has one warehouse. Move the hold only if that warehouse can supply the full order.
+      await releaseSalesReservations(actor.companyId, order.lines, session);
+      await reserveSalesStock(actor.companyId, order.lines, session, { warehouseId: dispatch.warehouseId });
+      if (order.lines.some(line => Number((line.reservations || []).reduce((total, row) => total + row.quantity, 0).toFixed(6)) < line.quantity)) {
+        throw fail('The selected warehouse cannot fill the entire order. Choose a warehouse that can supply all lines.',
+          409, 'SALES_DISPATCH_WAREHOUSE_SHORTAGE');
+      }
+    }
     order.dispatchOrderId = dispatch._id;
     await order.save({ session });
     return dispatch;
@@ -285,8 +296,12 @@ export async function assignSalesDispatch(actor, orderId, input) {
 
 export async function cancelSalesOrder(actor, orderId) {
   const filter = { companyId: actor.companyId, _id: id(orderId, 'sales order') };
-  const order = await SalesOrder.findOneAndUpdate({ ...filter, dispatchOrderId: null, cancelledAt: null },
-    { $set: { cancelledAt: new Date(), cancelledBy: actor.userId } }, { new: true });
-  if (!order) throw fail('Only a sales order awaiting dispatch can be cancelled.', 409, 'SALES_ORDER_NOT_CANCELLABLE');
-  return order;
+  return mongoose.connection.transaction(async session => {
+    const order = await SalesOrder.findOneAndUpdate({ ...filter, dispatchOrderId: null, cancelledAt: null },
+      { $set: { cancelledAt: new Date(), cancelledBy: actor.userId } }, { new: true, session });
+    if (!order) throw fail('Only a sales order awaiting dispatch can be cancelled.', 409, 'SALES_ORDER_NOT_CANCELLABLE');
+    await releaseSalesReservations(actor.companyId, order.lines, session);
+    await order.save({ session });
+    return order;
+  });
 }
