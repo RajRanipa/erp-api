@@ -12,6 +12,7 @@ import BlanketStockAction from '../models/BlanketStockAction.js';
 import ApprovedPackingBatch from '../models/ApprovedPackingBatch.js';
 import { ensureRunningCampaignIndex } from '../models/Campaign.js';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
+import ChoppingBatch from '../models/ChoppingBatch.js';
 import FurnaceFeed from '../models/FurnaceFeed.js';
 import InventoryCostBalance from '../models/InventoryCostBalance.js';
 import InventoryLot from '../models/InventoryLot.js';
@@ -69,6 +70,7 @@ const retiredCollections = Object.freeze([
 const managedModels = Object.freeze([
   SalesVoucher,
   CampaignOperationEntry,
+  ChoppingBatch,
   FurnaceFeed,
   ItemClass,
   ItemAttributeDefinition,

@@ -16,6 +16,7 @@ import { approvedPackingKey, blanketBaseReceiptKey, pinnedPackingId, resolvePack
 import { queueMobileAlert } from './mobilePushService.js';
 import { assessSalesFulfillment } from './salesFulfillmentService.js';
 import { releaseSalesReservations, reserveSalesStock } from './salesStockReservationService.js';
+import { queueBoardWorkAlert } from './boardNotifications.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_SALES_ORDER') => new AppError(message, { statusCode, code });
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -182,6 +183,10 @@ export async function createSalesOrder(actor, input) {
         })),
       }], { session });
       await queueMobileAlert('sales', order, session);
+      const boardQuantity = lines.reduce((total, line, index) => total
+        + (byId.get(line.itemId)?.familyId?.code === 'BOARD' && fulfillment.lineStatuses[index] !== 'AVAILABLE'
+          ? line.quantity : 0), 0);
+      if (boardQuantity) await queueBoardWorkAlert(companyId, 'orders', order._id, order.number, boardQuantity, session);
       return order;
     });
   } catch (error) {

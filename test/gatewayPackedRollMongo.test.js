@@ -196,6 +196,15 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(rejected.printStatus, 'NOT_APPLICABLE');
     assert.equal(rejected.printJob, null);
     client.off('commandStarted', observe);
+    const ncReplay = await send('rejected-roll', 0);
+    assert.equal(ncReplay.storageStatus, 'DUPLICATE');
+    const ncCapture = await ProductionBlanketRoll.findOne({ companyId, recordId: 'rejected-roll' }).lean();
+    assert.equal(ncCapture.inventorySerialNo, null);
+    assert.equal(ncCapture.inventorySerialId, null);
+    assert.equal(await InventorySerial.countDocuments({ companyId, qualityStatus: 'REJECTED' }), 0);
+    const ncLot = await InventoryLot.findOne({ companyId, itemId: roll, processStatus: 'REJECTED' }).lean();
+    assert.deepEqual([ncLot.originalQuantity, ncLot.originalCatchQuantity, ncLot.onHandQuantity, ncLot.onHandCatchQuantity],
+      [1, 12.345, 1, 12.345]);
 
     const lot = await InventoryLot.findOne({ companyId, itemId: roll, processStatus: 'PACKED' }).lean();
     assert.equal(lot.originalQuantity, 2);
@@ -206,6 +215,17 @@ test('gateway commits packing and serial before returning one recoverable Code 1
     assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'CONVERSION' }), 2);
     assert.equal(await InventorySerial.countDocuments({ companyId, qualityStatus: 'ACCEPTED' }), 2);
     assert.equal((await Campaign.findById(campaign._id).lean()).totalBlanketRollsProduced, 5);
+
+    const manualNc = await postManualProductionReceipt(companyId, null, {
+      receiptMode: 'GATEWAY_FALLBACK', itemId: roll, campaignId: campaign._id, warehouseId: warehouse._id,
+      manufacturedAt: at, manualReason: 'NC output', qualityStatus: 'REJECTED', quantity: 2,
+      catchQuantity: 24.5, idempotencyKey: 'manual-nc', lotNo: 'MANUAL-NC',
+    });
+    assert.deepEqual(manualNc.serials, []);
+    assert.equal(manualNc.transaction.type, 'RECEIPT');
+    const [ncEntry] = manualNc.transaction.entries;
+    assert.deepEqual([ncEntry.qualityStatus, ncEntry.processStatus, ncEntry.quantity, ncEntry.catchQuantity],
+      ['REJECTED', 'REJECTED', 2, 24.5]);
 
     // One remaining bag at 2 plus ten at 21.80 establishes an exact average of 20.
     await postReceipt(companyId, null, { itemId: bag, warehouseId: warehouse._id,

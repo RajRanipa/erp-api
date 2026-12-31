@@ -17,11 +17,12 @@ import SalesOrder from '../models/SalesOrder.js';
 import { savePackingOption, approvedPackingKey } from '../services/itemPackingOptionService.js';
 import { postApprovedPacking, postApprovedPackingBatch, postReceipt, postTransfer, postBlanketPacking } from '../services/inventoryService.js';
 import {
-  activateRecipe, advanceBoardLot, createProductionOrder, createRecipe, drawBoard, inspectBoardLot,
+  activateRecipe, advanceBoardLot, createProductionOrder, createRecipe, drawBoard, inspectBoardLot, listProductionOrders,
   packBoardLot, planBoardSalesLine, releaseProductionOrder, updateRecipe,
 } from '../services/manufacturingService.js';
 import { generateInventorySerial } from '../utils/serialNumber.js';
-import { boardWorkDay, recordBoardMix } from '../services/boardWorkService.js';
+import { boardWorkDay, listBoardIngredients, recordBoardMix, voidBoardMix } from '../services/boardWorkService.js';
+import OperationsAlert from '../models/OperationsAlert.js';
 
 const packingBatchRoute = () => inventoryRoutes.stack.find(({ route }) =>
   route?.methods.post && route.path === '/packings/batch')?.route;
@@ -187,7 +188,14 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     assert.equal(await InventoryTransaction.countDocuments({ companyId, type: 'TRANSFER' }), 1);
 
     await receive(raw, 'BOARD-RAW', 10);
+    const mixSkus = await listBoardIngredients(companyId);
+    assert.deepEqual(mixSkus.data.map(row => String(row._id)), [String(raw)]);
     const mix = { warehouseId, idempotencyKey: 'test-board-mix', materials: [{ itemId: raw, quantity: 2 }] };
+    await ItemMaster.updateOne({ _id: board }, { $set: { 'capabilities.consumable': true } });
+    for (const excluded of [bag, box, board]) {
+      await assert.rejects(recordBoardMix(companyId, null, { ...mix, materials: [{ itemId: excluded, quantity: 1 }] }),
+        { code: 'INVALID_BOARD_MIX_INGREDIENT' });
+    }
     const mixed = await recordBoardMix(companyId, null, mix);
     assert.equal(String((await recordBoardMix(companyId, null, mix))._id), String(mixed._id));
     assert.deepEqual(mixed.entries.map(entry => [entry.direction, entry.quantity]), [['OUT', 2]]);
@@ -200,6 +208,8 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
       operations: boardRecipe.operations,
     });
     await releaseProductionOrder(companyId, order._id, null);
+    const queue = stage => listProductionOrders(companyId, { outputFamilyCode: 'BOARD', boardStage: stage });
+    assert.ok((await queue('draw')).some(row => row._id.equals(order._id)));
     const drawn = await drawBoard(companyId, order._id, null, { quantity: 5, lotNo: 'DRAW-BOARD' });
     const drawnId = drawn.outputLotIds[0]._id;
     await assert.rejects(inspectBoardLot(companyId, order._id, null, { lotId: drawnId, rejectedQuantity: 1 }),
@@ -210,8 +220,13 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
       { lotId: dryingId, toProcessStatus: 'DRIED_AWAITING_QC', quantity: 2, idempotencyKey: 'partial-dry' });
     assert.deepEqual(partialDry.outputLotIds.map(lot => [lot.processStatus, lot.onHandQuantity]),
       [['DRYING', 3], ['DRIED_AWAITING_QC', 2]]);
+    assert.ok(!(await queue('draw')).some(row => row._id.equals(order._id)));
+    assert.deepEqual((await queue('dry')).map(row => row._id), [order._id]);
+    assert.deepEqual((await queue('edge')).map(row => row._id), [order._id]);
+    assert.deepEqual(await queue('pack'), []);
     const partialEdge = await advanceBoardLot(companyId, order._id, null,
       { lotId: partialDry.outputLotIds[1]._id, toProcessStatus: 'EDGED' });
+    assert.deepEqual((await queue('pack')).map(row => row._id), [order._id]);
     const partialReject = await inspectBoardLot(companyId, order._id, null,
       { lotId: partialEdge.outputLotIds[1]._id, rejectedQuantity: 1 });
     assert.equal(partialReject.rejectedQuantity, 1);
@@ -235,6 +250,14 @@ test('pack closure preserves stock, serial weights and exact approved packaging 
     const day = await boardWorkDay(companyId);
     assert.deepEqual(day.totals, { mixes: 1, drawn: 5, dried: 5, edged: 5, packed: 4, rejected: 1 });
     assert.equal(day.ingredients[0].quantity, 2);
+    const reversal = await voidBoardMix(companyId, null, mixed._id, { reason: 'Duplicate paper entry' });
+    assert.equal(reversal.referenceType, 'BOARD_MIX_REVERSAL');
+    assert.equal((await InventoryCostBalance.findOne({ companyId, itemId: raw })).quantity, 10);
+    assert.equal((await boardWorkDay(companyId)).totals.mixes, 0);
+    await assert.rejects(voidBoardMix(companyId, null, mixed._id, { reason: 'Already reversed' }),
+      { code: 'BOARD_MIX_NOT_OPEN' });
+    assert.deepEqual((await OperationsAlert.distinct('source', { companyId })).sort(),
+      ['board_drawing', 'board_drying', 'board_edging', 'board_mixing', 'board_packed', 'board_packing', 'board_rejects', 'board_release']);
     const completionTxs = await InventoryTransaction.find({ companyId, referenceType: 'BOARD_PACKING' }).lean();
     assert.equal(completionTxs.length, 2);
     assert.deepEqual(completionTxs[0].entries.map(row => [String(row.itemId), row.direction]), [

@@ -153,6 +153,10 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       for (const field of ['available', 'onHand', 'reserved', 'catchOnHand']) {
         assert.equal(field in lotChoice, false);
       }
+      const choppingQuery = { view: 'chopping-lots', familyCode: 'BLANKET', temperature: '1260', limit: 1 };
+      const [choppingLot] = await listStock(tenant, choppingQuery);
+      assert.deepEqual([choppingLot.lotId.lotNo, choppingLot.onHand, choppingLot.reserved], ['LOT-PB', 4, 1]);
+      assert.deepEqual(await listStock(tenant, { ...choppingQuery, afterBalanceId: String(choppingLot._id) }), []);
       assert.deepEqual(await listStock(tenant, { itemId: String(roll), temperature: '1425' }), []);
       const grouped = await listBlanketStockByPacking(tenant, { qualityStatus: 'available' });
       assert.equal(grouped.length, 1);
@@ -474,6 +478,13 @@ test('Inventory and Item Master read paths preserve their client contracts and a
         quantity: 3, unitCost: 1, manualReason: 'Test measurement', manufacturedAt: updatedAt,
         units: [5, 9, 16].map(catchQuantity => ({ catchQuantity })),
       });
+      assert.deepEqual(recorded.serials, []);
+      assert.equal(recorded.transaction.entries[0].catchQuantity, 30);
+      // Existing rejected lots may carry serials from before NC receipts became lot-only.
+      const legacySerials = await InventorySerial.insertMany([5, 9, 16].map(catchQuantity => ({
+        companyId, itemId: rejectedItem, warehouseId, lotId: recorded.transaction.entries[0].lotId,
+        serialNo: generateInventorySerial(), qualityStatus: 'REJECTED', catchQuantity, catchUom: 'kg', catchSource: 'MANUAL',
+      })));
       await postReceipt(companyId, null, {
         ...base, idempotencyKey: 'lot-only-nc-rolls', sourceType: 'CAMPAIGN_OUTPUT',
         quantity: 2, unitCost: 1, catchQuantity: 14,
@@ -485,7 +496,7 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       }, { chopping: true });
 
       await assert.rejects(chop('too-many-legacy', 3), { code: 'NC_SERIAL_SCAN_REQUIRED' });
-      const middleRoll = recorded.serials.find(row => row.catchQuantity === 9);
+      const middleRoll = legacySerials.find(row => row.catchQuantity === 9);
       const exact = await chop('exact-nc-roll', 1, [middleRoll.serialNo]);
       assert.equal(exact.transaction.processMetrics.inputWeightKg, 9);
       assert.deepEqual(exact.transaction.entries[0].serialIds, [middleRoll._id]);
@@ -496,7 +507,7 @@ test('Inventory and Item Master read paths preserve their client contracts and a
       assert.equal((await chop('only-legacy-remainder', 2)).transaction.processMetrics.inputWeightKg, 14);
       const remaining = await InventoryLot.findById(middleRoll.lotId).lean();
       assert.deepEqual([remaining.onHandQuantity, remaining.onHandCatchQuantity], [2, 21]);
-      const lastSerials = recorded.serials.filter(row => row.catchQuantity !== 9).map(row => row.serialNo);
+      const lastSerials = legacySerials.filter(row => row.catchQuantity !== 9).map(row => row.serialNo);
       assert.equal((await chop('last-two-measured-rolls', 2, lastSerials)).transaction.processMetrics.inputWeightKg, 21);
       const closed = await InventoryLot.findById(middleRoll.lotId).lean();
       assert.deepEqual([closed.status, closed.onHandQuantity, closed.onHandCatchQuantity], ['CLOSED', 0, 0]);
@@ -613,7 +624,7 @@ test('Inventory and Item Master read paths preserve their client contracts and a
         balance(wovenLot, 2, { available: 0, reserved: 2 }),
         balance(cartonLot, 4),
         balance(unpackedLot, 5, { qualityStatus: 'HOLD', available: 0 }),
-        balance(ncLot, 8, rejection),
+        balance(ncLot, 8, { ...rejection, catchUom: 'kg', catchOnHand: 82.5 }),
         balance(ncLegacyLot, 9, { ...rejection, baseUom: 'nos' }),
         balance(thickerLot, 6),
         balance(emptyCartonLot, 0),
@@ -648,7 +659,13 @@ test('Inventory and Item Master read paths preserve their client contracts and a
         ],
       });
       const nc = groups.find(row => row.isNc);
-      assert.deepEqual([nc.unit, nc.onHand, nc.available], ['roll', 17, 0]);
+      assert.deepEqual([nc.unit, nc.onHand, nc.available, nc.onHandWeightKg], ['roll', 17, 0, null]);
+      await InventoryBalance.updateOne({ companyId: stockCompany, lotId: ncLegacyLot._id },
+        { $set: { catchUom: 'kg', catchOnHand: 110 } });
+      const weighed = await getInventoryStock({
+        user: { companyId: String(stockCompany) }, query: { view: 'stock-cards' },
+      }, { status: code => ({ json: body => ({ code, body }) }) });
+      assert.equal(weighed.body.data.groups.find(row => row.isNc).onHandWeightKg, 192.5);
       const thickStock = groups.find(row => row.thickness === 25);
       assert.equal(thickStock.onHand, 6);
       assert.deepEqual(thickStock.packing, [{ label: 'Unpacked', onHand: 6, available: 6 }]);

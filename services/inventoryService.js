@@ -435,7 +435,10 @@ async function receiptLine(
   // Serials are immutable manufacturing trace records. Create them only at a
   // production/manual manufacturing receipt, never for transfers, packing,
   // repacking, sales, issues, or other technical inventory transactions.
-  const managesSerials = shouldCreateTraceSerials(item, sourceType, skipSerials);
+  const traceableReceipt = shouldCreateTraceSerials(item, sourceType, skipSerials);
+  const ncRoll = traceableReceipt && qualityStatus === 'REJECTED' && (checkedContext?.isBlanket
+    ?? await ItemFamily.exists({ companyId, _id: item.familyId, code: 'BLANKET' }).session(session));
+  const managesSerials = traceableReceipt && !ncRoll;
   let serialUnits = suppliedUnits;
   if (managesSerials) {
     if (!Number.isInteger(quantity) || quantity > 1000) {
@@ -472,7 +475,8 @@ async function receiptLine(
       );
     }
   }
-  const allUnitWeightsPresent = managesSerials
+  // Older manual clients send one weight per roll. Preserve their total for NC even without serials.
+  const allUnitWeightsPresent = (managesSerials || (ncRoll && serialUnits.length === quantity))
     && serialUnits.every(unit => Number(unit.catchQuantity) > 0);
   const unitCatchTotal = allUnitWeightsPresent
     ? roundQuantity(serialUnits.reduce(
@@ -875,6 +879,52 @@ async function allocateScannedChoppingRolls(companyId, item, input, quantity, se
   return { allocations, serialIds };
 }
 
+// A reconciled count identifies a lot, not individual historical barcodes. Consume
+// unlabelled rolls first, then allocate eligible old labels in creation order.
+async function allocateReconciledNcLot(companyId, item, input, quantity, session) {
+  const lot = await InventoryLot.findOne(issueLotFilter(companyId, item, input))
+    .select(issueLotFields).session(session).lean();
+  if (!lot || !Number.isSafeInteger(quantity) || quantity > lot.onHandQuantity - (lot.reservedQuantity || 0)) {
+    throw fail('The selected NC lot has insufficient unreserved rolls.', 409, 'INSUFFICIENT_STOCK');
+  }
+  const live = await InventorySerial.find({ companyId, lotId: lot._id, state: { $in: liveRollStates } })
+    .select('state qualityStatus baseQuantity catchQuantity catchUom').sort({ createdAt: 1, _id: 1 }).session(session).lean();
+  const unlabelledCount = lot.onHandQuantity - live.length;
+  const measured = live.filter(row => row.catchQuantity > 0);
+  const groupedCount = lot.onHandQuantity - measured.length;
+  const groupedKg = roundQuantity(lot.onHandCatchQuantity - measured.reduce((kg, row) => kg + row.catchQuantity, 0));
+  if (!Number.isSafeInteger(unlabelledCount) || unlabelledCount < 0 || !(lot.onHandCatchQuantity > 0)
+    || live.some(row => row.baseQuantity !== 1 || (row.catchQuantity > 0 && row.catchUom !== 'kg'))
+    || (groupedCount ? groupedKg <= 0 : groupedKg !== 0)) {
+    throw fail('The recorded roll count and weights in this NC lot need review.', 409, 'NC_SERIAL_LOT_MISMATCH');
+  }
+  const labelCount = Math.max(0, quantity - unlabelledCount);
+  let selected = [];
+  if (labelCount) {
+    const eligible = live.filter(row => row.state === 'AVAILABLE' && row.qualityStatus === 'REJECTED');
+    const ids = eligible.map(row => row._id);
+    const claimed = await DispatchSerialClaim.distinct('_id', { companyId, _id: { $in: ids } }).session(session);
+    const assigned = await DispatchOrder.distinct('scans.serialId',
+      { companyId, status: 'ASSIGNED', 'scans.serialId': { $in: ids } }).session(session);
+    const held = new Set([...claimed, ...assigned].map(String));
+    selected = eligible.filter(row => !held.has(String(row._id))).slice(0, labelCount);
+    if (selected.length !== labelCount) {
+      throw fail('The selected lot has too few unreserved rejected rolls.', 409, 'NC_SERIAL_UNAVAILABLE');
+    }
+  }
+  const selectedMeasured = selected.filter(row => row.catchQuantity > 0);
+  const groupWeight = groupedCount ? groupedKg * (quantity - selectedMeasured.length) / groupedCount : 0;
+  const weight = roundQuantity(groupWeight + selectedMeasured.reduce((kg, row) => kg + row.catchQuantity, 0));
+  const allocation = await debitIssueLot(companyId, item, input, lot, quantity, weight, session, true);
+  const serialIds = selected.map(row => row._id);
+  if (serialIds.length) {
+    const updated = await InventorySerial.updateMany({ companyId, lotId: lot._id, _id: { $in: serialIds },
+      state: 'AVAILABLE', qualityStatus: 'REJECTED' }, { $set: { state: 'CONSUMED' }, $inc: { __v: 1 } }, { session });
+    if (updated.matchedCount !== serialIds.length) throw fail('NC stock changed while posting.', 409, 'NC_SERIAL_UNAVAILABLE');
+  }
+  return { allocations: [allocation], serialIds };
+}
+
 // Prefer FIFO when a whole set of physical packs fits the order. A short pack can
 // also combine with other short packs, so a greedy-only selection is insufficient.
 function wholePacksForQuantity(lots, quantity) {
@@ -1010,6 +1060,9 @@ async function issueLine(
   if (!contents) {
     if (dispatch?.serialIds) contents = await allocateDispatchSerials(companyId, item, input, quantity, session, dispatch);
     else if (dispatch?.wholePacks) contents = await allocateDispatchPacks(companyId, item, input, quantity, session, dispatch);
+    else if (chopping === 'reconcile' && normalizeCode(input.qualityStatus) === 'REJECTED') {
+      contents = await allocateReconciledNcLot(companyId, item, input, quantity, session);
+    }
     else if (chopping && input.serialNos !== undefined) contents = await allocateScannedChoppingRolls(companyId, item, input, quantity, session);
     else contents = { allocations: await allocateIssueLots(companyId, item, input, quantity, session,
       chopping && serialTracked(item) && normalizeCode(input.qualityStatus) === 'REJECTED', dispatch?.packingFilter) };
@@ -1182,17 +1235,19 @@ export async function postManualProductionReceipt(companyId, actorId, input = {}
       );
     }
     const referenceType = receiptMode === 'GATEWAY_FALLBACK' ? 'GATEWAY_FALLBACK' : 'MANUAL_PRODUCTION';
-    if (await ItemFamily.exists({ _id: item.familyId, companyId, code: 'BLANKET' }).session(session)) {
+    const isBlanket = Boolean(await ItemFamily.exists({ _id: item.familyId, companyId, code: 'BLANKET' }).session(session));
+    const ncRoll = isBlanket && normalizeCode(input.qualityStatus) === 'REJECTED';
+    if (isBlanket && !ncRoll) {
       return packedBlanketReceipt(companyId, actorId, { ...input, receiptMode }, session,
         'MANUAL_RECEIPT', referenceType);
     }
     const entry = await receiptLine(companyId, {
       ...input,
       sourceType: 'MANUAL_RECEIPT',
-      qualityStatus: 'AVAILABLE',
-      processStatus: 'AVAILABLE',
+      qualityStatus: ncRoll ? 'REJECTED' : 'AVAILABLE',
+      processStatus: ncRoll ? 'REJECTED' : 'AVAILABLE',
       receiptMode,
-    }, session, { checkedContext: { item, warehouseVerified: true } });
+    }, session, { checkedContext: { item, warehouseVerified: true, isBlanket } });
     return createPostedTransaction(companyId, actorId, {
       ...input,
       type: 'RECEIPT',
@@ -1578,11 +1633,12 @@ export async function postMaterialIssueInSession(companyId, actorId, input, sess
     : { transaction: await createMaterialIssue(companyId, actorId, input, session), duplicate: false };
 }
 
-export async function reverseMixingMaterialIssueInSession(companyId, actorId, input, session) {
+export async function reverseMixingMaterialIssueInSession(companyId, actorId, input, session, { board = false } = {}) {
   if (!session) throw fail('A MongoDB session is required', 500, 'SESSION_REQUIRED');
+  const reversalType = board ? 'BOARD_MIX_REVERSAL' : 'MIXING_BATCH_REVERSAL';
   const existing = await findExisting(companyId, input.idempotencyKey, session);
   if (existing) {
-    if (existing.referenceType !== 'MIXING_BATCH_REVERSAL'
+    if (existing.referenceType !== reversalType
       || existing.referenceId !== String(input.referenceId)
       || String(existing.reversalOf) !== String(input.issueTransactionId)) {
       throw fail('This batch stock reference is used by another transaction', 409, 'MIXING_STOCK_REFERENCE_CONFLICT');
@@ -1593,7 +1649,7 @@ export async function reverseMixingMaterialIssueInSession(companyId, actorId, in
     _id: input.issueTransactionId,
     companyId,
     type: 'ISSUE',
-    referenceType: 'MIXING_BATCH',
+    referenceType: board ? 'BOARD_MIX' : 'MIXING_BATCH',
     referenceId: String(input.referenceId),
   }).session(session).lean();
   if (!issue?.entries?.length) {
@@ -1642,7 +1698,7 @@ export async function reverseMixingMaterialIssueInSession(companyId, actorId, in
   return createPostedTransaction(companyId, actorId, {
     ...input,
     type: 'ADJUSTMENT',
-    referenceType: 'MIXING_BATCH_REVERSAL',
+    referenceType: reversalType,
   }, entries, session, { reversalOf: issue._id });
 }
 
@@ -1796,10 +1852,10 @@ async function createConversion(companyId, actorId, input, session, { chopping =
     }, entries, session);
 }
 
-export async function postConversionInSession(companyId, actorId, input, session) {
+export async function postConversionInSession(companyId, actorId, input, session, options = {}) {
   const existing = await findExisting(companyId, input.idempotencyKey, session);
   if (existing) return { transaction: existing, duplicate: true };
-  return { transaction: await createConversion(companyId, actorId, input, session), duplicate: false };
+  return { transaction: await createConversion(companyId, actorId, input, session, options), duplicate: false };
 }
 
 export async function postConversion(companyId, actorId, input = {}, options = {}) {
@@ -2504,7 +2560,17 @@ export async function rejectScannedRoll(companyId, actorId, { serialNo, note } =
 export async function listStock(companyId, query = {}) {
   const limit = listLimit(query.limit);
   const filter = { companyId };
+  const choppingLots = query.view === 'chopping-lots';
+  if (choppingLots && query.afterBalanceId) {
+    objectId(query.afterBalanceId, 'afterBalanceId');
+    filter._id = { $lt: query.afterBalanceId };
+  }
   const itemFilter = stockItemFilters(query);
+  if (query.familyCode) {
+    const family = await ItemFamily.findOne({ companyId, code: normalizeCode(query.familyCode) }).select('_id').lean();
+    if (!family) return [];
+    itemFilter.familyId = family._id;
+  }
   const hasItemFilters = Object.keys(itemFilter).length > 0;
   if (query.itemId) {
     if (hasItemFilters && (!mongoose.isValidObjectId(query.itemId) || !await ItemMaster.exists({
@@ -2530,7 +2596,7 @@ export async function listStock(companyId, query = {}) {
     return rows.map(row => ({ ...row, available: roundQuantity(row.available) }));
   }
   const request = InventoryBalance.find(filter).populate('warehouseId', 'code name');
-  if (query.view === 'lot-picker') {
+  if (query.view === 'lot-picker' || choppingLots) {
     // A lot selector needs identity, product specs, and condition only.
     // Posting still checks the current quantities/weights in its transaction.
     request.select('itemId warehouseId lotId bin qualityStatus processStatus')
@@ -2540,6 +2606,7 @@ export async function listStock(companyId, query = {}) {
         populate: { path: 'familyId', select: 'code name' },
       })
       .populate('lotId', 'lotNo');
+    if (choppingLots) request.select('onHand available reserved baseUom');
   } else if (query.view === 'control') {
     // The stock dashboard needs specifications and the reject-action lot ID,
     // but not valuation, packaging-component details, or extra relations.
@@ -2559,10 +2626,10 @@ export async function listStock(companyId, query = {}) {
     });
   }
   const rows = await request
-    .sort({ updatedAt: -1, _id: -1 })
+    .sort(choppingLots ? { _id: -1 } : { updatedAt: -1, _id: -1 })
     .limit(limit)
     .lean();
-  if (query.view === 'lot-picker') return rows;
+  if (query.view === 'lot-picker' || choppingLots) return rows;
   return rows.map(row => ({
     ...row,
     onHand: roundQuantity(row.onHand),
@@ -2661,12 +2728,18 @@ export async function listStockCards(company) {
   const companyId = new mongoose.Types.ObjectId(String(company));
   const stock = await InventoryBalance.aggregate([
     { $match: { companyId, onHand: { $gt: 0 } } },
+    { $set: { weightKg: { $switch: { branches: [
+      { case: { $eq: ['$baseUom', 'kg'] }, then: '$onHand' },
+      { case: { $and: [{ $eq: ['$catchUom', 'kg'] }, { $isNumber: '$catchOnHand' }, { $gt: ['$catchOnHand', 0] }] },
+        then: '$catchOnHand' },
+    ], default: null } } } },
     { $group: {
       _id: {
         itemId: '$itemId', lotId: '$lotId', unit: '$baseUom',
         rejected: { $and: [{ $eq: ['$qualityStatus', 'REJECTED'] }, { $eq: ['$processStatus', 'REJECTED'] }] },
       },
       onHand: { $sum: '$onHand' }, available: { $sum: '$available' }, reserved: { $sum: '$reserved' },
+      weightKg: { $sum: '$weightKg' }, missingWeight: { $max: { $eq: ['$weightKg', null] } },
     } },
     { $lookup: {
       from: InventoryLot.collection.name, localField: '_id.lotId', foreignField: '_id', as: 'lot',
@@ -2682,6 +2755,7 @@ export async function listStockCards(company) {
         ] },
       },
       onHand: { $sum: '$onHand' }, available: { $sum: '$available' }, reserved: { $sum: '$reserved' },
+      weightKg: { $sum: '$weightKg' }, missingWeight: { $max: '$missingWeight' },
     } },
     { $lookup: {
       from: ItemMaster.collection.name, localField: '_id.itemId', foreignField: '_id', as: 'item',
@@ -2702,7 +2776,7 @@ export async function listStockCards(company) {
   ]);
 
   const groups = new Map();
-  for (const { _id, item, onHand, available, reserved } of stock) {
+  for (const { _id, item, onHand, available, reserved, weightKg, missingWeight } of stock) {
     const baseUnit = String(_id.unit ?? '').trim().toLowerCase();
     const isRoll = ['roll', 'rolls'].includes(baseUnit);
     const familyCode = item?.family?.[0]?.code;
@@ -2728,6 +2802,7 @@ export async function listStockCards(company) {
       id, name: itemName, categoryId, categoryName: item?.category?.[0]?.name || null,
       familyCode: familyCode || null, isNc, unit, productGrade, ...specifications,
       onHand: 0, available: 0, reserved: 0,
+      ...(isNc && { onHandWeightKg: 0 }),
       active, skus: new Set(), packing: new Map(),
     };
     if ((active && !group.active) || (active === group.active && itemName.localeCompare(group.name) < 0)) {
@@ -2739,6 +2814,9 @@ export async function listStockCards(company) {
     group.onHand += onHand;
     group.available += available;
     group.reserved += reserved;
+    if (isNc && group.onHandWeightKg !== null) {
+      group.onHandWeightKg = missingWeight ? null : roundQuantity(group.onHandWeightKg + weightKg);
+    }
 
     const label = stockPackingLabel(_id);
     const packingKey = label.toLowerCase();

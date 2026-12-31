@@ -180,6 +180,18 @@ test('the PLC empty band cannot produce a Blanket receipt, including a rejected 
   }).quantity, 0.05);
 });
 
+test('NC gateway receipt records one roll and the actual kg for its item without a trace unit', () => {
+  const input = buildGatewayInventoryReceiptInput({
+    ...baseRecord, statusOk: false, weightKg: 11.25,
+    item: { _id: 'blanket-item', baseUom: 'roll', catchUom: 'kg', trackingPolicy: { serialTracked: true } },
+  });
+  assert.equal(input.itemId, 'blanket-item');
+  assert.equal(input.quantity, 1);
+  assert.equal(input.catchQuantity, 11.25);
+  assert.equal(input.qualityStatus, 'REJECTED');
+  assert.equal(input.units, undefined);
+});
+
 test('gateway uses weight as ET quantity and does not create an ET serial', () => {
   const input = buildGatewayInventoryReceiptInput({
     ...baseRecord,

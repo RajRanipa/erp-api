@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import CampaignOperationEntry from '../models/CampaignOperationEntry.js';
+import ChoppingBatch from '../models/ChoppingBatch.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventoryTransaction from '../models/InventoryTransaction.js';
 import ItemFamily from '../models/ItemFamily.js';
@@ -21,6 +22,7 @@ import { validOrderQuantity, validateOrderLineQuantities } from './dispatchServi
 import { assessSalesFulfillment } from './salesFulfillmentService.js';
 import { reserveSalesStock } from './salesStockReservationService.js';
 import { approvedPackingKey } from './itemPackingOptionService.js';
+import { queueBoardWorkAlert } from './boardNotifications.js';
 
 const fail = (message, statusCode = 400, code = 'MANUFACTURING_ERROR', details = null) =>
   new AppError(message, { statusCode, code, details });
@@ -515,6 +517,33 @@ function lockOpenBoardSale(companyId, id, session) {
     .select('number lines').lean();
 }
 
+export async function updateBoardDraft(companyId, orderId, actorId, input, { cancel = false } = {}) {
+  if (!mongoose.isObjectIdOrHexString(orderId)) throw fail('Invalid production order ID.');
+  return runTransaction(async session => {
+    const order = await ProductionOrder.findOne({ companyId, _id: orderId, status: 'DRAFT' }).session(session);
+    if (!order) throw fail('Only a Board draft can be edited or cancelled.', 409, 'BOARD_PLAN_NOT_DRAFT');
+    const output = await ItemMaster.findOne({ companyId, _id: order.outputItemId })
+      .select('familyId').populate({ path: 'familyId', select: 'code', match: { companyId } }).session(session).lean();
+    if (output?.familyId?.code !== 'BOARD') throw fail('Select a Board draft.', 400, 'NOT_A_BOARD_ORDER');
+    if (cancel) {
+      order.status = 'CANCELLED';
+    } else {
+      const quantity = boardCount(input.plannedQuantity, 'planned quantity');
+      if (!validOrderQuantity(quantity) || ![1, 2, 3].includes(input.priority)) throw fail('Enter a valid quantity and priority.');
+      if (order.sourceSalesOrderId && !await lockOpenBoardSale(companyId, order.sourceSalesOrderId, session)) {
+        throw fail('This sales line is no longer awaiting dispatch.', 409, 'BOARD_SALES_LINE_CLOSED');
+      }
+      const scale = quantity / order.plannedQuantity;
+      for (const material of order.materials) material.plannedQuantity = Number((material.plannedQuantity * scale).toFixed(6));
+      order.plannedQuantity = quantity;
+      order.priority = input.priority;
+    }
+    order.updatedBy = actorId;
+    await order.save({ session });
+    return order;
+  });
+}
+
 export async function listBoardSalesDemand(companyId, { cursor } = {}) {
   return listSalesProductionWork(companyId, { cursor, family: 'BOARD' });
 }
@@ -621,17 +650,12 @@ export async function planBoardSalesLine(companyId, salesOrderId, actorId, input
       const output = await activeOutputItem(companyId, line.itemId, session);
       if (output.familyId?.code !== 'BOARD') throw fail('Select a Board sales line.', 400, 'NOT_A_BOARD_SALES_LINE');
       validateOrderLineQuantities([{ ...line, quantity: plannedQuantity }]);
-      const [need] = await assessSalesFulfillment(companyId, [order], session, { boardDemand: true });
-      const suggestedQuantity = need.lineQuantitiesToPlan[lineIndex];
-      if (plannedQuantity > suggestedQuantity) {
-        throw fail('Available stock or planned production changed. Refresh the sales demand before planning.',
-          409, 'BOARD_PLANNED_QUANTITY_EXCEEDS_DEMAND', { suggestedQuantity });
-      }
       const planned = await saveProductionDraft(companyId, actorId, { recipeId, sourceWarehouseId, outputWarehouseId, priority }, {
         output, plannedQuantity, session,
         salesSource: { sourceSalesOrderId: order._id, sourceSalesOrderLineIndex: lineIndex,
           sourceSalesOrderNumber: order.number, sourceSalesPlanKey: idempotencyKey },
       });
+      await queueBoardWorkAlert(companyId, 'release', planned._id, planned.orderNo, planned.plannedQuantity, session);
       return { orderId: planned._id, duplicate: false };
     });
   } catch (error) {
@@ -724,6 +748,11 @@ export async function releaseProductionOrder(companyId, orderId, actorId, input 
     order.startedAt = new Date();
     order.updatedBy = actorId;
     await order.save({ session });
+    if (output?.familyId?.code === 'BOARD') {
+      for (const stage of ['mixing', 'drawing']) {
+        await queueBoardWorkAlert(companyId, stage, order._id, order.orderNo, order.plannedQuantity, session);
+      }
+    }
   });
   return getProductionOrder(companyId, orderId);
 }
@@ -812,6 +841,7 @@ export function drawBoard(companyId, orderId, actorId, input = {}) {
     order.outputLotIds.push(transaction.entries[0].lotId);
     order.actualOutputQuantity += quantity;
     order.updatedBy = actorId;
+    await queueBoardWorkAlert(companyId, 'drying', transaction._id, order.orderNo, quantity, session);
   });
 }
 
@@ -824,8 +854,11 @@ export function advanceBoardLot(companyId, orderId, actorId, input = {}) {
     }
     const quantity = boardCount(input.quantity ?? lot.onHandQuantity, 'stage quantity');
     if (quantity > lot.onHandQuantity) throw boardFail('Quantity exceeds the balance in this lot.');
-    await moveBoardQuantity(companyId, actorId, order, lot, key, `BOARD_${next}`,
+    const ids = await moveBoardQuantity(companyId, actorId, order, lot, key, `BOARD_${next}`,
       [boardInput(lot, quantity)], [boardOutput(lot, quantity, next, 'HOLD')], session);
+    if (next === 'DRIED_AWAITING_QC' || next === 'EDGED') {
+      await queueBoardWorkAlert(companyId, next === 'EDGED' ? 'packing' : 'edging', ids[0], order.orderNo, quantity, session);
+    }
   });
 }
 
@@ -844,9 +877,10 @@ export function inspectBoardLot(companyId, orderId, actorId, input = {}) {
     const outputs = [];
     if (accepted > 0) outputs.push(boardOutput(lot, accepted, lot.processStatus, 'HOLD'));
     if (rejected > 0) outputs.push(boardOutput(lot, rejected, 'REJECTED', 'REJECTED'));
-    await moveBoardQuantity(companyId, actorId, order, lot, key, 'BOARD_QC',
+    const ids = await moveBoardQuantity(companyId, actorId, order, lot, key, 'BOARD_QC',
       [boardInput(lot, quantity)], outputs, session);
     order.rejectedQuantity += rejected;
+    if (rejected) await queueBoardWorkAlert(companyId, 'rejects', ids[0], order.orderNo, rejected, session);
   });
 }
 
@@ -912,13 +946,67 @@ export function packBoardLot(companyId, orderId, actorId, input = {}) {
       for (const lotId of ids) await reserveSalesStock(companyId, [salesLine], session, { lotId });
       await sale.save({ session });
     }
+    await queueBoardWorkAlert(companyId, 'packed', ids[0], order.orderNo, quantity, session);
   });
 }
 
 const attributeValue = (item, code) =>
   item.attributes?.find(attribute => attribute.code === code)?.normalizedValue ?? null;
 
+const choppingFields = 'batchNo sourceType grade outputWeightKg status createdAt createdBy reconciledAt reconciledBy inventoryTransactionId';
+
+async function recordChoppedWeight(companyId, actorId, input) {
+  const { sourceType, idempotencyKey } = input;
+  const grade = typeof input.grade === 'number' || typeof input.grade === 'string' ? String(input.grade).trim() : '';
+  if (!['NC_ROLL', 'ET'].includes(sourceType) || !['1260', '1425'].includes(grade)) {
+    throw fail('Choose NC roll or ET and the classification temperature.', 400, 'INVALID_CHOPPING_SOURCE');
+  }
+  if (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/.test(idempotencyKey)) {
+    throw fail('A valid chopping request key is required.', 400, 'INVALID_IDEMPOTENCY_KEY');
+  }
+  const outputWeightKg = positive(input.outputQuantity, 'outputQuantity');
+  if (!['number', 'string'].includes(typeof input.outputQuantity) || outputWeightKg < 0.000001) {
+    throw fail('Enter the measured weight after chopping in kg.', 400, 'INVALID_QUANTITY');
+  }
+  const identity = { companyId, idempotencyKey };
+  let saved;
+  try {
+    // This is a floor measurement. Both stock movements wait until the input is known.
+    const batch = await ChoppingBatch.create({ ...identity, sourceType, grade, outputWeightKg, createdBy: actorId,
+      batchNo: `CHOP-${new mongoose.Types.ObjectId().toString().toUpperCase()}` });
+    return { batch: { _id: batch._id, batchNo: batch.batchNo, sourceType, grade, outputWeightKg,
+      status: batch.status, createdAt: batch.createdAt, createdBy: batch.createdBy }, duplicate: false };
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    saved = await ChoppingBatch.findOne(identity).select(choppingFields).lean();
+    if (!saved) throw error;
+  }
+  if (saved.sourceType !== sourceType || saved.grade !== grade || saved.outputWeightKg !== outputWeightKg) {
+    throw fail('This request key was already used for a different chopping entry.', 409, 'CHOPPING_KEY_CONFLICT');
+  }
+  return { batch: saved, duplicate: true };
+}
+
+export async function listChoppingBatches(companyId, query = {}) {
+  const status = query.status || 'PENDING_INPUT_RECONCILIATION';
+  if (!['PENDING_INPUT_RECONCILIATION', 'POSTED'].includes(status)
+    || (query.cursor && !mongoose.isObjectIdOrHexString(query.cursor))) {
+    throw fail('Invalid chopping batch status or cursor.', 400, 'INVALID_CHOPPING_QUERY');
+  }
+  const limit = Number(query.limit ?? 50);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+    throw fail('Choose a page size between 1 and 200.', 400, 'INVALID_CHOPPING_QUERY');
+  }
+  const rows = await ChoppingBatch.find({ companyId, status, ...(query.cursor ? { _id: { $lt: query.cursor } } : {}) })
+    .select(choppingFields).sort({ _id: -1 }).limit(limit + 1).lean();
+  const batches = rows.slice(0, limit);
+  return { batches, nextCursor: rows.length > limit ? String(batches.at(-1)._id) : null };
+}
+
 export async function processChopping(companyId, actorId, input = {}) {
+  if (input.sourceType !== undefined && input.inputs === undefined) {
+    return recordChoppedWeight(companyId, actorId, input);
+  }
   const batchNo = normalizeCode(input.batchNo);
   if (!batchNo) {
     throw fail('Chopping batch number is required', 400, 'CHOPPING_BATCH_NO_REQUIRED');
@@ -1000,7 +1088,7 @@ export async function processChopping(companyId, actorId, input = {}) {
       throw fail('Only Normal Chopped Fibre can be chopped a second time', 409, 'INVALID_SECOND_CHOP_INPUT');
     }
   }
-  return postConversion(companyId, actorId, {
+  const conversion = {
     // The business document number is the idempotency boundary. Retrying the
     // same batch can never consume its stored inputs twice.
     idempotencyKey: `chopping-batch:${batchNo}`,
@@ -1025,11 +1113,59 @@ export async function processChopping(companyId, actorId, input = {}) {
       processStatus: 'AVAILABLE',
       costAllocationWeight: 1,
     }],
-  }, { chopping: true });
+  };
+  const staged = await ChoppingBatch.findOne({ companyId, batchNo }).select('_id sourceType grade outputWeightKg').lean();
+  if (input.reconcileBatchId != null && (!staged || String(staged._id) !== String(input.reconcileBatchId))) {
+    throw fail('The recorded chopping batch could not be found.', 404, 'CHOPPING_BATCH_NOT_FOUND');
+  }
+  if (!staged) return postConversion(companyId, actorId, conversion, { chopping: true });
+  const expectedFamily = staged.sourceType === 'NC_ROLL' ? 'BLANKET' : 'ET';
+  const allowedStatuses = expectedFamily === 'BLANKET' ? ['REJECTED'] : ['AVAILABLE', 'PACKED'];
+  const wrongInputUnit = inputItems.some(item => expectedFamily === 'BLANKET'
+    ? !['roll', 'nos'].includes(item.baseUom) || item.catchUom !== 'kg' : item.baseUom !== 'kg');
+  if (temperature !== staged.grade || families.size !== 1 || !families.has(expectedFamily)
+    || conversion.outputs[0].quantity !== staged.outputWeightKg || output.baseUom !== 'kg' || wrongInputUnit
+    || conversion.inputs.some(row => !normalizeCode(row.lotNo) || row.serialNos != null
+      || !allowedStatuses.includes(normalizeCode(row.processStatus)))) {
+    throw fail('Choose stock lots matching the recorded material and grade, and use the recorded output weight.',
+      409, 'CHOPPING_RECONCILIATION_MISMATCH');
+  }
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify({
+    inputs: conversion.inputs.map(row => [String(row.itemId), String(row.warehouseId), normalizeCode(row.lotNo),
+      row.bin ?? null, row.packingKey ?? null, normalizeCode(row.processStatus), positive(row.quantity, 'quantity')]),
+    output: [String(output._id), String(input.outputWarehouseId), input.outputBin ?? null, normalizeCode(input.outputLotNo || batchNo)],
+  })).digest('hex');
+  return runTransaction(async session => {
+    // Claim the batch before touching stock. Concurrent requests retry against the posted batch.
+    const batch = await ChoppingBatch.findOneAndUpdate({ _id: staged._id, companyId, status: 'PENDING_INPUT_RECONCILIATION' },
+      { $set: { status: 'POSTED', reconciledAt: new Date(), reconciledBy: actorId, reconciliationFingerprint: fingerprint } },
+      { session, new: true });
+    if (!batch) {
+      const posted = await ChoppingBatch.findOne({ _id: staged._id, companyId, reconciliationFingerprint: fingerprint })
+        .select(choppingFields).session(session).lean();
+      if (!posted) throw fail('This chopping batch was reconciled with a different stock selection.',
+        409, 'CHOPPING_RECONCILIATION_CONFLICT');
+      const transaction = await InventoryTransaction.findOne({ _id: posted.inventoryTransactionId, companyId }).session(session).lean();
+      return { batch: posted, transaction, duplicate: true };
+    }
+    const result = await postConversionInSession(companyId, actorId, conversion, session, { chopping: 'reconcile' });
+    if (result.duplicate) throw fail('This batch reference already has a separate stock transaction.', 409, 'CHOPPING_REFERENCE_CONFLICT');
+    batch.inventoryTransactionId = result.transaction._id;
+    await batch.save({ session });
+    return { batch, ...result };
+  });
 }
 
-export async function listProductionOrders(companyId, query = {}) {
+export async function listProductionOrders(companyId, query = {}, { excludeBoard = false } = {}) {
   const filter = { companyId };
+  const boardStage = query.boardStage;
+  const stageProcesses = {
+    dry: ['DRAWN', 'DRYING'], edge: ['DRIED_AWAITING_QC'], pack: ['EDGED'],
+  };
+  if (boardStage !== undefined && (typeof boardStage !== 'string' || query.outputFamilyCode !== 'BOARD'
+    || (boardStage !== 'draw' && !Object.hasOwn(stageProcesses, boardStage)))) {
+    throw fail('Choose a valid Board production stage.', 400, 'INVALID_BOARD_STAGE');
+  }
   if (query.status) filter.status = normalizeCode(query.status);
   if (query.outputItemId) filter.outputItemId = query.outputItemId;
   if (query.outputFamilyCode) {
@@ -1037,6 +1173,20 @@ export async function listProductionOrders(companyId, query = {}) {
     if (!family) return [];
     const matchingItems = await ItemMaster.distinct('_id', { companyId, familyId: family._id, ...(query.outputItemId ? { _id: query.outputItemId } : {}) });
     filter.outputItemId = { $in: matchingItems };
+  } else if (excludeBoard) {
+    const family = await ItemFamily.findOne({ companyId, code: 'BOARD' }).select('_id').lean();
+    if (family) filter.outputItemId = { ...(filter.outputItemId ? { $eq: filter.outputItemId } : {}),
+      $nin: await ItemMaster.distinct('_id', { companyId, familyId: family._id }) };
+  }
+  if (boardStage === 'draw') {
+    filter.status = { $in: activeProductionOrderStatuses };
+    filter.$expr = { $gt: ['$plannedQuantity', { $ifNull: ['$actualOutputQuantity', 0] }] };
+  } else if (boardStage) {
+    filter.status = { $in: ['RELEASED', 'IN_PROGRESS'] };
+    filter.outputLotIds = { $in: await InventoryLot.distinct('_id', {
+      companyId, itemId: filter.outputItemId, status: 'OPEN', onHandQuantity: { $gt: 0 },
+      qualityStatus: { $ne: 'REJECTED' }, processStatus: { $in: stageProcesses[boardStage] },
+    }) };
   }
   const rows = ProductionOrder.find(filter).sort({ priority: 1, createdAt: -1 }).limit(200);
   if (query.view === 'summary') {

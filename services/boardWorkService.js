@@ -1,15 +1,30 @@
 import mongoose from 'mongoose';
 import InventoryTransaction from '../models/InventoryTransaction.js';
+import ItemClass from '../models/ItemClass.js';
 import ItemMaster from '../models/ItemMaster.js';
 import { AppError } from '../utils/errorHandler.js';
 import { factoryDay, factoryOccurrenceFromDate } from '../utils/factoryDate.js';
-import { postMaterialIssueInSession, runTransaction } from './inventoryService.js';
+import { postMaterialIssueInSession, reverseMixingMaterialIssueInSession, runTransaction } from './inventoryService.js';
+import { listItemMasters } from './itemMasterService.js';
 
 const fail = (message, code = 'INVALID_BOARD_MIX') => new AppError(message, { statusCode: 400, code });
 const mixReference = 'BOARD_MIX';
 const outputReferences = {
   BOARD_DRAW: 'drawn', BOARD_DRIED_AWAITING_QC: 'dried', BOARD_EDGED: 'edged', BOARD_PACKING: 'packed', BOARD_QC: 'rejected',
 };
+
+async function boardIngredientFilter(companyId, session = null) {
+  const classes = await ItemClass.distinct('_id', {
+    companyId, code: { $nin: ['PACKAGING', 'FINISHED_GOOD'] },
+  }).session(session);
+  return { itemClassId: { $in: classes }, status: 'active',
+    'capabilities.consumable': true, 'capabilities.inventory': true };
+}
+
+export async function listBoardIngredients(companyId, { search, limit, cursor } = {}) {
+  return listItemMasters(companyId, { search, limit, cursor, view: 'picker', searchMode: 'picker' },
+    await boardIngredientFilter(companyId));
+}
 
 export async function recordBoardMix(companyId, actorId, input) {
   const { warehouseId, materials, idempotencyKey } = input;
@@ -41,8 +56,11 @@ export async function recordBoardMix(companyId, actorId, input) {
       return previous;
     }
     const count = await ItemMaster.countDocuments({ companyId, _id: { $in: [...identifiers] },
-      status: 'active', 'capabilities.consumable': true, 'capabilities.inventory': true }).session(session);
-    if (count !== lines.length) throw fail('Select active consumable stock items for the mix.');
+      ...await boardIngredientFilter(companyId, session) }).session(session);
+    if (count !== lines.length) {
+      throw fail('Choose stocked ingredients for the mix. Packaging and finished goods cannot be used.',
+        'INVALID_BOARD_MIX_INGREDIENT');
+    }
     const { transaction } = await postMaterialIssueInSession(companyId, actorId, {
       idempotencyKey: key, referenceType: mixReference, referenceId,
       note: String(input.note || '').trim().slice(0, 500), lines,
@@ -51,10 +69,26 @@ export async function recordBoardMix(companyId, actorId, input) {
   });
 }
 
-export async function boardWorkDay(companyId, date = factoryOccurrenceFromDate(new Date()).date) {
+export function voidBoardMix(companyId, actorId, id, input = {}) {
+  const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+  if (!mongoose.isObjectIdOrHexString(id) || !reason || reason.length > 500) throw fail('Enter a valid mix and a reason for voiding it.');
+  return runTransaction(async session => {
+    const issue = await InventoryTransaction.findOneAndUpdate(
+      { companyId, _id: id, type: 'ISSUE', referenceType: mixReference, status: 'POSTED' },
+      { $set: { status: 'REVERSED' } }, { session, context: 'inventoryReversal' },
+    ).lean();
+    if (!issue) throw new AppError('This Board mix was not found or has already been voided.', { statusCode: 409, code: 'BOARD_MIX_NOT_OPEN' });
+    return reverseMixingMaterialIssueInSession(companyId, actorId, {
+      issueTransactionId: issue._id, idempotencyKey: `void-board-mix:${issue._id}`,
+      referenceId: issue.referenceId, reason, note: 'Board mixing ingredients restored',
+    }, session, { board: true });
+  });
+}
+
+export async function boardWorkDay(companyId, date = factoryOccurrenceFromDate(new Date()).date, { mixingOnly = false } = {}) {
   const day = factoryDay(date, 'Work date');
   const transactions = await InventoryTransaction.find({
-    companyId, status: 'POSTED', referenceType: { $in: [mixReference, ...Object.keys(outputReferences)] },
+    companyId, status: 'POSTED', referenceType: { $in: mixingOnly ? [mixReference] : [mixReference, ...Object.keys(outputReferences)] },
     effectiveAt: { $gte: day.toJSDate(), $lt: day.plus({ days: 1 }).toJSDate() },
   }).select('referenceType referenceId effectiveAt transactionNo createdBy note entries.itemId entries.baseUom entries.quantity entries.direction entries.qualityStatus')
     .sort({ effectiveAt: -1 }).populate('entries.itemId', 'sku name').populate('createdBy', 'fullName').lean();

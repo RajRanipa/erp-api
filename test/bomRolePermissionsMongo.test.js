@@ -47,10 +47,17 @@ test('a Store Operator with older grants can save BOM permissions from the catal
     const saved = await Role.findById(role._id).lean();
     assert.deepEqual([...saved.permissions].sort(), [...assigned].sort());
 
+    const boardGrants = ['board:packing:read', 'board:packing:update', 'board:notifications:receive'];
+    await save([...assigned, ...boardGrants]);
+    assert.equal(res.statusCode, 200);
+    const updated = await Role.findById(role._id).lean();
+    assert.ok(boardGrants.every(key => updated.permissions.includes(key)));
+    assert.equal(permissionImplies(updated.permissions, 'board:quality:update'), false);
+
     const rejected = await save([...assigned, 'bom:publish']);
     assert.equal(res.statusCode, 400);
     assert.match(rejected.message, /bom:publish/);
-    assert.deepEqual((await Role.findById(role._id).lean()).permissions, saved.permissions);
+    assert.deepEqual((await Role.findById(role._id).lean()).permissions, updated.permissions);
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

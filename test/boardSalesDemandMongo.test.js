@@ -12,7 +12,7 @@ import SalesOrder from '../models/SalesOrder.js';
 import Warehouse from '../models/Warehouse.js';
 import { cancelSalesOrder } from '../services/salesOrderService.js';
 import { assessSalesFulfillment } from '../services/salesFulfillmentService.js';
-import { createProductionOrder, listBoardSalesDemand, planBoardSalesLine, releaseProductionOrder } from '../services/manufacturingService.js';
+import { createProductionOrder, listBoardSalesDemand, planBoardSalesLine, releaseProductionOrder, updateBoardDraft } from '../services/manufacturingService.js';
 
 test('Board sales demand is scoped, uses current uncovered quantity, and drafts production explicitly', {
   skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1',
@@ -90,8 +90,7 @@ test('Board sales demand is scoped, uses current uncovered quantity, and drafts 
     await assert.rejects(plan({ ...firstInput, idempotencyKey: undefined }), { code: 'INVALID_IDEMPOTENCY_KEY' });
     await assert.rejects(plan(firstInput, moduleSale), { code: 'BOARD_SALES_LINE_CLOSED' });
     await assert.rejects(plan({ ...firstInput, lineIndex: 0 }), { code: 'NOT_A_BOARD_SALES_LINE' });
-    await assert.rejects(plan({ ...firstInput, lineIndex: 2, recipeId: readyBoardBom }), { code: 'BOARD_PLANNED_QUANTITY_EXCEEDS_DEMAND' });
-    await assert.rejects(plan({ ...firstInput, plannedQuantity: 6 }), { code: 'BOARD_PLANNED_QUANTITY_EXCEEDS_DEMAND' });
+    await assert.rejects(plan({ ...firstInput, lineIndex: 2, recipeId: boardBom }), { code: 'ACTIVE_RECIPE_NOT_FOUND' });
     await assert.rejects(plan({ ...firstInput, plannedQuantity: 1.5 }), { code: 'WHOLE_UNIT_QUANTITY_REQUIRED' });
     await assert.rejects(plan({ ...firstInput, recipeId: moduleBom }), { code: 'ACTIVE_RECIPE_NOT_FOUND' });
     await assert.rejects(plan({ ...firstInput, outputWarehouseId: foreignWarehouse }), { code: 'INVALID_PRODUCTION_WAREHOUSE' });
@@ -119,7 +118,10 @@ test('Board sales demand is scoped, uses current uncovered quantity, and drafts 
     assert.equal((await demand(mixed)).lines[0].canPlan, true);
     assert.equal((await plan(firstInput)).duplicate, true);
     const { order: followup } = await plan({ ...firstInput, recipeId: undefined, priority: 1,
-      idempotencyKey: 'followup', plannedQuantity: 5 });
+      idempotencyKey: 'followup', plannedQuantity: 12 });
+    assert.equal(followup.plannedQuantity, 12);
+    assert.equal(followup.actualOutputQuantity, 0);
+    assert.equal((await SalesOrder.findById(mixed._id)).lines[1].quantity, 10);
     assert.equal(followup.recipeId, undefined);
     assert.equal(followup.priority, 1);
     assert.notEqual(String(followup._id), String(first._id));
@@ -138,6 +140,14 @@ test('Board sales demand is scoped, uses current uncovered quantity, and drafts 
     assert.equal(await demand(mixed), undefined);
     await assert.rejects(releaseProductionOrder(companyId, followup._id, userId), { code: 'BOARD_SALES_LINE_CLOSED' });
     assert.equal(await InventoryTransaction.countDocuments({ companyId }), 0);
+
+    const draftToCancel = await plan({ ...firstInput, lineIndex: 0, idempotencyKey: 'cancel-plan', plannedQuantity: 9 }, another);
+    const edited = await updateBoardDraft(companyId, draftToCancel.order._id, userId, { plannedQuantity: 18, priority: 1 });
+    assert.equal(edited.plannedQuantity, 18);
+    assert.equal(edited.priority, 1);
+    const cancelled = await updateBoardDraft(companyId, edited._id, userId, {}, { cancel: true });
+    assert.equal(cancelled.status, 'CANCELLED');
+    assert.equal((await demand(another)).lines[0].canPlan, true);
 
     await assert.rejects(listBoardSalesDemand(companyId, { cursor: 'bad' }), { code: 'INVALID_BOARD_SALES_CURSOR' });
     await SalesOrder.create(Array.from({ length: 40 }, (_, index) => ({

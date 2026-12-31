@@ -242,7 +242,7 @@ export function buildGatewayInventoryReceiptInput({
   const cleanBatchNo = normalizeCode(batchNo) || `GW-${productionDate}`;
   const hasKgCatch = String(item.catchUom || '').toLowerCase() === 'kg'
     && String(item.baseUom || '').toLowerCase() !== 'kg';
-  const createsUnitTrace = Boolean(item.trackingPolicy?.serialTracked);
+  const createsUnitTrace = Boolean(item.trackingPolicy?.serialTracked) && (accepted || Number(productCode) !== 1);
   if (moduleStripCount != null && (!hasKgCatch || item.catchMode !== 'MEASURED'
     || !item.trackingPolicy?.lotTracked || createsUnitTrace)) {
     throw new AppError('Gateway Module Strip items require measured kg and lot tracking without serials', {

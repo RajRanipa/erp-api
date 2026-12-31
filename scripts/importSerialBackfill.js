@@ -6,6 +6,7 @@ import Company from '../models/Company.js';
 import InventoryBalance from '../models/InventoryBalance.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
+import ItemFamily from '../models/ItemFamily.js';
 import ItemMaster from '../models/ItemMaster.js';
 import Warehouse from '../models/Warehouse.js';
 import { generateInventorySerialBatch } from '../utils/serialNumber.js';
@@ -98,6 +99,9 @@ try {
         status: 'OPEN',
       }).lean();
       if (!lot) throw new Error('Open inventory lot was not found');
+      if (lot.qualityStatus === 'REJECTED' && await ItemFamily.exists({
+        companyId: item.companyId, _id: item.familyId, code: 'BLANKET',
+      })) throw new Error('NC rolls are tracked by product count and total weight');
       if (Math.abs(Number(lot.originalQuantity) - Number(lot.onHandQuantity)) > 0.000001) {
         throw new Error('Lot has historical issues; automatic opening-stock backfill is unsafe');
       }
@@ -167,8 +171,8 @@ try {
               specifications,
             },
           })), { session, ordered: true });
-          await InventoryLot.updateOne(
-            { _id: lot._id },
+          const lotUpdate = await InventoryLot.updateOne(
+            { _id: lot._id, companyId: item.companyId, qualityStatus: lot.qualityStatus },
             { $set: {
               campaignId: campaign?._id || lot.campaignId || null,
               originalCatchQuantity: totalWeight,
@@ -176,6 +180,7 @@ try {
             } },
             { session },
           );
+          if (!lotUpdate.matchedCount) throw new Error('Lot quality changed during serial backfill');
           await InventoryBalance.updateOne(
             { _id: balances[0]._id },
             { $set: { catchOnHand: totalWeight, catchUom: item.catchUom || 'kg' } },
