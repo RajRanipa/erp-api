@@ -318,10 +318,10 @@ function dispatchWindow(campaign, electricity, now) {
   };
 }
 
-const lineQuantityStages = itemIds => [
+const lineQuantityStages = (itemIds, quantity = '$lines.quantity') => [
   { $unwind: '$lines' },
   { $match: { 'lines.itemId': { $in: itemIds } } },
-  { $group: { _id: '$lines.itemId', quantity: { $sum: '$lines.quantity' } } },
+  { $group: { _id: '$lines.itemId', quantity: { $sum: quantity } } },
 ];
 
 async function targetBalances(companyId, targets, window) {
@@ -344,8 +344,9 @@ async function targetBalances(companyId, targets, window) {
         from: DispatchOrder.collection.name, localField: 'dispatchOrderId', foreignField: '_id', as: 'fulfilled',
         pipeline: [{ $match: { companyId: company, status: 'COMPLETED' } }, { $project: { _id: 1 } }],
       } },
-      { $match: { 'fulfilled.0': { $exists: false } } },
-      ...lineQuantityStages(itemIds),
+      // Legacy orders had one all-or-nothing load and no per-line progress.
+      { $match: { $or: [{ hasAssignableQuantity: { $exists: true } }, { 'fulfilled.0': { $exists: false } }] } },
+      ...lineQuantityStages(itemIds, { $subtract: ['$lines.quantity', { $ifNull: ['$lines.dispatchedQuantity', 0] }] }),
     ]),
     window.start && window.start <= window.end ? DispatchOrder.aggregate([
       { $match: {

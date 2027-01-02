@@ -17,7 +17,8 @@ import { plannedDispatchPacks, postIssueInSession, runTransaction } from './inve
 import { dispatchPackingFilter, hasPinnedPacking, isSingleBasePacking,
   matchesBomPackingLot, pinnedPackingId } from './itemPackingOptionService.js';
 import { mobilePushConfigured, queueMobileAlert } from './mobilePushService.js';
-import { releaseSalesReservations } from './salesStockReservationService.js';
+import { releaseSalesReservations, reserveSalesStock } from './salesStockReservationService.js';
+import { registerLegacyLoad, roundQty, salesLineIndex, salesLineProgress } from './salesDispatchProgress.js';
 
 const fail = (message, statusCode = 400, code = 'INVALID_DISPATCH') =>
   new AppError(message, { statusCode, code });
@@ -104,6 +105,7 @@ export async function createDispatch(actor, input, { session = null, salesOrderI
     if (!validOrderQuantity(row?.quantity)) throw fail('Enter a positive quantity for every item');
     return {
       itemId: requireId(row.itemId, 'item'), quantity: row.quantity,
+      ...(salesOrderId && { salesLineIndex: row.salesLineIndex }),
       lotNo: text(row.lotNo, 120, 'stock lot', false),
       packingKey: text(row.packingKey, 180, 'packing key', false),
       ...(salesOrderId && hasPinnedPacking(row) && { packingOptionId: row.packingOptionId,
@@ -201,7 +203,7 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
   const { companyId, warehouseId } = order;
   const products = ItemMaster.find({ companyId, _id: { $in: order.lines.map(line => line.itemId) } })
     .select('name sku attributes baseUom').lean();
-  let packing;
+  let packing, sale;
   const pickPacksByLine = new Map();
   if (order.status === 'COMPLETED') {
     const transactions = await InventoryTransaction.find({ companyId, _id: { $in: order.transactionIds } })
@@ -217,9 +219,9 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
     const lots = transactions.flatMap(row => row.entries.flatMap(entry => entry.allocations.map(allocation => allocation.lotId)));
     packing = InventoryLot.find({ companyId, warehouseId, _id: { $in: lots } }).select('itemId packingLabel').lean();
   } else if (order.status === 'ASSIGNED') {
-    const sale = order.salesOrderId && await SalesOrder.findOne({
-      companyId, _id: order.salesOrderId, dispatchOrderId: order._id,
-    }).select('lines.reservations').lean();
+    sale = order.salesOrderId && await SalesOrder.findOne({
+      companyId, _id: order.salesOrderId,
+    }).select('lines.reservations lines.itemId lines.packingOptionId lines.packingBomId').lean();
     const heldLots = (sale?.lines || []).flatMap(line => (line.reservations || []).map(row => row.lotId));
     packing = InventoryLot.aggregate([
       { $match: { companyId, warehouseId, status: 'OPEN', qualityStatus: 'AVAILABLE',
@@ -237,7 +239,8 @@ export async function getDispatchLoadDetails(actor, id, office = false) {
   }
   const plannedPacks = order.status === 'ASSIGNED' ? Promise.all(order.lines.map(async line => {
     if (hasPinnedPacking(line) && !needsScan(line) && !isSingleBasePacking(line)) {
-      pickPacksByLine.set(dispatchLineKey(line), await plannedDispatchPacks(companyId, warehouseId, line));
+      const holds = sale?.lines[salesLineIndex(sale.lines, line)]?.reservations;
+      pickPacksByLine.set(dispatchLineKey(line), await plannedDispatchPacks(companyId, warehouseId, line, holds));
     }
   })) : null;
   const [items, lots, claimStatus] = await Promise.all([products, packing,
@@ -325,7 +328,15 @@ export async function captureScan(actor, id, code, { summary = false } = {}) {
       // simultaneous barcode quality rejection cannot race the scan.
       const serial = await InventorySerial.findOneAndUpdate({ companyId: actor.companyId, serialNo,
         qualityStatus: 'ACCEPTED', state: 'AVAILABLE' }, { $inc: { __v: 1 } }, { session, timestamps: false }).lean();
-      if (!serial) throw fail('Accepted product serial was not found in this company', 404, 'DISPATCH_SERIAL_NOT_FOUND');
+      if (!serial) {
+        const sold = await InventorySerial.exists({ companyId: actor.companyId, serialNo, state: 'SOLD' }).session(session);
+        if (sold && await DispatchSerialClaim.exists({ _id: sold._id, companyId: actor.companyId,
+          state: { $ne: 'RESERVED' } }).session(session)) throw serialAlreadyDispatched();
+        throw fail('Accepted product serial was not found in this company', 404, 'DISPATCH_SERIAL_NOT_FOUND');
+      }
+      if (order.salesOrderId && String(serial.warehouseId) !== String(order.warehouseId)) {
+        throw fail('This label belongs to another warehouse.', 409, 'WRONG_DISPATCH_PACKING');
+      }
       const item = String(serial.itemId);
       const candidates = order.lines.filter(row => String(row.itemId) === item && needsScan(row));
       let line = candidates[0];
@@ -402,6 +413,69 @@ export function dispatchIsFullyScanned(lines, scans) {
     && required.every(line => counts.get(dispatchLineKey(line)) === line.quantity);
 }
 
+async function linkedSale(order, session) {
+  if (!order.salesOrderId) return null;
+  const sale = await SalesOrder.findOne({ _id: order.salesOrderId, companyId: order.companyId, cancelledAt: null,
+    $or: [{ dispatchOrderId: order._id }, { dispatchOrderIds: order._id }],
+  }).session(session);
+  if (!sale) throw fail('The originating sales order is missing or no longer linked to this truck.', 409, 'SALES_ORDER_DISPATCH_MISSING');
+  registerLegacyLoad(sale, order);
+  return sale;
+}
+
+function closeTruckLine(sale, row, completed) {
+  const line = sale.lines[salesLineIndex(sale.lines, row)];
+  if (!(line.assignedQuantity >= row.quantity) || (completed && salesLineProgress(line).remainingQuantity < row.quantity)) {
+    throw fail('Truck quantities do not match the remaining sales order. No stock was issued.', 409, 'SALES_DISPATCH_QUANTITY_EXCEEDED');
+  }
+  line.assignedQuantity = roundQty(line.assignedQuantity - row.quantity);
+  if (completed) line.dispatchedQuantity = roundQty((line.dispatchedQuantity || 0) + row.quantity);
+  return line;
+}
+
+async function releaseTruckHolds(companyId, salesLine, loadLine, warehouseId, serialLots, session) {
+  const holds = (salesLine.reservations || []).map(entry => entry.toObject());
+  if (!holds.length) return null;
+  const local = holds.filter(entry => String(entry.warehouseId) === String(warehouseId));
+  const kept = holds.filter(entry => String(entry.warehouseId) !== String(warehouseId));
+  const released = [];
+  const wholePacks = !needsScan(loadLine) && hasPinnedPacking(loadLine) && !isSingleBasePacking(loadLine);
+  let toRelease = loadLine.quantity;
+  // Free exactly the scanned lots first; a single lot may contain many labels.
+  for (const entry of local) {
+    const key = String(entry.lotId);
+    const count = Math.min(entry.quantity, serialLots.get(key) || 0);
+    if (!count) continue;
+    released.push({ ...entry, quantity: count });
+    entry.quantity = roundQty(entry.quantity - count);
+    serialLots.set(key, roundQty(serialLots.get(key) - count));
+    toRelease = roundQty(toRelease - count);
+  }
+  for (const entry of local) {
+    // The whole-pack allocator may need a non-FIFO combination of sizes.
+    // Make this order's local packs available to it and re-hold the residual.
+    const count = wholePacks ? entry.quantity : Math.min(entry.quantity, Math.max(0, toRelease));
+    if (count) released.push({ ...entry, quantity: count });
+    if (count < entry.quantity) kept.push({ ...entry, quantity: roundQty(entry.quantity - count) });
+    toRelease = roundQty(toRelease - count);
+  }
+  // Production can reserve newly finished stock in another warehouse after
+  // this truck was assigned. Never leave a fully shipped sale holding stock.
+  const finalHolds = [];
+  let excess = Math.max(0, roundQty(kept.reduce((sum, entry) => sum + entry.quantity, 0)
+    - salesLineProgress(salesLine).remainingQuantity));
+  for (const entry of kept) {
+    const count = Math.min(excess, entry.quantity);
+    if (count) released.push({ ...entry, quantity: count });
+    if (count < entry.quantity) finalHolds.push({ ...entry, quantity: roundQty(entry.quantity - count) });
+    excess = roundQty(excess - count);
+  }
+  await releaseSalesReservations(companyId, [{ reservations: released }], session);
+  salesLine.reservations = finalHolds.length ? finalHolds : undefined;
+  if (!wholePacks || toRelease >= 0) return null;
+  return { ...salesLine.toObject(), quantity: -toRelease, dispatchedQuantity: 0, reservations: [] };
+}
+
 export async function completeDispatch(actor, id, { confirmUnserialized = false } = {}) {
   try {
     return await runTransaction(async session => {
@@ -423,13 +497,20 @@ export async function completeDispatch(actor, id, { confirmUnserialized = false 
       }
       await reserveDispatchSerials(order, order.scans.map(scan => scan.serialId), session);
       const transactions = [];
-      const sale = order.salesOrderId && await SalesOrder.findOne({
-        _id: order.salesOrderId, companyId: actor.companyId, dispatchOrderId: order._id,
-      }).session(session);
-      if (sale) await releaseSalesReservations(actor.companyId, sale.lines, session);
+      const sale = await linkedSale(order, session);
+      const serials = sale && order.scans.length ? await InventorySerial.find({ companyId: actor.companyId,
+        _id: { $in: order.scans.map(scan => scan.serialId) } }).select('lotId').session(session).lean() : [];
+      const lotBySerial = new Map(serials.map(entry => [String(entry._id), String(entry.lotId)]));
       for (const line of order.lines) {
         const needsPinnedPacking = hasPinnedPacking(line);
         const serialIds = needsScan(line) ? order.scans.filter(scan => dispatchLineKey(scan) === dispatchLineKey(line)).map(scan => scan.serialId) : null;
+        const serialLots = new Map();
+        for (const serialId of serialIds || []) {
+          const key = lotBySerial.get(String(serialId));
+          serialLots.set(key, (serialLots.get(key) || 0) + 1);
+        }
+        const salesLine = sale && closeTruckLine(sale, line, true);
+        const rehold = salesLine && await releaseTruckHolds(actor.companyId, salesLine, line, order.warehouseId, serialLots, session);
         const result = await postIssueInSession(actor.companyId, actor.userId, {
           itemId: line.itemId, warehouseId: order.warehouseId, quantity: line.quantity,
           ...(line.lotNo ? { lotNo: line.lotNo } : {}),
@@ -442,6 +523,13 @@ export async function completeDispatch(actor, id, { confirmUnserialized = false 
           serialIds,
         } : undefined);
         transactions.push(result.transaction._id);
+        if (rehold) {
+          await reserveSalesStock(actor.companyId, [rehold], session, { warehouseId: order.warehouseId });
+          if (roundQty(rehold.reservations.reduce((sum, row) => sum + row.quantity, 0)) !== rehold.quantity) {
+            throw fail('This truck would break the stock reservation for the remaining packs.', 409, 'SALES_RESERVATION_CONFLICT');
+          }
+          salesLine.reservations = [...(salesLine.reservations || []), ...rehold.reservations];
+        }
       }
       order.transactionIds = transactions;
       order.status = 'COMPLETED';
@@ -466,12 +554,19 @@ export function cancelDispatch(actor, id) {
   return mongoose.connection.transaction(async session => {
     const order = await getDispatch(actor, id, true, session);
     requireOpen(order);
+    const sale = await linkedSale(order, session);
     await DispatchSerialClaim.deleteMany(reservationsOf(order), { session });
     order.status = 'CANCELLED';
     await order.save({ session });
-    if (order.salesOrderId) {
-      await SalesOrder.updateOne({ _id: order.salesOrderId, companyId: actor.companyId, dispatchOrderId: order._id },
-        { $set: { dispatchOrderId: null } }, { session });
+    if (sale) {
+      for (const line of order.lines) closeTruckLine(sale, line, false);
+      sale.hasAssignableQuantity = true;
+      if (String(sale.dispatchOrderId) === String(order._id)) {
+        const latest = await DispatchOrder.findOne({ companyId: actor.companyId, salesOrderId: order.salesOrderId,
+          status: { $ne: 'CANCELLED' } }).sort({ createdAt: -1, _id: -1 }).select('_id').session(session).lean();
+        sale.dispatchOrderId = latest?._id || null;
+      }
+      await sale.save({ session });
     }
     return order;
   });

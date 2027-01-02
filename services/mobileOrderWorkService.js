@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import DispatchOrder from '../models/DispatchOrder.js';
 import SalesOrder from '../models/SalesOrder.js';
+import { awaitingDispatchFilter } from './salesDispatchProgress.js';
 import { AppError } from '../utils/errorHandler.js';
 import { permissionImplies } from './accessControlService.js';
 
@@ -18,7 +19,7 @@ export const orderWork = Object.freeze({
   sales: {
     permission: 'salesorders:manage',
     model: SalesOrder,
-    pending: () => ({ cancelledAt: null, dispatchOrderId: null }),
+    pending: () => awaitingDispatchFilter,
   },
   dispatch: {
     permission: 'dispatch:execute',

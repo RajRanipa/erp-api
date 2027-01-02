@@ -16,7 +16,17 @@ These workflows cover domestic INR sales for a regular GST supplier using forwar
 
 Only office users with appropriate grants can open the sales book. The owner has access. Assign **sales:read** for reports and vouchers, **sales:post** for posting and linking, **sales:reverse** for reversals, **sales:close** for permanent closure through a past date and **sales:gst** for external submission. Each of these grants includes reading the book. Sales order and dispatch access stay independent. Period closure affects this sales book only, including reversals. It has no reopen function.
 
-## Preflight
+## Deliver one sales order in multiple trucks
+
+In **Sales Orders**, open the order and assign a truck, warehouse and loader. Enter only the quantities for that vehicle, in the sales line's unit and packing choice. Assignment does not issue stock. For 300 rolls, assign 180 to the first vehicle; the other 120 can be assigned to a second vehicle now or later. Cancelling an open truck frees its assigned quantity, not quantities already shipped.
+
+In the warehouse app, open the assigned vehicle. The loading target is that truck's quantity, not the full order. Scan serialized rolls; confirm physical quantities for unlabelled items. A pending phone scan is not a server confirmation. Reconnect and sync all pending scans before completing the truck. If a request timed out after the server recorded a scan, retrying that same label on that truck does not count it twice.
+
+Completing truck one issues 180 rolls and leaves the sales order **Partially dispatched**. Completing truck two issues the final 120 and marks the order **Dispatched**. Reopening or retrying completion does not create a second stock issue. For dispatch-first billing, select each completed truck separately. Matching one bill-first invoice to several trucks is not supported.
+
+Developer verification: with the [disposable local replica set](./local-performance-checkpoint.md) running, use `DISPATCH_LOCAL_MONGO_TEST=1 node --test --test-concurrency=1 test/dispatchMongo.test.js test/partialDispatchConcurrencyMongo.test.js test/itemDeletionBlockersMongo.test.js` from `backend-api`. These tests use generated orders, stock and users on loopback, not the configured ERP database.
+
+## Before posting a sales voucher
 
 1. Check INR and Indian addresses on the company and customer. Set the supplier GSTIN, billing address with city, state and PIN, and customer registration details in Business Partners. Check that blanket items are sellable with a base unit of roll. Quantity comes from dispatch for completed loads. Bill-first quantities use whole rolls. There is no reservation when billing.
 2. Verify the customer, place of supply, delivery address, HSN or SAC, rates, discount and applicable tax with your accountant. Place of supply is editable because billing state alone cannot determine every transaction. Customer credit terms supply an initial due date. GSTIN format checks do not prove active registration. GST rates are entered by the operator. The system does not infer them from HSN.

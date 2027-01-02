@@ -15,6 +15,8 @@ const line = new Schema({
   attributes: [Schema.Types.Mixed],
   quantity: { type: Number, required: true, min: 0.000001 },
   serialTracked: Boolean,
+  assignedQuantity: { type: Number, min: 0 },
+  dispatchedQuantity: { type: Number, min: 0 },
   packingOptionId: { type: Schema.Types.ObjectId, ref: 'ItemPackingOption' },
   packingBomId: ref('ManufacturingRecipe', false),
   approvedBaseKeys: { type: [String], default: undefined },
@@ -36,6 +38,9 @@ const order = new Schema({
   requiresCustomerSetup: { type: Boolean, default: false },
   createdBy: ref('User'),
   dispatchOrderId: { ...ref('DispatchOrder', false), default: null },
+  dispatchOrderIds: { type: [Schema.Types.ObjectId], default: undefined, ref: 'DispatchOrder' },
+  hasAssignableQuantity: Boolean,
+  dispatchAssignmentVersion: { type: Number, select: false },
   cancelledAt: { type: Date, default: null },
   cancelledBy: ref('User', false),
   boardPlanningVersion: { type: Number, select: false },
@@ -48,7 +53,11 @@ const order = new Schema({
 }, { timestamps: true });
 
 order.index({ companyId: 1, number: 1 }, { unique: true });
+order.index({ companyId: 1, 'lines.itemId': 1, _id: -1 });
+order.index({ companyId: 1, 'lines.packingItemId': 1, _id: -1 },
+  { partialFilterExpression: { 'lines.packingItemId': { $exists: true } } });
 order.index({ companyId: 1, createdAt: -1 });
 order.index({ companyId: 1, createdBy: 1, createdAt: -1 });
 order.index({ companyId: 1, dispatchOrderId: 1, cancelledAt: 1 });
+order.index({ companyId: 1, hasAssignableQuantity: 1, cancelledAt: 1, createdAt: -1 });
 export default mongoose.model('SalesOrder', order);

@@ -40,6 +40,7 @@ schema.index({ companyId: 1, requestId: 1 }, { unique: true });
 schema.index({ companyId: 1, reversalOf: 1 }, { unique: true, partialFilterExpression: { reversalOf: { $type: 'objectId' } } });
 schema.index({ companyId: 1, date: -1, createdAt: -1 });
 schema.index({ companyId: 1, customerId: 1, date: 1 });
+schema.index({ companyId: 1, 'lines.itemId': 1, _id: -1 });
 schema.index({ companyId: 1, invoiceId: 1, date: 1 });
 
 function immutable() { throw new Error('Sales vouchers are immutable. Post a reversal.'); }

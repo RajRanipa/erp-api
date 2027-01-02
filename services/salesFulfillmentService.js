@@ -47,8 +47,9 @@ export async function assessSalesFulfillment(companyId, orders, session, { board
   const tenantId = new mongoose.Types.ObjectId(String(companyId));
   const lots = await availableLots(tenantId, itemIds, session);
   const existingOrders = orders.filter(order => order._id && !order.cancelledAt);
-  const awaitingDispatch = existingOrders.filter(order => !order.dispatchOrderId).map(order => order._id);
-  const dispatchAssigned = existingOrders.filter(order => order.dispatchOrderId).map(order => order._id);
+  const canAssign = order => order.hasAssignableQuantity ?? !order.dispatchOrderId;
+  const awaitingDispatch = existingOrders.filter(canAssign).map(order => order._id);
+  const dispatchAssigned = existingOrders.filter(order => !canAssign(order)).map(order => order._id);
   const production = await ProductionOrder.aggregate([
     { $match: { companyId: tenantId, outputItemId: { $in: itemIds }, status: { $in: activeProductionOrderStatuses }, $or: [
       { sourceSalesOrderId: null },
@@ -102,7 +103,7 @@ export async function assessSalesFulfillment(companyId, orders, session, { board
     for (const index of indexes) {
       const line = order.lines[index];
       const itemId = String(line.itemId);
-      let shortage = Math.max(0, roundQuantity(line.quantity
+      let shortage = Math.max(0, roundQuantity(line.quantity - (line.dispatchedQuantity || 0)
         - (line.reservations || []).reduce((total, row) => total + row.quantity, 0)));
       for (const lot of lotsByItem.get(itemId) || []) {
         if (!shortage) break;

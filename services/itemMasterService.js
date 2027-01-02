@@ -13,6 +13,13 @@ import InventoryTransaction from '../models/InventoryTransaction.js';
 import ManufacturingRecipe from '../models/ManufacturingRecipe.js';
 import ItemPackingOption from '../models/ItemPackingOption.js';
 import ProductionOrder from '../models/ProductionOrder.js';
+import SalesOrder from '../models/SalesOrder.js';
+import DispatchOrder from '../models/DispatchOrder.js';
+import SalesVoucher from '../models/SalesVoucher.js';
+import PurchaseOrder from '../models/PurchaseOrder.js';
+import GoodsReceipt from '../models/GoodsReceipt.js';
+import PurchaseInvoice from '../models/PurchaseInvoice.js';
+import PurchaseReturn from '../models/PurchaseReturn.js';
 import { AppError } from '../utils/errorHandler.js';
 import { formatDisplayName, formatShotName, formatUserForDisplay } from '../utils/displayName.js';
 import {
@@ -717,22 +724,49 @@ const deletionDependencyChecks = Object.freeze([
   },
 ]);
 
+// Look at open, completed and cancelled documents, including lines that
+// reference the SKU only as packing. Keep a bounded preview for the dialog.
+const commercialReferences = [
+  [SalesOrder, 'SALES_ORDERS', 'Sales orders', 'number', '/sales-orders', ['lines.itemId', 'lines.packingItemId']],
+  [DispatchOrder, 'DISPATCH_ORDERS', 'Dispatch orders', 'reference', '/inventory/dispatch', ['lines.itemId', 'lines.packingItemId', 'scans.itemId']],
+  [SalesVoucher, 'SALES_VOUCHERS', 'Sales vouchers', 'number', '/sales', ['lines.itemId']],
+  [PurchaseOrder, 'PURCHASE_ORDERS', 'Purchase orders', 'poNumber', '/procurement/orders', ['lines.itemId']],
+  [GoodsReceipt, 'GOODS_RECEIPTS', 'Goods receipts', 'grnNumber', '/procurement/receipts', ['lines.itemId']],
+  [PurchaseInvoice, 'PURCHASE_INVOICES', 'Purchase invoices', 'invoiceNumber', '/procurement/invoices', ['lines.itemId', 'variances.itemId']],
+  [PurchaseReturn, 'PURCHASE_RETURNS', 'Purchase returns', 'returnNumber', '/procurement/returns', ['lines.itemId']],
+];
+
+async function commercialDeletionBlockers(companyId, itemId) {
+  return Promise.all(commercialReferences.map(async ([Model, code, label, field, path, keys]) => {
+    const matches = keys.map(key => ({ [key]: itemId }));
+    const filter = { companyId, ...(matches.length === 1 ? matches[0] : { $or: matches }) };
+    const rows = await Model.find(filter).select(Model === DispatchOrder ? field + ' vehicleNo' : field)
+      .sort({ _id: -1 }).limit(6).lean();
+    const count = rows.length < 6 ? rows.length : await Model.countDocuments(filter);
+    return { code, label, count, documents: rows.slice(0, 5).map(row => ({
+      id: row._id, number: [row[field] || String(row._id), row.vehicleNo].filter(Boolean).join(' · '),
+      href: path + '/' + row._id,
+    })) };
+  }));
+}
+
 export async function assessItemMasterDeletion(companyId, itemId, includePackingVersion = false) {
   const item = await ItemMaster.findOne({ _id: itemId, companyId })
     .select(includePackingVersion ? '_id sku name status +packingWriteVersion' : '_id sku name status')
     .lean();
   if (!item) throw fail('Item was not found', 404, 'ITEM_MASTER_NOT_FOUND');
 
-  const counts = await Promise.all(
-    deletionDependencyChecks.map(check => check.count(companyId, item._id)),
-  );
+  const [counts, documents] = await Promise.all([
+    Promise.all(deletionDependencyChecks.map(check => check.count(companyId, item._id))),
+    commercialDeletionBlockers(companyId, item._id),
+  ]);
   const blockers = deletionDependencyChecks
     .map((check, index) => ({
       code: check.code,
       label: check.label,
       count: counts[index],
     }))
-    .filter(check => check.count > 0);
+    .concat(documents).filter(check => check.count > 0);
 
   if (!isPermanentlyDeletableItemStatus(item.status)) {
     blockers.unshift({

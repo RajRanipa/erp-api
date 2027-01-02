@@ -128,5 +128,8 @@ PurchaseInvoiceSchema.index(
 PurchaseInvoiceSchema.index({ companyId: 1, status: 1, invoiceDate: -1, _id: -1 });
 PurchaseInvoiceSchema.index({ companyId: 1, purchaseOrderId: 1, invoiceDate: -1 });
 PurchaseInvoiceSchema.index({ companyId: 1, dueDate: 1, status: 1 });
+PurchaseInvoiceSchema.index({ companyId: 1, 'lines.itemId': 1, _id: -1 });
+PurchaseInvoiceSchema.index({ companyId: 1, 'variances.itemId': 1, _id: -1 },
+  { partialFilterExpression: { 'variances.itemId': { $exists: true } } });
 
 export default mongoose.model('PurchaseInvoice', PurchaseInvoiceSchema);

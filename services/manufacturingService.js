@@ -20,6 +20,7 @@ import {
 import { AppError } from '../utils/errorHandler.js';
 import { validOrderQuantity, validateOrderLineQuantities } from './dispatchService.js';
 import { assessSalesFulfillment } from './salesFulfillmentService.js';
+import { awaitingDispatchFilter, salesLineProgress } from './salesDispatchProgress.js';
 import { reserveSalesStock } from './salesStockReservationService.js';
 import { approvedPackingKey } from './itemPackingOptionService.js';
 import { queueBoardWorkAlert } from './boardNotifications.js';
@@ -507,14 +508,14 @@ async function saveProductionDraft(companyId, actorId, input, { output, plannedQ
   return order;
 }
 
-const openSalesOrder = { cancelledAt: null, dispatchOrderId: null };
-
 // The write arbitrates changes with Sales Orders and dispatch. Planning and
 // release never operate on a sales order that closed in a concurrent request.
-function lockOpenBoardSale(companyId, id, session) {
-  return SalesOrder.findOneAndUpdate({ companyId, _id: id, ...openSalesOrder },
+async function lockOpenBoardSale(companyId, id, session, lineIndex) {
+  const order = await SalesOrder.findOneAndUpdate({ companyId, _id: id, ...awaitingDispatchFilter },
     { $inc: { boardPlanningVersion: 1 } }, { new: true, session, timestamps: false })
     .select('number lines').lean();
+  const line = order?.lines[lineIndex];
+  return line && salesLineProgress(line).assignableQuantity > 0 ? order : null;
 }
 
 export async function updateBoardDraft(companyId, orderId, actorId, input, { cancel = false } = {}) {
@@ -530,7 +531,7 @@ export async function updateBoardDraft(companyId, orderId, actorId, input, { can
     } else {
       const quantity = boardCount(input.plannedQuantity, 'planned quantity');
       if (!validOrderQuantity(quantity) || ![1, 2, 3].includes(input.priority)) throw fail('Enter a valid quantity and priority.');
-      if (order.sourceSalesOrderId && !await lockOpenBoardSale(companyId, order.sourceSalesOrderId, session)) {
+      if (order.sourceSalesOrderId && !await lockOpenBoardSale(companyId, order.sourceSalesOrderId, session, order.sourceSalesOrderLineIndex)) {
         throw fail('This sales line is no longer awaiting dispatch.', 409, 'BOARD_SALES_LINE_CLOSED');
       }
       const scale = quantity / order.plannedQuantity;
@@ -552,12 +553,12 @@ export async function listSalesProductionWork(companyId, { cursor, family: famil
   const code = normalizeCode(familyCode);
   if (!/^[A-Z][A-Z0-9_]{1,39}$/.test(code)) throw fail('Choose a product family.');
   const isBoard = code === 'BOARD';
-  const filter = { companyId, ...openSalesOrder };
+  const filter = { companyId, ...awaitingDispatchFilter };
   if (cursor != null) {
     const parts = typeof cursor === 'string' && /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)_([a-f\d]{24})$/i.exec(cursor);
     const date = parts && new Date(parts[1]);
     if (!date || !Number.isFinite(date.getTime())) throw fail('Invalid Board sales cursor.', 400, 'INVALID_BOARD_SALES_CURSOR');
-    filter.$or = [{ createdAt: { $lt: date } }, { createdAt: date, _id: { $lt: parts[2] } }];
+    filter.$and = [{ $or: [{ createdAt: { $lt: date } }, { createdAt: date, _id: { $lt: parts[2] } }] }];
   }
   const family = await ItemFamily.findOne({ companyId, code }).select('_id').lean();
   if (!family) return { orders: [], nextCursor: null };
@@ -565,8 +566,16 @@ export async function listSalesProductionWork(companyId, { cursor, family: famil
   if (!items.length) return { orders: [], nextCursor: null };
   const itemById = new Map(items.map(item => [String(item._id), item]));
   const limit = 40;
-  const matches = await SalesOrder.find({ ...filter, 'lines.itemId': { $in: items.map(item => item._id) } })
-    .select('number createdAt requestedDispatchDate lines').sort({ createdAt: -1, _id: -1 }).limit(limit + 1).lean();
+  const itemIds = items.map(item => item._id);
+  // Exclude orders with only other families left *before* limiting a page.
+  const matches = await SalesOrder.find({ ...filter, 'lines.itemId': { $in: itemIds },
+    $expr: { $anyElementTrue: [{ $map: { input: '$lines', as: 'line', in: { $and: [
+      { $in: ['$$line.itemId', itemIds] },
+      { $gt: ['$$line.quantity', { $add: [{ $ifNull: ['$$line.assignedQuantity', 0] },
+        { $ifNull: ['$$line.dispatchedQuantity', 0] }] }] },
+    ] } } }] },
+  })
+    .select('number createdAt requestedDispatchDate lines hasAssignableQuantity dispatchOrderId').sort({ createdAt: -1, _id: -1 }).limit(limit + 1).lean();
   const page = matches.slice(0, limit);
   if (!page.length) return { orders: [], nextCursor: null };
   const [assessments, plans] = await Promise.all([
@@ -588,9 +597,11 @@ export async function listSalesProductionWork(companyId, { cursor, family: famil
   return {
     orders: page.map(({ _id, number, createdAt, requestedDispatchDate, lines }, index) => ({
       _id, number, createdAt, requestedDispatchDate,
-      lines: lines.flatMap(({ itemId, name, sku, baseUom, attributes, quantity, packingLabel }, lineIndex) => {
+      lines: lines.flatMap((line, lineIndex) => {
+        const { itemId, name, sku, baseUom, attributes, packingLabel } = line;
+        const { assignableQuantity: quantity } = salesLineProgress(line);
         const item = itemById.get(String(itemId));
-        if (!item) return [];
+        if (!item || quantity <= 0) return [];
         const work = assessments[index];
         const key = `${_id}:${lineIndex}`;
         const plan = planByLine.get(key);
@@ -604,12 +615,12 @@ export async function listSalesProductionWork(companyId, { cursor, family: famil
           }
           productionOrder = { ...summary, stageQuantities };
         }
-        const suggestedQuantity = work.lineQuantitiesToPlan[lineIndex];
+        const suggestedQuantity = Math.min(quantity, work.lineQuantitiesToPlan[lineIndex]);
         return [{ lineIndex, itemId, name, sku, baseUom, attributes, quantity, packingLabel,
           fulfillmentStatus: work.lineStatuses[lineIndex], suggestedQuantity, productionOrder,
           canPlan: isBoard && !activePlans.has(key) && item.status === 'active' && item.capabilities?.manufacturable === true && suggestedQuantity > 0 }];
       }),
-    })),
+    })).filter(row => row.lines.length),
     nextCursor: matches.length > limit ? `${last.createdAt.toISOString()}_${last._id}` : null,
   };
 }
@@ -641,7 +652,7 @@ export async function planBoardSalesLine(companyId, salesOrderId, actorId, input
     result = await runTransaction(async session => {
       const previous = await ProductionOrder.findOne(replayFilter).session(session).lean();
       if (previous) return matchPlan(previous);
-      const order = await lockOpenBoardSale(companyId, salesOrderId, session);
+      const order = await lockOpenBoardSale(companyId, salesOrderId, session, lineIndex);
       const line = order?.lines[lineIndex];
       if (!line) throw fail('This sales line is not awaiting dispatch.', 409, 'BOARD_SALES_LINE_CLOSED');
       if (await ProductionOrder.exists({ ...lineFilter, status: { $in: activeProductionOrderStatuses } }).session(session)) {
@@ -725,7 +736,7 @@ export async function releaseProductionOrder(companyId, orderId, actorId, input 
     if (!order) throw fail('Production Order was not found', 404, 'PRODUCTION_ORDER_NOT_FOUND');
     if (['RELEASED', 'IN_PROGRESS'].includes(order.status)) return;
     if (order.status !== 'DRAFT') throw fail('Only a Draft Production Order can be released', 409, 'ORDER_NOT_DRAFT');
-    if (order.sourceSalesOrderId && !await lockOpenBoardSale(companyId, order.sourceSalesOrderId, session)) {
+    if (order.sourceSalesOrderId && !await lockOpenBoardSale(companyId, order.sourceSalesOrderId, session, order.sourceSalesOrderLineIndex)) {
       throw fail('This sales order is no longer awaiting dispatch. Its Board draft cannot be released.',
         409, 'BOARD_SALES_LINE_CLOSED');
     }

@@ -96,7 +96,8 @@ export async function salesDispatch({ companyId }, dispatchId, session = null) {
   if (!d) throw invalid('Select a completed dispatch that has not already been billed.', 409);
   let customer = null;
   if (d.salesOrderId) {
-    const order = await SalesOrder.findOne({ companyId, _id: d.salesOrderId, dispatchOrderId: d._id, cancelledAt: null })
+    const order = await SalesOrder.findOne({ companyId, _id: d.salesOrderId, cancelledAt: null,
+      $or: [{ dispatchOrderIds: d._id }, { dispatchOrderId: d._id }] })
       .select('customerId').session(session).lean();
     if (!order) throw invalid('The dispatch is missing its confirmed order.', 409);
     const party = await Party.findOne({ companyId, _id: order.customerId, ...customers })

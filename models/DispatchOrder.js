@@ -4,6 +4,7 @@ const { Schema } = mongoose;
 const ref = model => ({ type: Schema.Types.ObjectId, ref: model, required: true });
 
 const line = new Schema({
+  salesLineIndex: { type: Number, min: 0 },
   itemId: ref('ItemMaster'),
   sku: String,
   name: String,
@@ -57,6 +58,12 @@ const order = new Schema({
 
 order.index({ companyId: 1, assignedTo: 1, status: 1, createdAt: -1 });
 order.index({ companyId: 1, createdAt: -1 });
+order.index({ companyId: 1, salesOrderId: 1, createdAt: -1 });
+order.index({ companyId: 1, 'lines.itemId': 1, _id: -1 });
+order.index({ companyId: 1, 'lines.packingItemId': 1, _id: -1 },
+  { partialFilterExpression: { 'lines.packingItemId': { $exists: true } } });
+order.index({ companyId: 1, 'scans.itemId': 1, _id: -1 },
+  { partialFilterExpression: { 'scans.itemId': { $exists: true } } });
 order.index({ companyId: 1, status: 1, 'scans.serialId': 1 }, { partialFilterExpression: { status: 'ASSIGNED' } });
 order.index({ companyId: 1, salesInvoiceId: 1 }, { unique: true, partialFilterExpression: { salesInvoiceId: { $type: 'objectId' } } });
 

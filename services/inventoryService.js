@@ -974,16 +974,21 @@ function wholePacksForQuantity(lots, quantity) {
   throw error();
 }
 
-async function readDispatchPackLots(companyId, item, input, quantity, packingFilter, session) {
+async function readDispatchPackLots(companyId, item, input, quantity, packingFilter, session, ownedHolds = []) {
   const filter = { ...issueLotFilter(companyId, item, input), ...packingFilter };
   const lots = await InventoryLot.find(filter).select(issueLotFields + ' reservedQuantity')
     .sort({ receivedAt: 1, _id: 1 }).session(session || null).lean();
+  if (ownedHolds.length) {
+    const held = new Map();
+    for (const row of ownedHolds) held.set(String(row.lotId), (held.get(String(row.lotId)) || 0) + row.quantity);
+    for (const lot of lots) lot.reservedQuantity = Math.max(0, roundQuantity((lot.reservedQuantity || 0) - (held.get(String(lot._id)) || 0)));
+  }
   return wholePacksForQuantity(lots, quantity);
 }
 
-export async function plannedDispatchPacks(companyId, warehouseId, line) {
+export async function plannedDispatchPacks(companyId, warehouseId, line, ownedHolds) {
   try {
-    const lots = await readDispatchPackLots(companyId, { _id: line.itemId }, { warehouseId }, line.quantity, dispatchPackingFilter(line));
+    const lots = await readDispatchPackLots(companyId, { _id: line.itemId }, { warehouseId }, line.quantity, dispatchPackingFilter(line), null, ownedHolds);
     return lots.map(lot => ({ lotNo: lot.lotNo, quantity: lot.onHandQuantity }));
   } catch (error) {
     if (error.code === 'DISPATCH_WHOLE_PACKS_REQUIRED') return [];

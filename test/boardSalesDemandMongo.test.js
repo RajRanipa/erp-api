@@ -170,6 +170,14 @@ test('Board sales demand is scoped, uses current uncovered quantity, and drafts 
     assert.equal(secondPage.orders.length, 1);
     assert.equal(secondPage.nextCursor, null);
     assert.ok(firstPage.orders.every(row => String(row._id) !== String(secondPage.orders[0]._id)));
+    const split = await sale('SO-SPLIT', [line(board, 300, { dispatchedQuantity: 180 }),
+      line(readyBoard, 3, { assignedQuantity: 3 })], { dispatchOrderId: objectId(), hasAssignableQuantity: true });
+    const afterFirstTruck = (await demand(split)).lines;
+    assert.equal(afterFirstTruck.length, 1);
+    assert.equal(afterFirstTruck[0].quantity, 120);
+    assert.ok(afterFirstTruck[0].suggestedQuantity <= 120);
+    await assert.rejects(plan({ ...firstInput, lineIndex: 1, idempotencyKey: 'closed-sibling' }, split),
+      { code: 'BOARD_SALES_LINE_CLOSED' });
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

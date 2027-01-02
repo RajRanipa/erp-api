@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import express from 'express';
+import cookieParser from 'cookie-parser';
+import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import Campaign from '../models/Campaign.js';
 import { campaignHighlight } from '../controllers/campaignController.js';
 import inventoryRoutes from '../routes/inventoryRoutes.js';
+import salesOrderRoutes from '../routes/salesOrderRoutes.js';
+import dispatchRoutes from '../routes/dispatchRoutes.js';
 import DispatchOrder, { DispatchSerialClaim } from '../models/DispatchOrder.js';
 import InventoryLot from '../models/InventoryLot.js';
 import InventorySerial from '../models/InventorySerial.js';
@@ -30,6 +37,7 @@ import { recordCampaignOperation, voidCampaignOperation } from '../services/camp
 import { generateInventorySerial } from '../utils/serialNumber.js';
 import { mobilePushSettings, sendMobileTestAlert, sendOperationsPush } from '../services/mobilePushService.js';
 import { getMobileOrderWork, markMobileOrderViewed } from '../services/mobileOrderWorkService.js';
+import { salesDispatch } from '../services/salesSources.js';
 
 const id = () => new mongoose.Types.ObjectId();
 
@@ -49,8 +57,8 @@ test('sales picker view grants sales staff catalog lookup without inventory lot 
 
 test('sales confirmation and dispatch are tenant-scoped and issue stock only on completion', {
   skip: process.env.DISPATCH_LOCAL_MONGO_TEST !== '1',
-  timeout: 20000,
-}, async () => {
+  timeout: 120000,
+}, async t => {
   // Fixed loopback target and an isolated database, never the ERP connection string.
   const dbName = `orient_dispatch_test_${id()}`;
   await mongoose.connect(`mongodb://127.0.0.1:28149/${dbName}?replicaSet=orient_dispatch_test`, {
@@ -77,7 +85,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     const phoneOwner = { companyId, userId: dispatcherId, membershipId: member.insertedId, permissions: ['dispatch:execute'], tokenVersion: 0 };
     const refresh = 'test-refresh-cookie';
     const login = await RefreshToken.create({ companyId, userId: dispatcherId, membershipId: member.insertedId,
-      token: refresh, expiresAt: new Date(Date.now() + 60000) });
+      token: refresh, expiresAt: new Date(Date.now() + 300000) });
     const token = 'local-test-push-installation-token';
     await assert.rejects(mobilePushSettings(phoneOwner, refresh, { token, sales: true, dispatch: true }), { statusCode: 403 });
     await assert.rejects(mobilePushSettings({ ...phoneOwner, companyId: id() }, refresh), { statusCode: 401 });
@@ -116,8 +124,8 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
       isOwner: true, tokenVersion: 0 };
     const ownerRefresh = 'owner-refresh-for-local-test';
     const ownerDevice = 'owner-device-for-local-push-test';
-    await RefreshToken.create({ companyId, userId: owner.userId, membershipId: owner.membershipId,
-      token: ownerRefresh, expiresAt: new Date(Date.now() + 60000) });
+    const ownerLogin = await RefreshToken.create({ companyId, userId: owner.userId, membershipId: owner.membershipId,
+      token: ownerRefresh, expiresAt: new Date(Date.now() + 300000) });
     await mobilePushSettings(owner, ownerRefresh, { token: ownerDevice, sales: true, dispatch: true });
     const fakeMessages = [];
     for (const kind of ['sales', 'dispatch']) {
@@ -303,7 +311,7 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     await assert.rejects(createSalesOrder(seller, { ...saleInput, clientId: String(id()) }), { code: 'CUSTOMER_ALREADY_EXISTS' });
     await assert.rejects(getSalesOrder(office, saleId, false), { code: 'SALES_ORDER_NOT_FOUND' });
     await assert.rejects(getSalesOrder({ ...office, companyId: String(id()) }, saleId, true), { code: 'SALES_ORDER_NOT_FOUND' });
-    const dispatchInput = { clientId: String(id()), warehouseId: String(warehouseId), assignedTo: actor.userId, lines: [{ itemId: String(id()), quantity: 99 }] };
+    const dispatchInput = { clientId: String(id()), warehouseId: String(warehouseId), assignedTo: actor.userId };
     await assert.rejects(assignSalesDispatch(office, saleId, dispatchInput), { code: 'CUSTOMER_SETUP_REQUIRED' });
     await Party.updateOne({ _id: sale.customerId }, { status: 'active', lifecycleStage: 'ACTIVE' });
     await assert.rejects(assignSalesDispatch(office, saleId, dispatchInput), { code: 'CUSTOMER_SETUP_REQUIRED' });
@@ -468,6 +476,103 @@ test('sales confirmation and dispatch are tenant-scoped and issue stock only on 
     const dispatchedSale = await getSalesOrder(seller, String(countedSale._id), false);
     assert.equal(dispatchedSale.status, 'DISPATCHED');
     assert.equal(dispatchedSale.dispatch.transactionIds.length, 2);
+
+    await t.test('300 rolls over the office and warehouse HTTP APIs: 180 + 120; retries never double-issue', async t => {
+      const previousSecret = process.env.JWT_ACCESS_SECRET;
+      process.env.JWT_ACCESS_SECRET = randomUUID();
+      const app = express();
+      app.use(cookieParser(), express.json());
+      app.use('/api/sales-orders', salesOrderRoutes);
+      app.use('/api/dispatch', dispatchRoutes);
+      const server = app.listen(0, '127.0.0.1');
+      t.after(async () => {
+        if (previousSecret == null) delete process.env.JWT_ACCESS_SECRET;
+        else process.env.JWT_ACCESS_SECRET = previousSecret;
+        await new Promise(resolve => server.close(resolve));
+      });
+      await once(server, 'listening');
+      const apiFor = (user, session) => {
+        const cookie = 'accessToken=' + jwt.sign({ userId: user.userId, companyId, sid: session._id },
+          process.env.JWT_ACCESS_SECRET, { expiresIn: '5m' });
+        return async (path, body) => {
+          const response = await fetch('http://127.0.0.1:' + server.address().port + path, {
+            method: body === undefined ? 'GET' : 'POST', headers: { cookie, 'Content-Type': 'application/json' },
+            body: body === undefined ? undefined : JSON.stringify(body),
+          });
+          const result = await response.json();
+          if (!response.ok) throw Object.assign(new Error(result.message), { code: result.error?.code || result.code });
+          return result.data;
+        };
+      };
+      const officeApi = apiFor(owner, ownerLogin), warehouseApi = apiFor(phoneOwner, login);
+      const roll = id();
+      await ItemMaster.collection.insertOne({ ...pickerItem('TWO-TRUCKS'), _id: roll, baseUom: 'roll',
+        trackingPolicy: { serialTracked: true }, name: 'Two-truck test blanket' });
+      const receipt = await postReceipt(companyId, officeId, { itemId: roll, warehouseId,
+        quantity: 300, unitCost: 10, lotNo: 'TWO-TRUCKS', idempotencyKey: 'two-truck-stock' });
+      const lotId = receipt.transaction.entries[0].lotId;
+      const labels = await InventorySerial.insertMany(Array.from({ length: 300 }, () =>
+        ({ companyId, itemId: roll, lotId, warehouseId, serialNo: generateInventorySerial() })));
+      const order = await officeApi('/api/sales-orders', { clientId: String(id()), customerId: String(sale.customerId),
+        lines: [{ itemId: String(roll), quantity: 300 }] });
+      const orderId = String(order._id);
+      const input = (vehicleNo, quantity) => ({ ...dispatchInput, clientId: String(id()), vehicleNo,
+        lines: [{ lineIndex: 0, quantity }] });
+      const orderPath = '/api/sales-orders/' + orderId;
+      const truckPath = truck => '/api/dispatch/mine/' + truck;
+      const assignTruck = data => officeApi(orderPath + '/dispatch', data);
+      const complete = truck => warehouseApi(truckPath(truck) + '/complete', {});
+      const first = input('TRUCK-A', 180), second = input('TRUCK-B', 120);
+      const firstLoad = await assignTruck(first);
+      const one = String(firstLoad._id);
+      assert.equal(String((await assignTruck(first))._id), one);
+      await assert.rejects(assignTruck(input('TOO-MANY', 121)), { code: 'SALES_DISPATCH_QUANTITY_EXCEEDED' });
+      const getProgress = async () => (await officeApi(orderPath)).lines[0];
+      assert.equal((await getProgress()).assignableQuantity, 120);
+      const target = async truck => (await warehouseApi(truckPath(truck))).lines[0].quantity;
+      assert.equal(await target(one), 180);
+      const scan = (truck, label) => warehouseApi(truckPath(truck) + '/scans?summary=1', { code: label.serialNo });
+      for (const label of labels.slice(0, 180)) await scan(one, label);
+      assert.deepEqual(await scan(one, labels[0]), { added: false, scanned: 180, required: 180 });
+      const balance = async () => {
+        const { onHand, reserved, available } = await InventoryBalance.findOne({ companyId, lotId }).lean();
+        return [onHand, reserved, available];
+      };
+      assert.deepEqual(await balance(), [300, 300, 0], 'loading alone must not issue stock');
+      await Promise.all([complete(one), complete(one)]);
+      assert.deepEqual(await balance(), [120, 120, 0]);
+      const partial = await officeApi(orderPath);
+      assert.equal(partial.status, 'PARTIALLY_DISPATCHED');
+      assert.equal(partial.lines[0].dispatchedQuantity, 180);
+      assert.equal(partial.lines[0].remainingQuantity, 120);
+      assert.equal(partial.lines[0].assignableQuantity, 120);
+      const two = String((await assignTruck(second))._id);
+      assert.notEqual(one, two);
+      assert.equal(await target(two), 120);
+      await assert.rejects(scan(two, labels[0]), { code: 'SERIAL_ALREADY_DISPATCHED' });
+      await assert.rejects(complete(two), { code: 'DISPATCH_INCOMPLETE' });
+      for (const label of labels.slice(180)) await scan(two, label);
+      await complete(two);
+      await complete(two);
+      await complete(one);
+      assert.equal(String((await assignTruck(second))._id), two);
+      assert.deepEqual(await balance(), [0, 0, 0]);
+      const finished = await officeApi(orderPath);
+      assert.equal(finished.status, 'DISPATCHED');
+      assert.equal(finished.lines[0].dispatchedQuantity, 300);
+      assert.equal(finished.lines[0].remainingQuantity, 0);
+      assert.equal(finished.lines[0].assignedQuantity, 0);
+      assert.equal(finished.dispatches.length, 2);
+      await assert.rejects(assignTruck(input('EXTRA', 1)), { code: 'SALES_DISPATCH_QUANTITY_EXCEEDED' });
+      const issues = await InventoryTransaction.find({ companyId, type: 'ISSUE', referenceType: 'DISPATCH_ORDER',
+        referenceId: { $in: [one, two] } }).lean();
+      assert.deepEqual(issues.map(issue => [issue.referenceId, issue.entries[0].quantity]).sort(),
+        [[one, 180], [two, 120]].sort());
+      assert.equal(await DispatchSerialClaim.countDocuments({ companyId, orderId: { $in: [one, two] }, state: 'DISPATCHED' }), 300);
+      assert.equal(await InventorySerial.countDocuments({ companyId, lotId, state: 'SOLD' }), 300);
+      assert.equal((await salesDispatch(office, one)).lines[0].quantity, 180, 'earlier trucks remain billable');
+      assert.equal((await salesDispatch(office, two)).lines[0].quantity, 120);
+    });
   } finally {
     if (previousFcmProject === undefined) delete process.env.ERP_FCM_PROJECT_ID;
     else process.env.ERP_FCM_PROJECT_ID = previousFcmProject;

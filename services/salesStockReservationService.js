@@ -18,7 +18,7 @@ export async function reserveSalesStock(companyId, lines, session, { lotId, ware
   for (const index of indexes) {
     const line = lines[index];
     const reservations = line.reservations || [];
-    let remaining = round(line.quantity - reservations.reduce((total, row) => total + row.quantity, 0));
+    let remaining = round(line.quantity - (line.dispatchedQuantity || 0) - reservations.reduce((total, row) => total + row.quantity, 0));
     if (remaining <= 0) continue;
     const pinned = hasPinnedPacking(line);
     const wholePack = pinned && !isSingleBasePacking(line);
@@ -55,15 +55,20 @@ export async function reserveSalesStock(companyId, lines, session, { lotId, ware
 }
 
 export async function releaseSalesReservations(companyId, lines, session) {
-  for (const line of lines) {
-    for (const row of line.reservations || []) {
-      const balanceChanged = await InventoryBalance.updateOne({
-        _id: row.balanceId, companyId, lotId: row.lotId, reserved: { $gte: row.quantity },
-      }, { $inc: { available: row.quantity, reserved: -row.quantity } }, { session });
-      const lotChanged = await InventoryLot.updateOne({ _id: row.lotId, companyId, reservedQuantity: { $gte: row.quantity } },
-        { $inc: { reservedQuantity: -row.quantity, __v: 1 } }, { session });
-      if (!balanceChanged.matchedCount || !lotChanged.matchedCount) throw stockChanged();
-    }
-    line.reservations = undefined;
+  // A truck can contain hundreds of single-roll lots. Batch the conditional
+  // writes in the same transaction rather than doing two round trips per roll.
+  const rows = lines.flatMap(line => Array.from(line.reservations || []));
+  if (rows.length) {
+    const balances = await InventoryBalance.bulkWrite(rows.map(row => ({ updateOne: {
+      filter: { _id: row.balanceId, companyId, lotId: row.lotId, reserved: { $gte: row.quantity } },
+      update: { $inc: { available: row.quantity, reserved: -row.quantity } },
+    } })), { session });
+    if (balances.matchedCount !== rows.length) throw stockChanged();
+    const lots = await InventoryLot.bulkWrite(rows.map(row => ({ updateOne: {
+      filter: { _id: row.lotId, companyId, reservedQuantity: { $gte: row.quantity } },
+      update: { $inc: { reservedQuantity: -row.quantity, __v: 1 } },
+    } })), { session });
+    if (lots.matchedCount !== rows.length) throw stockChanged();
   }
+  for (const line of lines) line.reservations = undefined;
 }

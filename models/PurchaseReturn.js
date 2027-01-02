@@ -78,5 +78,6 @@ PurchaseReturnSchema.index(
 PurchaseReturnSchema.index({ companyId: 1, status: 1, returnDate: -1, _id: -1 });
 PurchaseReturnSchema.index({ companyId: 1, goodsReceiptId: 1, returnDate: -1 });
 PurchaseReturnSchema.index({ companyId: 1, supplierId: 1, returnDate: -1 });
+PurchaseReturnSchema.index({ companyId: 1, 'lines.itemId': 1, _id: -1 });
 
 export default mongoose.model('PurchaseReturn', PurchaseReturnSchema);
